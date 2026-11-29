@@ -119,37 +119,81 @@ async function moveFloating(id: number, x: Fixed | Proportion, y: Fixed | Propor
 }
 
 /**
+ * The output's working area size (the screen minus bars), given the window's
+ * position at a fixed 0,0, which is the working area's origin. niri 26.04+
+ * places at 50% of the working area, which gives its centre; older niri only
+ * takes fixed positions, so fall back to the output's logical size, which
+ * still accounts for bars on the top or left edge.
+ */
+async function workingArea(id: number, origin: [number, number], output?: string) {
+  try {
+    const centre = await moveFloating(id, { SetProportion: 50 }, { SetProportion: 50 });
+    return { width: (centre.pos[0] - origin[0]) * 2, height: (centre.pos[1] - origin[1]) * 2 };
+  } catch {
+    type Logical = { logical: { width: number; height: number } | null };
+    const outputs = await request<{ Outputs: Record<string, Logical> }>('Outputs');
+    const focused = await request<{ FocusedOutput: { name: string } | null }>('FocusedOutput');
+    const name = output ?? focused.FocusedOutput?.name;
+    const logical = name ? outputs.Outputs[name]?.logical : null;
+    if (!logical) throw new Error('unknown output size');
+    return { width: logical.width - origin[0], height: logical.height - origin[1] };
+  }
+}
+
+/** Placements of the same window run one at a time: each one probes by moving it. */
+const placements = new Map<string, Promise<void>>();
+
+/**
  * Pins a small floating window (the capture preview) to a corner of its
  * output. niri positions floating windows relative to the output's working
- * area (the screen minus bars), which Electron doesn't know, so measure it:
- * a fixed 0,0 gives its origin and 50% gives its centre.
+ * area, which Electron doesn't know, so it's measured first.
  */
-export async function placeInCorner(
+export function placeInCorner(
   title: string,
   display: Display,
   corner: string,
   restoreFocusTo?: number,
 ): Promise<void> {
-  if (!isNiri) return;
+  if (!isNiri) return Promise.resolve();
+  const previous = placements.get(title) ?? Promise.resolve();
+  const run = previous.then(() => placeNow(title, display, corner, restoreFocusTo));
+  placements.set(title, run);
+  void run.finally(() => {
+    if (placements.get(title) === run) placements.delete(title);
+  });
+  return run;
+}
+
+async function placeNow(
+  title: string,
+  display: Display,
+  corner: string,
+  restoreFocusTo?: number,
+): Promise<void> {
+  let found: NiriWindow | undefined;
   try {
-    const found = await findWindow(title);
+    found = await findWindow(title);
     if (!found) return;
     const output = waylandOutputName(display.label);
     if (output) await action({ MoveWindowToMonitor: { id: found.id, output } });
     await action({ MoveWindowToFloating: { id: found.id } });
     const origin = await moveFloating(found.id, { SetFixed: 0 }, { SetFixed: 0 });
-    const centre = await moveFloating(found.id, { SetProportion: 50 }, { SetProportion: 50 });
-    const areaWidth = (centre.pos[0] - origin.pos[0]) * 2;
-    const areaHeight = (centre.pos[1] - origin.pos[1]) * 2;
-    const [width, height] = centre.size;
-    const x = corner.endsWith('left') ? 0 : Math.max(0, areaWidth - width);
-    const y = corner.startsWith('top') ? 0 : Math.max(0, areaHeight - height);
+    const area = await workingArea(found.id, origin.pos, output);
+    const [width, height] = origin.size;
+    const x = corner.endsWith('left') ? 0 : Math.max(0, area.width - width);
+    const y = corner.startsWith('top') ? 0 : Math.max(0, area.height - height);
     await moveFloating(found.id, { SetFixed: x }, { SetFixed: y });
-    if (restoreFocusTo !== undefined && restoreFocusTo !== found.id) {
-      await action({ FocusWindow: { id: restoreFocusTo } });
-    }
   } catch (error) {
     console.warn('[floating] could not place preview on niri', error);
+  } finally {
+    // Give focus back only if the preview still holds it: never undo the user's own choice.
+    if (found && restoreFocusTo !== undefined && restoreFocusTo !== found.id) {
+      try {
+        if ((await focusedWindowId()) === found.id) {
+          await action({ FocusWindow: { id: restoreFocusTo } });
+        }
+      } catch {}
+    }
   }
 }
 

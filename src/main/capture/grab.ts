@@ -164,7 +164,8 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
     return first ? [await grabDisplay(first, perfs?.[0])] : [];
   }
   const grabT0 = performance.now();
-  const frames: (Frame | undefined)[] = new Array(displays.length);
+  // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
+  const frames: (Frame | undefined)[] = new Array(displays.length).fill(undefined);
   const grimBin = grimBackend();
   if (grimBin) {
     await Promise.all(

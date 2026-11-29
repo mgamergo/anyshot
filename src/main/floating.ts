@@ -97,7 +97,7 @@ function sync(): void {
     if (isNiri) current.on?.('page-title-updated', (event) => event.preventDefault());
     current.once('ready-to-show', () => {
       current.showInactive();
-      if (isNiri) void placeOnNiri(current, display);
+      if (isNiri) void placeOnNiri(current, targetDisplay());
     });
     current.once('closed', () => {
       if (win === current) {
@@ -112,7 +112,10 @@ function sync(): void {
   send(win, 'floating:items', items);
   // The stack grew or shrank; keep it anchored to its corner.
   if (isNiri) {
-    setTimeout(() => void placeInCorner(TITLE, display, getSettings().capture.thumbnailCorner), 50);
+    setTimeout(
+      () => void placeInCorner(TITLE, targetDisplay(), getSettings().capture.thumbnailCorner),
+      50,
+    );
   }
 }
 
