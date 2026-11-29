@@ -11,6 +11,7 @@ import { SYSTEM_AUDIO_AVAILABLE } from '../system-audio';
 import { recordTiming } from '../test-hooks';
 import { createWindow, send } from '../windows';
 import { grabDisplay, grabDisplays } from './grab';
+import { focusedDisplay, isNiri, overlayTitle, placeOverlay } from './niri';
 
 interface OverlayState {
   win: BrowserWindow;
@@ -28,6 +29,8 @@ interface Session {
   startedAt: number;
   hotkeyAt: number;
   overlays: Map<number, OverlayState>;
+  /** The display the user is on; its overlay gets keyboard focus. */
+  cursorId: number;
   shown: boolean;
   /** Overlays are hidden while the result is encoded; the session ends soon. */
   finishing: boolean;
@@ -81,21 +84,27 @@ export async function startCapture(
   const ended = new Promise<void>((resolve) => {
     end = resolve;
   });
+  // The display under the pointer goes first so its overlay appears soonest.
+  const lookupT0 = performance.now();
+  let cursor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const current: Session = {
     mode,
     startedAt,
     hotkeyAt,
     overlays: new Map(),
+    cursorId: cursor.id,
     shown: false,
     finishing: false,
     ended,
     end,
   };
   session = current;
+  if (isNiri) {
+    cursor = (await focusedDisplay()) ?? cursor;
+    if (session !== current) return;
+    current.cursorId = cursor.id;
+  }
 
-  // The display under the pointer goes first so its overlay appears soonest.
-  const lookupT0 = performance.now();
-  const cursor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const displays = [cursor, ...screen.getAllDisplays().filter((d) => d.id !== cursor.id)];
   const displayLookupMs = roundMs(performance.now() - lookupT0);
   const single = mode === 'record' || mode === 'gif' || mode === 'scroll';
@@ -242,6 +251,8 @@ function createOverlayWindow(display: Display): BrowserWindow {
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.setBounds(display.bounds);
+  // Keep the per-display title set before each show; niri placement finds the window by it.
+  if (isNiri) win.on?.('page-title-updated', (event) => event.preventDefault());
   attachOverlayLifecycle(win);
   return win;
 }
@@ -287,6 +298,25 @@ function stateOf(win: BrowserWindow): OverlayState {
   const state = session?.overlays.get(win.webContents.id);
   if (!state) throw new Error('No capture session for this overlay');
   return state;
+}
+
+/**
+ * niri opens every overlay on the focused monitor; move this one to its own
+ * output, then hand focus back to the overlay under the pointer.
+ */
+async function placeOnNiri(
+  current: Session,
+  display: Display,
+  win: BrowserWindow,
+  cursorId: number,
+): Promise<void> {
+  const underCursor = display.id === cursorId;
+  await placeOverlay(win, display, underCursor);
+  if (underCursor || session !== current) return;
+  const cursorState = [...current.overlays.values()].find(
+    (s) => s.display.id === cursorId && s.win.isVisible(),
+  );
+  if (cursorState) await placeOverlay(cursorState.win, cursorState.display, true);
 }
 
 function focusFirstOverlay(): void {
@@ -510,11 +540,12 @@ handle('overlay:painted', (paintedPerf, { win }) => {
     ? Math.max(0, roundMs(epochMs() - paintedPerf.sentEpochMs))
     : undefined;
   // X11 window managers keep panels above plain always-on-top windows.
+  if (isNiri) win.setTitle?.(overlayTitle(state.display));
   if (isLinux) win.setFullScreen(true);
   const showT0 = performance.now();
   win.show();
-  const cursor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-  if (state.display.id === cursor.id) win.focus();
+  if (state.display.id === session.cursorId) win.focus();
+  if (isNiri) void placeOnNiri(session, state.display, win, session.cursorId);
   const winShowMs = roundMs(performance.now() - showT0);
   if (!session.shown) {
     session.shown = true;

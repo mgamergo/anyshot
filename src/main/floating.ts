@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { type BrowserWindow, screen } from 'electron';
+import { type BrowserWindow, type Display, type Rectangle, screen } from 'electron';
 import type { FloatingItem, HistoryEntry } from '../shared/ipc';
+import { focusedDisplay, focusedWindowId, isNiri, placeInCorner } from './capture/niri';
 import { release, retain } from './history';
 import { handle } from './ipc';
 import './item-actions';
@@ -14,12 +15,18 @@ const CARD_HEIGHT = 150;
 const GAP = 10;
 const MARGIN = 16;
 const MAX_VISIBLE = 4;
+const TITLE = 'anyshot preview';
 
 let items: FloatingItem[] = [];
 let win: BrowserWindow | null = null;
+/** The display the latest capture came from; previews appear there. */
+let anchor: Display | null = null;
 
-export async function showFloating(entry: HistoryEntry): Promise<void> {
+export async function showFloating(entry: HistoryEntry, screenRect?: Rectangle): Promise<void> {
   retain(entry.id);
+  anchor = screenRect
+    ? screen.getDisplayMatching(screenRect)
+    : ((isNiri ? await focusedDisplay() : undefined) ?? null);
   if (getSettings().capture.thumbnailStacking === 'replace') {
     for (const item of items) release(item.historyId);
     items = [];
@@ -39,8 +46,20 @@ export async function showFloating(entry: HistoryEntry): Promise<void> {
   sync();
 }
 
-function bounds() {
-  const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+function targetDisplay(): Display {
+  const current = anchor && screen.getAllDisplays().find((d) => d.id === anchor?.id);
+  return current ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+}
+
+/** niri ignores client positions, so the corner is applied through its IPC. */
+async function placeOnNiri(target: BrowserWindow, display: Display): Promise<void> {
+  const previousFocus = await focusedWindowId();
+  if (target.isDestroyed()) return;
+  await placeInCorner(TITLE, display, getSettings().capture.thumbnailCorner, previousFocus);
+}
+
+function bounds(display = targetDisplay()) {
+  const { workArea } = display;
   const width = CARD_WIDTH + MARGIN * 2;
   const height = items.length * CARD_HEIGHT + (items.length - 1) * GAP + MARGIN * 2;
   const corner = getSettings().capture.thumbnailCorner;
@@ -55,9 +74,11 @@ function sync(): void {
     win = null;
     return;
   }
+  const display = targetDisplay();
   if (!win || win.isDestroyed()) {
     win = createWindow('floating', {
-      ...bounds(),
+      ...bounds(display),
+      title: TITLE,
       frame: false,
       transparent: true,
       resizable: false,
@@ -72,7 +93,12 @@ function sync(): void {
     });
     const current = win;
     current.setAlwaysOnTop(true, 'floating');
-    current.once('ready-to-show', () => current.showInactive());
+    // niri finds the window by its title, so the page must not rename it.
+    if (isNiri) current.on?.('page-title-updated', (event) => event.preventDefault());
+    current.once('ready-to-show', () => {
+      current.showInactive();
+      if (isNiri) void placeOnNiri(current, display);
+    });
     current.once('closed', () => {
       if (win === current) {
         for (const item of items) release(item.historyId);
@@ -82,8 +108,12 @@ function sync(): void {
     });
     return;
   }
-  win.setBounds(bounds());
+  win.setBounds(bounds(display));
   send(win, 'floating:items', items);
+  // The stack grew or shrank; keep it anchored to its corner.
+  if (isNiri) {
+    setTimeout(() => void placeInCorner(TITLE, display, getSettings().capture.thumbnailCorner), 50);
+  }
 }
 
 export function dismissFloating(id: string): void {

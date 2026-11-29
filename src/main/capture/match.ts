@@ -56,3 +56,43 @@ export function bgraToRgba(pixels: Uint8Array): Uint8Array {
   }
   return pixels;
 }
+
+/**
+ * The Wayland output (connector) name of an Electron display, e.g. `HDMI-A-1`.
+ * Electron on Wayland labels displays "<make> - <model> - <connector>".
+ */
+export function waylandOutputName(label: string | undefined): string | undefined {
+  const last = label?.split(' - ').pop()?.trim();
+  return last && /^[A-Za-z]+(-[A-Za-z0-9]+)*-\d+$/.test(last) ? last : undefined;
+}
+
+/** Decodes a binary PPM (P6, 8-bit) such as `grim -t ppm` writes into raw RGBA. */
+export function ppmToRgba(data: Uint8Array): { rgba: Uint8Array; width: number; height: number } {
+  let pos = 0;
+  const token = (): string => {
+    for (;;) {
+      while (pos < data.length && /\s/.test(String.fromCharCode(data[pos] as number))) pos++;
+      if (data[pos] !== 0x23) break; // '#' starts a comment that runs to end of line
+      while (pos < data.length && data[pos] !== 0x0a) pos++;
+    }
+    const start = pos;
+    while (pos < data.length && !/\s/.test(String.fromCharCode(data[pos] as number))) pos++;
+    return String.fromCharCode(...data.subarray(start, pos));
+  };
+  if (token() !== 'P6') throw new Error('Not a binary PPM image');
+  const width = Number(token());
+  const height = Number(token());
+  const max = Number(token());
+  pos++; // single whitespace byte before the raster
+  if (!(width > 0 && height > 0) || max !== 255) throw new Error('Unsupported PPM header');
+  const pixels = width * height;
+  if (data.length - pos < pixels * 3) throw new Error('Truncated PPM image');
+  const rgba = new Uint8Array(pixels * 4);
+  for (let i = 0, s = pos, d = 0; i < pixels; i++, s += 3, d += 4) {
+    rgba[d] = data[s] as number;
+    rgba[d + 1] = data[s + 1] as number;
+    rgba[d + 2] = data[s + 2] as number;
+    rgba[d + 3] = 255;
+  }
+  return { rgba, width, height };
+}
