@@ -180,7 +180,10 @@ export async function deliver(
       await (await import('./uploads')).uploadEntry(entry.id);
     } else if (settings.capture.showThumbnail && request.action !== 'none' && !request.quiet) {
       const floatT0 = performance.now();
-      await (await import('./floating')).showFloating(entry);
+      await (await import('./floating')).showFloating(
+        entry,
+        request.screenRect as Rectangle | undefined,
+      );
       if (perf) perf.floating_show = roundMs(performance.now() - floatT0);
     }
     // The editor takes its own hold, so open it before this delivery's hold goes.

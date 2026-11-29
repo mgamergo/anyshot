@@ -1,8 +1,11 @@
+import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
 import { createRequire } from 'node:module';
+import { delimiter, join } from 'node:path';
 import { type Display, desktopCapturer } from 'electron';
 import { type PerfMetrics, roundMs } from '../../shared/perf';
 import type { Frame } from '../frames';
-import { bgraToRgba, matchMonitor } from './match';
+import { bgraToRgba, matchMonitor, ppmToRgba, waylandOutputName } from './match';
 
 type NodeScreenshots = typeof import('node-screenshots');
 
@@ -27,18 +30,89 @@ function nativeBackend(): NodeScreenshots | null {
   return native;
 }
 
-export function captureBackend(): 'node-screenshots' | 'desktop-capturer' {
+let grim: string | null | undefined;
+
+/**
+ * Path to `grim` on Wayland, or null. grim uses the wlr-screencopy protocol
+ * (niri, Sway, Hyprland, river, labwc, ...), which grabs every output silently.
+ * Without it Wayland falls back to the screen-share portal, which shows a
+ * picker for every display.
+ */
+function grimBackend(): string | null {
+  if (grim !== undefined) return grim;
+  grim = null;
+  if (!isWayland || (forced && forced !== 'grim')) return grim;
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'grim');
+    try {
+      accessSync(candidate, constants.X_OK);
+      grim = candidate;
+      break;
+    } catch {}
+  }
+  if (!grim) {
+    console.warn(
+      '[capture] Wayland without grim: falling back to the screen-share portal, which asks per display. Install grim for silent capture.',
+    );
+  }
+  return grim;
+}
+
+export function captureBackend(): 'grim' | 'node-screenshots' | 'desktop-capturer' {
+  if (grimBackend()) return 'grim';
   return nativeBackend() ? 'node-screenshots' : 'desktop-capturer';
 }
 
 /** Pre-loads the native capture addon so the first hotkey pays 0ms `native_load`. */
 export function prewarmGrab(): void {
+  grimBackend();
   nativeBackend();
+}
+
+/** Grabs one display through grim at the output's native resolution. */
+function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promise<Frame> {
+  const output = waylandOutputName(display.label);
+  const { x, y, width, height } = display.bounds;
+  const target = output
+    ? ['-o', output]
+    : ['-s', String(display.scaleFactor), '-g', `${x},${y} ${width}x${height}`];
+  const t0 = performance.now();
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      ['-t', 'ppm', ...target, '-'],
+      { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: 10_000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`grim failed: ${stderr.toString().trim() || error.message}`));
+          return;
+        }
+        try {
+          const frame = ppmToRgba(stdout);
+          if (perf) perf.grim = roundMs(performance.now() - t0);
+          resolve(frame);
+        } catch (decodeError) {
+          reject(decodeError);
+        }
+      },
+    );
+  });
 }
 
 /** Grabs one display at full physical resolution as raw RGBA. */
 export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise<Frame> {
   const grabT0 = performance.now();
+  const grimBin = grimBackend();
+  if (grimBin) {
+    try {
+      const frame = await grabWithGrim(grimBin, display, perf);
+      if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
+      return frame;
+    } catch (error) {
+      console.warn('[capture] grim grab failed, falling back', error);
+    }
+  }
   const nsT0 = performance.now();
   const ns = nativeBackend();
   if (perf) perf.native_load = roundMs(performance.now() - nsT0);
@@ -90,6 +164,23 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
     return first ? [await grabDisplay(first, perfs?.[0])] : [];
   }
   const grabT0 = performance.now();
+  // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
+  const frames: (Frame | undefined)[] = new Array(displays.length).fill(undefined);
+  const grimBin = grimBackend();
+  if (grimBin) {
+    await Promise.all(
+      displays.map(async (display, idx) => {
+        const perf = perfs?.[idx];
+        try {
+          frames[idx] = await grabWithGrim(grimBin, display, perf);
+          if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
+        } catch (error) {
+          console.warn('[capture] grim grab failed for display, falling back', error);
+        }
+      }),
+    );
+    if (frames.every(Boolean)) return frames as Frame[];
+  }
   const nsT0 = performance.now();
   const ns = nativeBackend();
   const nativeLoadMs = roundMs(performance.now() - nsT0);
@@ -125,12 +216,12 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
       console.warn('[capture] native Monitor.all failed, falling back', error);
     }
   }
-  const frames: (Frame | undefined)[] = new Array(displays.length);
   if (monitors) {
     const resolvedMonitors = monitors;
     await Promise.all(
       displays.map(async (display, idx) => {
         const perf = perfs?.[idx];
+        if (frames[idx]) return;
         const monitor = matchMonitor(resolvedMonitors, display);
         if (!monitor) return;
         try {

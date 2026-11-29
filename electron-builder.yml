@@ -71,3 +71,5 @@ appImage:
 deb:
   artifactName: ${productName}_${version}_amd64.${ext}
   depends: [libnss3, libgtk-3-0, libxss1, libxtst6, libnotify4, libsecret-1-0]
+  # grim captures every monitor without a portal picker on wlroots-style Wayland compositors.
+  recommends: [libappindicator3-1, grim]
