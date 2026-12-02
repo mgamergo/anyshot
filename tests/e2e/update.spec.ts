@@ -104,9 +104,9 @@ test('an install that fails after the download says why, and the app keeps runni
   expect(await ctx.app.evaluate(() => globalThis.__anyshot?.updateInstalls)).toBe(1);
 });
 
-test('a .deb install links to the release instead of updating itself', async () => {
+test('an install that requires a manual update links to the release', async () => {
   const page = await showOffer(ctx.app, offer({ canInstall: false }));
-  await expect(page.getByTestId('update-manual')).toContainText('.deb');
+  await expect(page.getByTestId('update-manual')).toContainText('Download the installer');
   await expect(page.getByTestId('update-install')).toHaveCount(0);
   await clickClosing(page.getByTestId('update-download'));
   await expect.poll(() => windowKinds(ctx.app)).toEqual([]);
@@ -251,7 +251,7 @@ test('checking again after closing the window during a download shows that downl
 
 test('Update clicked during a check waits for it, and a different release found asks again', async () => {
   const page = await showOffer(ctx.app, offer());
-  // The check's offer can self-update only as an installer or AppImage; on Linux, act as an AppImage.
+  // Give the unpackaged Linux test app the AppImage environment so this offer can self-update.
   await ctx.app.evaluate(() => {
     process.env.APPIMAGE ??= '/tmp/anyshot.AppImage';
   });

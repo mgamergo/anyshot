@@ -85,6 +85,8 @@ export interface EditableSource {
 
 export interface DeliverRequest {
   action: DeliverAction;
+  /** Identifies an overlay export attempt, so a late result cannot close a retried capture. */
+  finishId?: number;
   /** Lossless PNG master: clipboard, history and pins use this. */
   image: EncodedImage;
   /** The same image in the configured save format, when that isn't PNG. */
@@ -110,6 +112,7 @@ export interface DeliverRequest {
  */
 export interface DeliverRawRequest {
   action: DeliverAction;
+  finishId: number;
   frameId: string;
   /** Crop rectangle in physical pixels of the captured frame. */
   crop: Rect;
@@ -260,7 +263,7 @@ export interface AppInfo {
   node: string;
   v8: string;
   os: string;
-  /** How anyshot was installed: Windows installer, AppImage, Debian package, development build. */
+  /** The installation format, as shown in Settings ▸ About. */
   install: string;
   /** False when run from source; its version then has no release. */
   packaged: boolean;
@@ -286,10 +289,11 @@ export interface InvokeContract {
   'app:info': Channel<void, AppInfo>;
 
   'overlay:init': Channel<void, OverlayInit>;
-  'overlay:painted': Channel<OverlayPaintedPerf | undefined, void>;
+  'overlay:painted': Channel<OverlayPaintedPerf & { frameId: string }, void>;
   'overlay:selection-start': Channel<void, void>;
   'overlay:cancel': Channel<void, void>;
-  'overlay:hide': Channel<void, void>;
+  'overlay:hide': Channel<{ id: number }, boolean>;
+  'overlay:finish-failed': Channel<{ id: number }, void>;
   'frame:release': Channel<string, void>;
 
   'capture:deliver': Channel<DeliverRequest, DeliverResult>;
@@ -392,6 +396,7 @@ export const INVOKE_ACCESS: { readonly [K in InvokeChannel]: readonly WindowKind
   'overlay:selection-start': ['overlay'],
   'overlay:cancel': ['overlay'],
   'overlay:hide': ['overlay'],
+  'overlay:finish-failed': ['overlay'],
   'frame:release': ['overlay', 'editor'],
 
   'capture:deliver': ['overlay', 'editor', 'scroll'],
@@ -455,6 +460,7 @@ export interface EventContract {
   'overlay:clear-selection': undefined;
   'overlay:reset': OverlayInit;
   'overlay:standby': undefined;
+  'overlay:finish-failed': { id: number; message: string };
   'floating:items': FloatingItem[];
   'history:changed': undefined;
   'recorder:command': 'stop' | 'pause' | 'resume' | 'toggle';
@@ -471,6 +477,7 @@ export const EVENT_CHANNELS: readonly EventChannel[] = [
   'overlay:clear-selection',
   'overlay:reset',
   'overlay:standby',
+  'overlay:finish-failed',
   'floating:items',
   'history:changed',
   'recorder:command',

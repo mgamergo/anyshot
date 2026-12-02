@@ -11,6 +11,11 @@ type NodeScreenshots = typeof import('node-screenshots');
 
 const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
 const forced = process.env.ANYSHOT_CAPTURE_BACKEND;
+export const GRIM_TIMEOUT_MS = 10_000;
+const DESKTOP_CAPTURE_TIMEOUT_MS = isWayland ? 60_000 : 5000;
+export const DESKTOP_CAPTURE_WAIT_MS = 5000;
+
+type BeforeDesktopCapture = (timeoutMs: number) => boolean;
 
 let native: NodeScreenshots | null | undefined;
 
@@ -82,7 +87,7 @@ function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promis
     execFile(
       bin,
       ['-t', 'ppm', ...target, '-'],
-      { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: 10_000 },
+      { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: GRIM_TIMEOUT_MS },
       (error, stdout, stderr) => {
         if (error) {
           reject(new Error(`grim failed: ${stderr.toString().trim() || error.message}`));
@@ -101,7 +106,11 @@ function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promis
 }
 
 /** Grabs one display at full physical resolution as raw RGBA. */
-export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise<Frame> {
+export async function grabDisplay(
+  display: Display,
+  perf?: PerfMetrics,
+  beforeDesktopCapture?: BeforeDesktopCapture,
+): Promise<Frame> {
   const grabT0 = performance.now();
   const grimBin = grimBackend();
   if (grimBin) {
@@ -148,7 +157,7 @@ export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise
       console.warn('[capture] native grab failed, falling back', error);
     }
   }
-  const frame = await grabWithDesktopCapturer(display, perf);
+  const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
   if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
   return frame;
 }
@@ -157,11 +166,15 @@ export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise
  * Grabs all requested displays concurrently. Calls `ns.Monitor.all()` once and
  * captures every display in parallel via `Promise.all`.
  */
-export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): Promise<Frame[]> {
+export async function grabDisplays(
+  displays: Display[],
+  perfs?: PerfMetrics[],
+  beforeDesktopCapture?: BeforeDesktopCapture,
+): Promise<Frame[]> {
   if (displays.length === 0) return [];
   if (displays.length === 1) {
     const first = displays[0];
-    return first ? [await grabDisplay(first, perfs?.[0])] : [];
+    return first ? [await grabDisplay(first, perfs?.[0], beforeDesktopCapture)] : [];
   }
   const grabT0 = performance.now();
   // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
@@ -248,25 +261,66 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
     const display = displays[idx];
     if (!display) continue;
     const perf = perfs?.[idx];
-    const frame = await grabWithDesktopCapturer(display, perf);
+    const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
     if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
     frames[idx] = frame;
   }
   return frames as Frame[];
 }
 
+let pendingDesktopCapture: Promise<void> | undefined;
+
+function withTimeout<T>(request: Promise<T>, ms: number, message: string): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    request,
+    new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]).finally(() => clearTimeout(timeout));
+}
+
 /**
  * Electron's own capturer. On Wayland this goes through the desktop's
  * screen-share portal and may show a system picker.
  */
-async function grabWithDesktopCapturer(display: Display, perf?: PerfMetrics): Promise<Frame> {
+async function grabWithDesktopCapturer(
+  display: Display,
+  perf?: PerfMetrics,
+  beforeDesktopCapture?: BeforeDesktopCapture,
+): Promise<Frame> {
   const width = Math.round(display.bounds.width * display.scaleFactor);
   const height = Math.round(display.bounds.height * display.scaleFactor);
+  // Electron cannot cancel getSources(). Hold the slot until it settles, even
+  // after its original caller timed out. Its results belong to that caller.
+  if (pendingDesktopCapture) {
+    if (beforeDesktopCapture?.(DESKTOP_CAPTURE_WAIT_MS) === false) throw new Error('Capture ended');
+    const deadline = performance.now() + DESKTOP_CAPTURE_WAIT_MS;
+    const message = 'A previous screen source request is still pending';
+    while (pendingDesktopCapture) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(message);
+      await withTimeout(pendingDesktopCapture, remaining, message);
+    }
+  }
+  // A closed session can decline a fallback before Electron opens a picker.
+  if (beforeDesktopCapture?.(DESKTOP_CAPTURE_TIMEOUT_MS) === false) {
+    throw new Error('Capture ended');
+  }
   const srcT0 = performance.now();
-  const sources = await desktopCapturer.getSources({
+  const request = desktopCapturer.getSources({
     types: ['screen'],
     thumbnailSize: { width, height },
   });
+  const clearPending = () => {
+    pendingDesktopCapture = undefined;
+  };
+  pendingDesktopCapture = request.then(clearPending, clearPending);
+  const sources = await withTimeout(
+    request,
+    DESKTOP_CAPTURE_TIMEOUT_MS,
+    'Screen source selection timed out',
+  );
   if (perf) perf.desktopCapturer_getSources = roundMs(performance.now() - srcT0);
   const source = sources.find((s) => s.display_id === String(display.id)) ?? sources[0];
   if (!source) throw new Error('No screen source available');

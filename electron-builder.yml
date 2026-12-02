@@ -70,6 +70,9 @@ appImage:
   artifactName: ${productName}-${version}-x86_64.${ext}
 deb:
   artifactName: ${productName}_${version}_amd64.${ext}
-  depends: [libnss3, libgtk-3-0, libxss1, libxtst6, libnotify4, libsecret-1-0]
+  depends: [libnss3, libgtk-3-0, libxss1, libxtst6, libnotify4, libsecret-1-0, libglib2.0-bin]
   # grim captures every monitor without a portal picker on wlroots-style Wayland compositors.
   recommends: [libappindicator3-1, grim]
+rpm:
+  # Explicit dependencies replace electron-builder's defaults.
+  depends: [gtk3, libnotify, nss, libXScrnSaver, '(libXtst or libXtst6)', xdg-utils, at-spi2-core, '(libuuid or libuuid1)', glib2]

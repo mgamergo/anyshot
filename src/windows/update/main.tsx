@@ -21,13 +21,13 @@ function Progress({ status }: { status: UpdateStatus }) {
   if (status.state === 'installing')
     return (
       <p class="progress" data-testid="update-progress">
-        Installing; anyshot restarts in a moment…
+        Installing… Approve the system prompt if asked. The app restarts in a moment.
       </p>
     );
   if (status.state === 'error')
     return (
       <p class="error" role="alert" data-testid="update-error">
-        The update failed: {status.message}
+        {status.message}
       </p>
     );
   return null;
@@ -69,7 +69,7 @@ function App() {
       </button>
       {!offer.canInstall && (
         <p class="muted" data-testid="update-manual">
-          This copy was installed as a package: download the new .deb from the release page.
+          Download the installer for your system from the release page.
         </p>
       )}
       <Progress status={status} />

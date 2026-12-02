@@ -10,4 +10,4 @@
 
 The Windows installers are not code-signed yet, so SmartScreen may warn the first time: choose **More info** and then **Run anyway**.
 
-Installed copies offer this update at startup: the Windows installer and the AppImage update themselves, a `.deb` install links here.
+Installed copies can check for updates at startup. The Windows installer, the AppImage, and Debian packages with a graphical authorization helper can install updates in the app.

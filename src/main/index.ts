@@ -11,13 +11,14 @@ import { isTest } from './paths';
 import { logPerf } from './perf';
 import { registerAppScheme } from './protocol';
 import { getSettings, loadSettings, onSettingsChanged } from './settings-store';
-import { createTray, trayTemplate, updateTray } from './tray';
+import { startTray, trayTemplate, updateTray } from './tray';
 import { broadcast, focusExisting } from './windows';
 
 const indexStart = performance.now();
 const uptimeAtIndex = process.uptime() * 1000;
 const STARTUP_PREWARM_DELAY_MS = 2000;
 let startupPrewarmTimer: ReturnType<typeof setTimeout> | null = null;
+let stopTray: (() => void) | undefined;
 
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
@@ -72,7 +73,10 @@ app.on('before-quit', (event) => {
     .finally(() => app.quit());
 });
 
-app.on('will-quit', () => unregisterHotkeys());
+app.on('will-quit', () => {
+  stopTray?.();
+  unregisterHotkeys();
+});
 
 app.whenReady().then(async () => {
   const perf = new PerfTimer(indexStart);
@@ -82,13 +86,13 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   perf.sync('register_ipc', () => registerIpc());
   const settings = await perf.async('load_settings', () => loadSettings());
-  perf.sync('tray_ready', () => {
-    createTray();
-    refreshTray(settings);
+  perf.sync('tray_start', () => {
+    if (isTest) refreshTray(settings);
+    stopTray = startTray(() => refreshTray(getSettings()));
   });
   perf.sync('hotkeys_ready', () => applyHotkeys(settings.hotkeys));
-  perf.mark('index_to_tray_hotkeys_ready');
-  perf.set('process_to_tray_hotkeys_ready', process.uptime() * 1000);
+  perf.mark('index_to_hotkeys_ready');
+  perf.set('process_to_hotkeys_ready', process.uptime() * 1000);
   onSettingsChanged((next, prev) => {
     refreshTray(next);
     if (next.capture.instantCapture !== prev.capture.instantCapture) {
@@ -117,7 +121,7 @@ app.whenReady().then(async () => {
     meta: { platform: process.platform, instantCapture: settings.capture.instantCapture },
     metrics: perf.metrics,
   });
-  // Idle pre-warming right after tray + hotkeys are ready: keeps startup unblocked
+  // Idle pre-warming right after hotkeys are ready: keeps startup unblocked
   // while ensuring the first hotkey pays 0ms for native addon and module imports.
   // Do NOT touch session.defaultSession here: Chromium would pre-spawn an idle Tab process.
   setImmediate(() => {

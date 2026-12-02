@@ -69,6 +69,8 @@ let drag: Drag | null = null;
 let spaceHeld = false;
 let chromeFrame = 0;
 let sessionGen = 0;
+let finishId = 0;
+let activeExport: AbortController | undefined;
 
 function byId(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -364,18 +366,23 @@ async function finish(action: DeliverAction): Promise<void> {
   const gen = sessionGen;
   const currentBitmap = bitmap;
   const perf = new PerfTimer();
-  ui.set({ busy: true });
-  annotator.controller.store.set({ popover: null });
-  annotator.view.commitText();
-  const region = toImageRegion(selection, init.scaleFactor, init.frame);
-  const doc = translateDoc(annotator.docs.doc, -region.x, -region.y);
-  const screenRect = {
-    x: init.bounds.x + selection.x,
-    y: init.bounds.y + selection.y,
-    width: selection.width,
-    height: selection.height,
-  };
+  const id = ++finishId;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let hidden = false;
+  activeExport = controller;
   try {
+    ui.set({ busy: true });
+    annotator.controller.store.set({ popover: null });
+    annotator.view.commitText();
+    const region = toImageRegion(selection, init.scaleFactor, init.frame);
+    const doc = translateDoc(annotator.docs.doc, -region.x, -region.y);
+    const screenRect = {
+      x: init.bounds.x + selection.x,
+      y: init.bounds.y + selection.y,
+      width: selection.width,
+      height: selection.height,
+    };
     if (action === 'editor') {
       await api.invoke('capture:to-editor', { image: rawRegion(currentBitmap, region), doc });
       return;
@@ -383,13 +390,18 @@ async function finish(action: DeliverAction): Promise<void> {
     const blank = isBlankDoc(doc);
     const saveFormat = wantsSaveFormat(action);
     const format = init.settings.output.imageFormat;
-    // Fire-and-forget hide so encoding or native delivery starts without waiting for an IPC roundtrip.
-    void api.invoke('overlay:hide');
+    hidden = await api.invoke('overlay:hide', { id });
+    if (!hidden) {
+      if (gen === sessionGen) ui.set({ busy: false });
+      return;
+    }
+    if (signal.aborted) return;
     // fast-encode.ts cannot encode WebP natively yet, so WebP saves stay on the worker export path.
     if (blank && !(saveFormat && format === 'webp')) {
       perf.mark('finish_pre_ipc');
       await api.invoke('capture:deliver-raw', {
         action,
+        finishId: id,
         frameId: init.frameId,
         crop: region,
         screenRect,
@@ -403,6 +415,7 @@ async function finish(action: DeliverAction): Promise<void> {
         source: currentBitmap,
         region,
         doc,
+        signal,
         ...(saveFormat
           ? {
               save: {
@@ -413,14 +426,15 @@ async function finish(action: DeliverAction): Promise<void> {
           : {}),
       }),
       // Annotated captures also keep their original pixels, so history reopens them editable.
-      blank ? null : exportImage({ source: currentBitmap, region, thumbMax: 16 }),
+      blank ? null : exportImage({ source: currentBitmap, region, thumbMax: 16, signal }),
     ]);
-    if (gen !== sessionGen) return;
+    if (gen !== sessionGen || signal.aborted) return;
     perf.mark('export_all_total', exportStart);
     perf.merge(out.perf);
     perf.mark('finish_pre_ipc');
     await api.invoke('capture:deliver', {
       action,
+      finishId: id,
       image: out.png,
       thumb: out.thumb,
       screenRect,
@@ -429,8 +443,16 @@ async function finish(action: DeliverAction): Promise<void> {
       perf: { metrics: perf.metrics, sentEpochMs: epochMs() },
     });
   } catch (error) {
+    if (gen !== sessionGen || signal.aborted) return;
     console.error('[overlay] finish failed', error);
-    if (gen === sessionGen) await api.invoke('overlay:cancel');
+    controller.abort();
+    if (hidden) await api.invoke('overlay:finish-failed', { id });
+    else {
+      ui.set({ busy: false });
+      showToast('Could not export the image. Try again.');
+    }
+  } finally {
+    if (activeExport === controller) activeExport = undefined;
   }
 }
 
@@ -607,7 +629,7 @@ function Actions() {
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** A message at the bottom of the screen that goes away by itself (a picked colour). */
+/** A message at the bottom of the screen that goes away by itself. */
 function showToast(message: string): void {
   clearTimeout(toastTimer);
   ui.set({ toast: message });
@@ -681,8 +703,9 @@ async function loadFrame(
 }
 
 /** Releases per-capture GPU resources and resets UI state so a warm overlay can be reused. */
-function standby(): void {
-  sessionGen++;
+function resetOverlay(): void {
+  activeExport?.abort();
+  activeExport = undefined;
   if (chromeFrame) {
     cancelAnimationFrame(chromeFrame);
     chromeFrame = 0;
@@ -719,9 +742,9 @@ async function activate(
   action: 'start' | 'reset',
   perf = new PerfTimer(),
 ): Promise<void> {
-  standby();
-  const gen = sessionGen;
+  const gen = ++sessionGen;
   try {
+    resetOverlay();
     init = nextInit;
     const activeStart = performance.now();
     applyTheme(init.settings);
@@ -733,6 +756,7 @@ async function activate(
     });
     const loaded = await loadFrame(init.frameId, init.frame.width, init.frame.height, perf);
     if (gen !== sessionGen) {
+      // A standby or reset superseded this activation while the frame was loading.
       loaded.close();
       return;
     }
@@ -759,23 +783,16 @@ async function activate(
       paintChrome();
       if (init.selectAll || (init.mode === 'last' && init.lastSelection)) afterSelected();
     });
-    // Base canvas and chrome are painted synchronously; one frame lets the compositor commit them.
-    // When a reused warm overlay is hidden (`document.hidden`), Chromium can suspend rAF until show(),
-    // so yield a macrotask instead of deadlocking on rAF before `win.show()`.
-    const rafStart = performance.now();
-    const notifyPainted = () => {
-      if (gen !== sessionGen) return;
-      perf.mark('raf_wait', rafStart);
-      if (annotator?.view.paintPerf) perf.merge(annotator.view.paintPerf);
-      perf.mark('boot_active_total', activeStart);
-      perf.mark('boot_total');
-      void api.invoke('overlay:painted', { metrics: perf.metrics, sentEpochMs: epochMs() });
-    };
-    if (document.hidden) {
-      setTimeout(notifyPainted, 0);
-    } else {
-      requestAnimationFrame(notifyPainted);
-    }
+    // Canvas setup is synchronous. Chromium may report a hidden, unthrottled
+    // overlay as visible before the compositor has begun supplying animation frames.
+    if (currentAnnotator.view.paintPerf) perf.merge(currentAnnotator.view.paintPerf);
+    perf.mark('boot_active_total', activeStart);
+    perf.mark('boot_total');
+    void api.invoke('overlay:painted', {
+      frameId: nextInit.frameId,
+      metrics: perf.metrics,
+      sentEpochMs: epochMs(),
+    });
   } catch (error) {
     console.error(`[overlay] failed to ${action}`, error);
     if (gen === sessionGen) void api.invoke('overlay:cancel');
@@ -797,8 +814,15 @@ function setupOnce(): void {
   api.on('overlay:clear-selection', () => {
     if (ui.get().phase !== 'loading') setSelection(null);
   });
+  api.on('overlay:finish-failed', ({ id, message }) => {
+    if (id !== finishId || !ui.get().busy) return;
+    activeExport?.abort();
+    ui.set({ busy: false });
+    showToast(message);
+  });
   api.on('overlay:standby', () => {
-    standby();
+    sessionGen++;
+    resetOverlay();
   });
   api.on('overlay:reset', (nextInit) => {
     void activate(nextInit, 'reset');

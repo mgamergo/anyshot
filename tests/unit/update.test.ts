@@ -43,11 +43,27 @@ describe('update notes', () => {
 });
 
 describe('self-update', () => {
-  it('is possible for the Windows installer and an AppImage, not for a .deb', () => {
+  it('allows standalone installers to update', () => {
     expect(canSelfUpdate('win32', {})).toBe(true);
     expect(canSelfUpdate('linux', { APPIMAGE: '/home/u/anyshot.AppImage' })).toBe(true);
     expect(canSelfUpdate('linux', {})).toBe(false);
     expect(canSelfUpdate('darwin', {})).toBe(false);
+  });
+
+  it('requires pkexec for Debian updates', () => {
+    expect(canSelfUpdate('linux', {}, 'deb', true)).toBe(true);
+    expect(canSelfUpdate('linux', {}, 'deb', false)).toBe(false);
+    expect(canSelfUpdate('linux', { APPIMAGE: '/a.AppImage' }, 'deb', false)).toBe(false);
+    expect(canSelfUpdate('darwin', {}, 'deb', true)).toBe(false);
+  });
+
+  it('keeps RPM updates release-link only', () => {
+    expect(canSelfUpdate('linux', {}, 'rpm', true)).toBe(false);
+    expect(canSelfUpdate('linux', { APPIMAGE: '/a.AppImage' }, 'rpm', true)).toBe(false);
+  });
+
+  it('keeps the manual download for unrecognized Linux packages', () => {
+    expect(canSelfUpdate('linux', {}, 'unknown', true)).toBe(false);
   });
 
   it('links to the release of the offered version', () => {
@@ -131,7 +147,10 @@ describe('version details', () => {
   it('names the install', () => {
     expect(installKind('win32', {}, true)).toBe('Windows installer');
     expect(installKind('linux', { APPIMAGE: '/a.AppImage' }, true)).toBe('AppImage');
-    expect(installKind('linux', {}, true)).toBe('Debian package');
+    expect(installKind('linux', {}, true, 'deb')).toBe('Debian package');
+    expect(installKind('linux', {}, true, 'rpm')).toBe('RPM package (manual updates)');
+    expect(installKind('linux', {}, true)).toBe('Packaged');
+    expect(installKind('linux', {}, false, 'deb')).toBe('Development build');
     expect(installKind('win32', {}, false)).toBe('Development build');
   });
 

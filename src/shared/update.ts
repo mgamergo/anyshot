@@ -12,7 +12,7 @@ export interface UpdateOffer {
   /** A few lines from the release notes. */
   notes: string[];
   releaseUrl: string;
-  /** The install can replace itself (NSIS, AppImage); otherwise the user downloads the release (.deb). */
+  /** The update can be applied in the app. Otherwise offer the release download. */
   canInstall: boolean;
 }
 
@@ -30,14 +30,18 @@ export type UpdateCheckResult =
   | { state: 'unavailable'; message: string }
   | { state: 'error'; message: string };
 
-/**
- * Whether this install can download and apply an update by itself: the NSIS
- * installer on Windows and an AppImage (which sets APPIMAGE) on Linux can; a
- * .deb belongs to the package manager.
- */
-export function canSelfUpdate(platform: string, env: Record<string, string | undefined>): boolean {
+/** Debian updates use pkexec to authorize the package manager. */
+export function canSelfUpdate(
+  platform: string,
+  env: Record<string, string | undefined>,
+  packageType?: string,
+  hasPkexec = false,
+): boolean {
   if (platform === 'win32') return true;
-  return platform === 'linux' && !!env.APPIMAGE;
+  if (platform !== 'linux') return false;
+  if (packageType === 'deb') return hasPkexec;
+  if (packageType === 'rpm') return false;
+  return !!env.APPIMAGE;
 }
 
 /** How anyshot was installed, as shown in Settings ▸ About. */
@@ -45,10 +49,15 @@ export function installKind(
   platform: string,
   env: Record<string, string | undefined>,
   packaged: boolean,
+  packageType?: string,
 ): string {
   if (!packaged) return 'Development build';
   if (platform === 'win32') return 'Windows installer';
-  if (platform === 'linux') return env.APPIMAGE ? 'AppImage' : 'Debian package';
+  if (platform === 'linux') {
+    if (packageType === 'deb') return 'Debian package';
+    if (packageType === 'rpm') return 'RPM package (manual updates)';
+    if (env.APPIMAGE) return 'AppImage';
+  }
   return 'Packaged';
 }
 

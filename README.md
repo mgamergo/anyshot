@@ -47,6 +47,10 @@ anyshot sits quietly in your tray until you need it. Press a shortcut, drag over
 - **Pick up where you left off.** A history of everything you've captured, and an editor for captures, image files and your clipboard. Annotations stay editable.
 - **Stays out of the way.** No windows and next to no resources while idle. Every shortcut and option is yours to change.
 
+## Updates
+
+Settings → About and the tray menu can check for new releases. Windows installers, AppImages, and Debian packages with `pkexec` can install updates in the app. RPM builds link to the release page for manual updates. GitHub Releases publishes Linux installers as Debian packages and AppImages.
+
 ## Licence
 
 [MIT](LICENSE)
