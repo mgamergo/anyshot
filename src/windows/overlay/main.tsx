@@ -364,18 +364,18 @@ async function finish(action: DeliverAction): Promise<void> {
   const gen = sessionGen;
   const currentBitmap = bitmap;
   const perf = new PerfTimer();
-  ui.set({ busy: true });
-  annotator.controller.store.set({ popover: null });
-  annotator.view.commitText();
-  const region = toImageRegion(selection, init.scaleFactor, init.frame);
-  const doc = translateDoc(annotator.docs.doc, -region.x, -region.y);
-  const screenRect = {
-    x: init.bounds.x + selection.x,
-    y: init.bounds.y + selection.y,
-    width: selection.width,
-    height: selection.height,
-  };
   try {
+    ui.set({ busy: true });
+    annotator.controller.store.set({ popover: null });
+    annotator.view.commitText();
+    const region = toImageRegion(selection, init.scaleFactor, init.frame);
+    const doc = translateDoc(annotator.docs.doc, -region.x, -region.y);
+    const screenRect = {
+      x: init.bounds.x + selection.x,
+      y: init.bounds.y + selection.y,
+      width: selection.width,
+      height: selection.height,
+    };
     if (action === 'editor') {
       await api.invoke('capture:to-editor', { image: rawRegion(currentBitmap, region), doc });
       return;
@@ -681,8 +681,7 @@ async function loadFrame(
 }
 
 /** Releases per-capture GPU resources and resets UI state so a warm overlay can be reused. */
-function standby(): void {
-  sessionGen++;
+function resetOverlay(): void {
   if (chromeFrame) {
     cancelAnimationFrame(chromeFrame);
     chromeFrame = 0;
@@ -719,9 +718,9 @@ async function activate(
   action: 'start' | 'reset',
   perf = new PerfTimer(),
 ): Promise<void> {
-  standby();
-  const gen = sessionGen;
+  const gen = ++sessionGen;
   try {
+    resetOverlay();
     init = nextInit;
     const activeStart = performance.now();
     applyTheme(init.settings);
@@ -733,6 +732,7 @@ async function activate(
     });
     const loaded = await loadFrame(init.frameId, init.frame.width, init.frame.height, perf);
     if (gen !== sessionGen) {
+      // A standby or reset superseded this activation while the frame was loading.
       loaded.close();
       return;
     }
@@ -759,23 +759,12 @@ async function activate(
       paintChrome();
       if (init.selectAll || (init.mode === 'last' && init.lastSelection)) afterSelected();
     });
-    // Base canvas and chrome are painted synchronously; one frame lets the compositor commit them.
-    // When a reused warm overlay is hidden (`document.hidden`), Chromium can suspend rAF until show(),
-    // so yield a macrotask instead of deadlocking on rAF before `win.show()`.
-    const rafStart = performance.now();
-    const notifyPainted = () => {
-      if (gen !== sessionGen) return;
-      perf.mark('raf_wait', rafStart);
-      if (annotator?.view.paintPerf) perf.merge(annotator.view.paintPerf);
-      perf.mark('boot_active_total', activeStart);
-      perf.mark('boot_total');
-      void api.invoke('overlay:painted', { metrics: perf.metrics, sentEpochMs: epochMs() });
-    };
-    if (document.hidden) {
-      setTimeout(notifyPainted, 0);
-    } else {
-      requestAnimationFrame(notifyPainted);
-    }
+    // Canvas setup is synchronous. Chromium may report a hidden, unthrottled
+    // overlay as visible before the compositor has begun supplying animation frames.
+    if (currentAnnotator.view.paintPerf) perf.merge(currentAnnotator.view.paintPerf);
+    perf.mark('boot_active_total', activeStart);
+    perf.mark('boot_total');
+    void api.invoke('overlay:painted', { metrics: perf.metrics, sentEpochMs: epochMs() });
   } catch (error) {
     console.error(`[overlay] failed to ${action}`, error);
     if (gen === sessionGen) void api.invoke('overlay:cancel');
@@ -798,7 +787,8 @@ function setupOnce(): void {
     if (ui.get().phase !== 'loading') setSelection(null);
   });
   api.on('overlay:standby', () => {
-    standby();
+    sessionGen++;
+    resetOverlay();
   });
   api.on('overlay:reset', (nextInit) => {
     void activate(nextInit, 'reset');

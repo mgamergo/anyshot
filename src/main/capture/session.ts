@@ -20,8 +20,8 @@ interface OverlayState {
   frameId: string | null;
   perf: PerfMetrics;
   isWarm: boolean;
-  /** True once the renderer finished initial boot and can be recycled via standby/reset. */
-  reusable: boolean;
+  /** Acknowledgment that this capture's frame was painted, including after a warm reset. */
+  painted: boolean;
 }
 
 interface Session {
@@ -34,6 +34,7 @@ interface Session {
   shown: boolean;
   /** Overlays are hidden while the result is encoded; the session ends soon. */
   finishing: boolean;
+  watchdog?: ReturnType<typeof setTimeout>;
   ended: Promise<void>;
   end: () => void;
 }
@@ -44,6 +45,8 @@ let quitting = false;
 let lastArea: { displayId: number; rect: Rect } | null = null;
 
 const isLinux = process.platform === 'linux';
+export const CAPTURE_TIMEOUT_MS = 5000;
+const PORTAL_PICKER_TIMEOUT_MS = 60_000;
 export const WARM_IDLE_MS = 30_000;
 
 export function isCapturing(): boolean {
@@ -59,10 +62,17 @@ export async function startCapture(
   if (session?.finishing) {
     // A hotkey pressed while the previous capture is still being delivered starts a new one after it.
     await session.ended;
+    // Another caller waiting for the same delivery may already have started it.
+    if (session) return;
   }
+  if (quitting) return;
   if (session) {
-    focusFirstOverlay();
-    return;
+    const visible = [...session.overlays.values()].find(({ win }) => overlayIsVisible(win));
+    if (visible) {
+      visible.win.focus();
+      return;
+    }
+    recoverCapture(session, 'a new capture was requested while all overlays were hidden');
   }
   const delay = appState.delaySeconds;
   if (delaying) return;
@@ -75,7 +85,7 @@ export async function startCapture(
     delaying = true;
     await new Promise((resolve) => setTimeout(resolve, delay * 1000));
     delaying = false;
-    if (session) return;
+    if (session || quitting) return;
   }
 
   const startedAt = performance.now();
@@ -99,6 +109,9 @@ export async function startCapture(
     end,
   };
   session = current;
+  const watchOpening = () =>
+    watchCapture(current, CAPTURE_TIMEOUT_MS, 'overlays did not become visible');
+  watchOpening();
   if (isNiri) {
     cursor = (await focusedDisplay()) ?? cursor;
     if (session !== current) return;
@@ -115,9 +128,16 @@ export async function startCapture(
   // Kick off all display grabs concurrently BEFORE window lookup/creation so they overlap
   // and no newly shown overlay can ever land in another display's grab.
   const grabPerfs: PerfMetrics[] = targets.map(() => ({}));
+  let usedPortalPicker = false;
+  const onPortalPicker = () => {
+    if (session !== current) return false;
+    usedPortalPicker = true;
+    watchCapture(current, PORTAL_PICKER_TIMEOUT_MS, 'screen picker did not finish');
+    return true;
+  };
   let grabPromises: Promise<Frame>[];
   if (targets.length > 1 && typeof grabDisplays === 'function') {
-    const allGrabs = grabDisplays(targets, grabPerfs);
+    const allGrabs = grabDisplays(targets, grabPerfs, onPortalPicker);
     grabPromises = targets.map((_, idx) =>
       allGrabs.then((frames) => {
         const frame = frames[idx];
@@ -126,7 +146,9 @@ export async function startCapture(
       }),
     );
   } else {
-    grabPromises = targets.map((display, idx) => grabDisplay(display, grabPerfs[idx]));
+    grabPromises = targets.map((display, idx) =>
+      grabDisplay(display, grabPerfs[idx], onPortalPicker),
+    );
   }
 
   for (let i = 0; i < targets.length; i++) {
@@ -150,11 +172,12 @@ export async function startCapture(
       frameId: null,
       perf: statePerf,
       isWarm: Boolean(reused),
-      reusable: isStandby,
+      painted: false,
       init: grab.then((frame) => {
         if (session !== current || win.isDestroyed()) throw new Error('Capture ended');
         const frameT0 = performance.now();
         const frameId = putFrame(frame);
+        state.frameId = frameId;
         statePerf.putFrame = roundMs(performance.now() - frameT0);
         const initT0 = performance.now();
         const init = buildInit(
@@ -168,33 +191,29 @@ export async function startCapture(
         statePerf.buildInit = roundMs(performance.now() - initT0);
         Object.assign(statePerf, grabPerf);
         statePerf.init_ready = roundMs(performance.now() - startedAt);
-        state.frameId = frameId;
         return init;
       }),
     };
-    if (isStandby) {
-      // Recycled overlay is already booted and listening for `overlay:reset`.
-      void state.init.then(
-        (init) => {
-          if (session === current && !win.isDestroyed()) send(win, 'overlay:reset', init);
-        },
-        (error) => {
-          if (session === current) {
-            console.error('[capture] standby capture failed', error);
-            endCapture();
-          }
-        },
-      );
-    } else {
-      // The renderer may close before it asks for the grab result.
-      void state.init.catch(() => undefined);
-      reused?.claim?.(state.init);
-    }
     const contentsId = win.webContents.id;
     current.overlays.set(contentsId, state);
+    if (isStandby) {
+      // Recycled overlay is already booted and listening for `overlay:reset`.
+      void state.init
+        .then((init) => {
+          if (session === current && !win.isDestroyed()) send(win, 'overlay:reset', init);
+        })
+        .catch((error) => recoverCapture(current, 'could not reset warm overlay', error));
+    } else {
+      // The renderer may never get far enough to invoke overlay:init.
+      void state.init.catch((error) =>
+        recoverCapture(current, 'could not initialize overlay', error),
+      );
+      reused?.claim?.(state.init);
+    }
   }
 
-  await Promise.allSettled(grabPromises);
+  await Promise.race([Promise.allSettled(grabPromises), current.ended]);
+  if (usedPortalPicker && !current.finishing && !allOverlaysVisible(current)) watchOpening();
 }
 
 function buildInit(
@@ -273,12 +292,8 @@ function attachOverlayLifecycle(win: BrowserWindow): void {
       if (state) {
         if (state.frameId) releaseFrame(state.frameId);
         session.overlays.delete(contentsId);
-        if (session.overlays.size === 0) {
-          const finished = session;
-          session = null;
-          finished.end();
-          schedulePrewarm();
-        }
+        if (session.overlays.size === 0) endCapture();
+        else if (!session.finishing && allOverlaysVisible(session)) clearTimeout(session.watchdog);
       }
     }
   });
@@ -319,9 +334,31 @@ async function placeOnNiri(
   if (cursorState) await placeOverlay(cursorState.win, cursorState.display, true);
 }
 
-function focusFirstOverlay(): void {
-  const first = session?.overlays.values().next().value;
-  first?.win.focus();
+function overlayIsVisible(win: BrowserWindow): boolean {
+  return !win.isDestroyed() && win.isVisible();
+}
+
+function allOverlaysVisible(current: Session): boolean {
+  return (
+    current.overlays.size > 0 &&
+    [...current.overlays.values()].every(({ painted, win }) => painted && overlayIsVisible(win))
+  );
+}
+
+function watchCapture(current: Session, timeout: number, reason: string): void {
+  if (session !== current) return;
+  clearTimeout(current.watchdog);
+  current.watchdog = setTimeout(() => {
+    if (current.finishing || !allOverlaysVisible(current)) recoverCapture(current, reason);
+  }, timeout);
+}
+
+function recoverCapture(current: Session, reason: string, error?: unknown): void {
+  if (session !== current) return;
+  const message = `[capture] recovering ${current.mode} session: ${reason}`;
+  if (error === undefined) console.warn(message);
+  else console.warn(message, error);
+  closeSession(current, false);
 }
 
 /**
@@ -334,14 +371,19 @@ export function endCapture(owner?: BrowserWindow): void {
   if (!current || (owner && ![...current.overlays.values()].some(({ win }) => win === owner))) {
     return;
   }
+  closeSession(current, true);
+}
+
+function closeSession(current: Session, recycle: boolean): void {
   session = null;
+  clearTimeout(current.watchdog);
   current.end();
   const keepWarm = getSettings().capture.instantCapture && !quitting;
   for (const state of current.overlays.values()) {
     const { win, display, frameId } = state;
     if (frameId) releaseFrame(frameId);
     if (win.isDestroyed()) continue;
-    if (keepWarm && state.reusable) {
+    if (keepWarm && recycle && state.painted) {
       if (isLinux && win.isFullScreen?.()) win.setFullScreen(false);
       win.hide();
       send(win, 'overlay:standby', undefined);
@@ -510,8 +552,10 @@ function schedulePrewarm(): void {
 
 /** Hides overlays immediately (e.g. while an image is being encoded) without destroying them. */
 export function hideOverlays(): void {
-  if (session) session.finishing = true;
-  for (const { win } of session?.overlays.values() ?? []) if (!win.isDestroyed()) win.hide();
+  if (!session || session.finishing) return;
+  session.finishing = true;
+  watchCapture(session, CAPTURE_TIMEOUT_MS, 'capture did not finish');
+  for (const { win } of session.overlays.values()) if (!win.isDestroyed()) win.hide();
 }
 
 export function overlayDisplay(win: BrowserWindow): Display | undefined {
@@ -533,8 +577,8 @@ handle('overlay:init', (_req, { win }) => {
 
 handle('overlay:painted', (paintedPerf, { win }) => {
   const state = session?.overlays.get(win.webContents.id);
-  if (!session || !state) return;
-  state.reusable = true;
+  if (!session || !state || state.painted) return;
+  state.painted = true;
   if (session.finishing) return;
   const ipcLatency = paintedPerf
     ? Math.max(0, roundMs(epochMs() - paintedPerf.sentEpochMs))
@@ -544,6 +588,7 @@ handle('overlay:painted', (paintedPerf, { win }) => {
   if (isLinux) win.setFullScreen(true);
   const showT0 = performance.now();
   win.show();
+  if (allOverlaysVisible(session)) clearTimeout(session.watchdog);
   if (state.display.id === session.cursorId) win.focus();
   if (isNiri) void placeOnNiri(session, state.display, win, session.cursorId);
   const winShowMs = roundMs(performance.now() - showT0);

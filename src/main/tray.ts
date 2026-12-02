@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { Menu, type MenuItemConstructorOptions, nativeImage, Tray } from 'electron';
 import type { HotkeyAction, Settings } from '../shared/settings';
@@ -6,11 +7,73 @@ import type { AppAction } from './cli';
 import { paths } from './paths';
 
 let tray: Tray | null = null;
+const WATCHER = 'org.kde.StatusNotifierWatcher';
+const WATCHER_STARTUP_MS = 60_000;
+const WATCHER_RETRY_MS = 500;
+const WATCHER_IDLE_MS = 30_000;
 
-export function createTray(): Tray {
-  tray = new Tray(icon(false));
-  tray.setToolTip('anyshot');
-  return tray;
+/** Returns the unique owner, null if there is no watcher, or undefined if the bus is unavailable. */
+function watcherOwner(): Promise<string | null | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      'gdbus',
+      [
+        'call',
+        '--session',
+        '--dest',
+        'org.freedesktop.DBus',
+        '--object-path',
+        '/org/freedesktop/DBus',
+        '--method',
+        'org.freedesktop.DBus.GetNameOwner',
+        WATCHER,
+      ],
+      { timeout: 2000, env: { ...process.env, LC_ALL: 'C' } },
+      (error, stdout, stderr) => {
+        if (error) {
+          resolve(stderr.includes('org.freedesktop.DBus.Error.NameHasNoOwner') ? null : undefined);
+        } else {
+          resolve(stdout.match(/'(:[^']+)'/)?.[1]);
+        }
+      },
+    );
+  });
+}
+
+/** Starts the tray without delaying hotkeys or CLI dispatch. */
+export function startTray(refresh: () => void): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let owner: string | null = null;
+  const startupDeadline = Date.now() + WATCHER_STARTUP_MS;
+
+  const create = () => {
+    tray?.destroy();
+    tray = new Tray(icon(appState.recording));
+    refresh();
+  };
+
+  const check = async () => {
+    const next = await watcherOwner();
+    if (stopped) return;
+    const waiting = !tray && next === null && Date.now() < startupDeadline;
+    // Chromium chooses its Linux tray backend at construction. A new owner can
+    // also replace the watcher between checks without an observable gap.
+    if ((!tray && !waiting) || (next && next !== owner)) create();
+    if (next !== undefined) owner = next;
+    timer = setTimeout(check, waiting ? WATCHER_RETRY_MS : WATCHER_IDLE_MS);
+    timer.unref();
+  };
+
+  if (process.platform === 'linux') void check();
+  else create();
+
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    tray?.destroy();
+    tray = null;
+  };
 }
 
 function icon(recording: boolean) {

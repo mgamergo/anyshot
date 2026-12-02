@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appState } from '../../src/main/app-state';
 import {
+  CAPTURE_TIMEOUT_MS,
   dropWarm,
   endCapture,
   isCapturing,
@@ -10,12 +11,14 @@ import {
   WARM_IDLE_MS,
 } from '../../src/main/capture/session';
 import { frameCount, type Frame } from '../../src/main/frames';
+import { registerIpc } from '../../src/main/ipc-handlers';
+import type { OverlayInit } from '../../src/shared/ipc';
 
 const { createWindow, send, grabDisplay, state, handlers } = vi.hoisted(() => ({
   createWindow: vi.fn(),
   send: vi.fn(),
-  grabDisplay: vi.fn<() => Promise<Frame>>(),
-  state: { instantCapture: false, nextId: 1 },
+  grabDisplay: vi.fn<typeof import('../../src/main/capture/grab').grabDisplay>(),
+  state: { instantCapture: false, nextId: 1, displayCount: 1 },
   handlers: new Map<string, (req: unknown, ctx: { win: Overlay }) => unknown>(),
 }));
 
@@ -26,11 +29,15 @@ vi.mock('electron', () => {
     screen: {
       getCursorScreenPoint: () => ({ x: 0, y: 0 }),
       getDisplayNearestPoint: () => display,
-      getAllDisplays: () => [display],
+      getAllDisplays: () =>
+        state.displayCount === 1
+          ? [display]
+          : [display, { id: 2, scaleFactor: 1.1, bounds: { ...display.bounds, x: 1 } }],
     },
   };
 });
-vi.mock('../../src/main/capture/grab', () => ({ grabDisplay }));
+vi.mock('../../src/main/capture/grab', () => ({ grabDisplay, grabDisplays: undefined }));
+vi.mock('../../src/main/capture/niri', () => ({ isNiri: false }));
 vi.mock('../../src/main/windows', () => ({ createWindow, send }));
 vi.mock('../../src/main/ipc', () => ({
   handle: (channel: string, fn: (req: unknown, ctx: { win: Overlay }) => unknown) => {
@@ -39,6 +46,7 @@ vi.mock('../../src/main/ipc', () => ({
 }));
 vi.mock('../../src/main/settings-store', () => ({
   getSettings: () => ({ capture: { instantCapture: state.instantCapture, instantPreview: false } }),
+  onSettingsChanged: () => {},
 }));
 vi.mock('../../src/main/test-hooks', () => ({ recordTiming: () => {} }));
 
@@ -50,8 +58,14 @@ class Overlay extends EventEmitter {
   setBounds = vi.fn();
   setFullScreen = vi.fn();
   isFullScreen = () => false;
-  show = vi.fn();
-  hide = vi.fn();
+  visible = false;
+  isVisible = () => this.visible;
+  show = vi.fn(() => {
+    this.visible = true;
+  });
+  hide = vi.fn(() => {
+    this.visible = false;
+  });
   focus = vi.fn();
   closed = false;
 
@@ -68,6 +82,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   state.instantCapture = false;
   state.nextId = 1;
+  state.displayCount = 1;
   createWindow.mockReset().mockImplementation(() => new Overlay());
   send.mockReset();
   grabDisplay.mockReset().mockResolvedValue(frame);
@@ -77,6 +92,7 @@ afterEach(() => {
   endCapture();
   dropWarm();
   appState.delaySeconds = 0;
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -150,6 +166,7 @@ describe('capture sessions', () => {
     );
 
     // Returning to standby starts the 30s idle auto-unload timer.
+    handlers.get('overlay:painted')?.(undefined, { win });
     endCapture();
     await vi.advanceTimersByTimeAsync(WARM_IDLE_MS - 1);
     expect(win.isDestroyed()).toBe(false);
@@ -168,15 +185,15 @@ describe('capture sessions', () => {
     expect(createWindow).toHaveBeenCalledTimes(1);
     const prewarmed = createWindow.mock.results[0]?.value as Overlay;
 
-    // Starting a capture at 20s cancels the 30s idle timer so the window stays alive past 30s.
+    // A visible capture can outlive the warm idle timer and the opening watchdog.
     await vi.advanceTimersByTimeAsync(20_000);
     await startCapture('area');
     expect(createWindow).toHaveBeenCalledTimes(1);
+    handlers.get('overlay:painted')?.(undefined, { win: prewarmed });
     await vi.advanceTimersByTimeAsync(15_000);
     expect(prewarmed.isDestroyed()).toBe(false);
 
-    // Painted + endCapture restarts the 30s idle window from scratch.
-    handlers.get('overlay:painted')?.(undefined, { win: prewarmed });
+    // Ending the capture restarts the 30s idle window from scratch.
     endCapture();
     await vi.advanceTimersByTimeAsync(WARM_IDLE_MS - 1);
     expect(prewarmed.isDestroyed()).toBe(false);
@@ -192,15 +209,15 @@ describe('capture sessions', () => {
     endCapture();
 
     grabDisplay.mockRejectedValueOnce(new Error('grab failed'));
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      await startCapture('area');
-      await Promise.resolve();
-      expect(isCapturing()).toBe(false);
-      expect(send).not.toHaveBeenCalledWith(win, 'overlay:reset', expect.anything());
-    } finally {
-      errorSpy.mockRestore();
-    }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await startCapture('area');
+    expect(isCapturing()).toBe(false);
+    expect(win.isDestroyed()).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('could not reset'),
+      expect.any(Error),
+    );
+    expect(send).not.toHaveBeenCalledWith(win, 'overlay:reset', expect.anything());
   });
 
   it('destroys an active overlay and ends the session on render-process-gone', async () => {
@@ -226,5 +243,115 @@ describe('capture sessions', () => {
     endCapture();
     expect(win.isDestroyed()).toBe(false);
     expect(send).toHaveBeenCalledWith(win, 'overlay:standby', undefined);
+  });
+
+  it('destroys the whole session when only one display becomes visible', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    state.instantCapture = true;
+    state.displayCount = 2;
+    await startCapture('area');
+    const [first, second] = createWindow.mock.results.map(({ value }) => value as Overlay);
+    if (!first || !second) throw new Error('Expected one overlay per display');
+    handlers.get('overlay:painted')?.(undefined, { win: second });
+    await startCapture('area');
+    expect(first.focus).not.toHaveBeenCalled();
+    expect(second.focus).toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS);
+    expect(isCapturing()).toBe(false);
+    expect(first.isDestroyed()).toBe(true);
+    expect(second.isDestroyed()).toBe(true);
+    expect(frameCount()).toBe(0);
+    expect(send).not.toHaveBeenCalledWith(second, 'overlay:standby', undefined);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('overlays did not become visible'));
+  });
+
+  it('starts a new capture on the next hotkey when a warm reset is stuck', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    state.instantCapture = true;
+    await startCapture('area');
+    const old = createWindow.mock.results[0]?.value as Overlay;
+    handlers.get('overlay:painted')?.(undefined, { win: old });
+    endCapture();
+    await startCapture('area');
+    expect(createWindow).toHaveBeenCalledTimes(1);
+    send.mockClear();
+
+    await startCapture('area');
+    expect(old.isDestroyed()).toBe(true);
+    expect(send).not.toHaveBeenCalledWith(old, 'overlay:standby', undefined);
+    expect(createWindow).toHaveBeenCalledTimes(2);
+    handlers.get('overlay:cancel')?.(undefined, { win: old });
+    expect(isCapturing()).toBe(true);
+    expect(frameCount()).toBe(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('while all overlays were hidden'));
+  });
+
+  it('expires finishing and unblocks queued hotkeys without recycling that overlay', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    state.instantCapture = true;
+    await startCapture('area');
+    const old = createWindow.mock.results[0]?.value as Overlay;
+    handlers.get('overlay:painted')?.(undefined, { win: old });
+    handlers.get('overlay:hide')?.(undefined, { win: old });
+    const nextCaptures = Promise.all([startCapture('area'), startCapture('area')]);
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS - 1);
+    handlers.get('overlay:hide')?.(undefined, { win: old });
+    expect(createWindow).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await nextCaptures;
+    expect(old.isDestroyed()).toBe(true);
+    expect(send).not.toHaveBeenCalledWith(old, 'overlay:standby', undefined);
+    expect(createWindow).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('capture did not finish'));
+  });
+
+  it('recovers even when the display grab never settles', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    grabDisplay.mockReturnValue(new Promise(() => {}));
+    const started = startCapture('area');
+
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS);
+    await started;
+    expect(isCapturing()).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('overlays did not become visible'));
+  });
+
+  it('gives the Wayland picker time to respond before starting the overlay deadline', async () => {
+    let resolveGrab = (_frame: Frame) => {};
+    grabDisplay.mockImplementation((_display, _perf, onPortalPicker) => {
+      onPortalPicker?.();
+      return new Promise((resolve) => {
+        resolveGrab = resolve;
+      });
+    });
+    const started = startCapture('area');
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS * 2);
+    expect(isCapturing()).toBe(true);
+
+    resolveGrab(frame);
+    await started;
+    const win = createWindow.mock.results[0]?.value as Overlay;
+    handlers.get('overlay:painted')?.(undefined, { win });
+    expect(win.isVisible()).toBe(true);
+  });
+
+  it('ends the session immediately when raw delivery fails during crop', async () => {
+    registerIpc();
+    grabDisplay.mockResolvedValueOnce({ ...frame, rgba: new Uint8Array(0) });
+    await startCapture('area');
+    const win = createWindow.mock.results[0]?.value as Overlay;
+    const init = (await handlers.get('overlay:init')?.(undefined, { win })) as OverlayInit;
+    handlers.get('overlay:hide')?.(undefined, { win });
+
+    const deliver = handlers.get('capture:deliver-raw');
+    if (!deliver) throw new Error('Expected raw delivery handler');
+    await expect(
+      deliver({ action: 'quick', frameId: init.frameId, crop: init.bounds }, { win }),
+    ).rejects.toThrow('RGBA buffer too small');
+    expect(isCapturing()).toBe(false);
+    expect(win.isDestroyed()).toBe(true);
+    expect(frameCount()).toBe(0);
   });
 });

@@ -101,7 +101,11 @@ function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promis
 }
 
 /** Grabs one display at full physical resolution as raw RGBA. */
-export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise<Frame> {
+export async function grabDisplay(
+  display: Display,
+  perf?: PerfMetrics,
+  onPortalPicker?: () => boolean,
+): Promise<Frame> {
   const grabT0 = performance.now();
   const grimBin = grimBackend();
   if (grimBin) {
@@ -148,7 +152,7 @@ export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise
       console.warn('[capture] native grab failed, falling back', error);
     }
   }
-  const frame = await grabWithDesktopCapturer(display, perf);
+  const frame = await grabWithDesktopCapturer(display, perf, onPortalPicker);
   if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
   return frame;
 }
@@ -157,11 +161,15 @@ export async function grabDisplay(display: Display, perf?: PerfMetrics): Promise
  * Grabs all requested displays concurrently. Calls `ns.Monitor.all()` once and
  * captures every display in parallel via `Promise.all`.
  */
-export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): Promise<Frame[]> {
+export async function grabDisplays(
+  displays: Display[],
+  perfs?: PerfMetrics[],
+  onPortalPicker?: () => boolean,
+): Promise<Frame[]> {
   if (displays.length === 0) return [];
   if (displays.length === 1) {
     const first = displays[0];
-    return first ? [await grabDisplay(first, perfs?.[0])] : [];
+    return first ? [await grabDisplay(first, perfs?.[0], onPortalPicker)] : [];
   }
   const grabT0 = performance.now();
   // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
@@ -248,7 +256,7 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
     const display = displays[idx];
     if (!display) continue;
     const perf = perfs?.[idx];
-    const frame = await grabWithDesktopCapturer(display, perf);
+    const frame = await grabWithDesktopCapturer(display, perf, onPortalPicker);
     if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
     frames[idx] = frame;
   }
@@ -259,10 +267,16 @@ export async function grabDisplays(displays: Display[], perfs?: PerfMetrics[]): 
  * Electron's own capturer. On Wayland this goes through the desktop's
  * screen-share portal and may show a system picker.
  */
-async function grabWithDesktopCapturer(display: Display, perf?: PerfMetrics): Promise<Frame> {
+async function grabWithDesktopCapturer(
+  display: Display,
+  perf?: PerfMetrics,
+  onPortalPicker?: () => boolean,
+): Promise<Frame> {
   const width = Math.round(display.bounds.width * display.scaleFactor);
   const height = Math.round(display.bounds.height * display.scaleFactor);
   const srcT0 = performance.now();
+  // Give the capture session a chance to extend its deadline or decline a late picker.
+  if (isWayland && onPortalPicker?.() === false) throw new Error('Capture ended');
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
     thumbnailSize: { width, height },

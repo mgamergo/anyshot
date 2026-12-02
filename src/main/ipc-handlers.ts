@@ -1,6 +1,6 @@
 import { release } from 'node:os';
 import { app, type BrowserWindow, shell } from 'electron';
-import type { DeliverRequest, EncodedImage, WindowKind } from '../shared/ipc';
+import type { DeliverRawRequest, DeliverRequest, EncodedImage, WindowKind } from '../shared/ipc';
 import {
   type DeliverPerf,
   epochMs,
@@ -53,6 +53,61 @@ function logDeliverPerf(
 
 function transferMs(perf: DeliverPerf | undefined): number | undefined {
   return perf ? Math.max(0, roundMs(epochMs() - perf.sentEpochMs)) : undefined;
+}
+
+function encodeRawDelivery(request: DeliverRawRequest) {
+  const frame = getFrame(request.frameId);
+  if (!frame) throw new Error(`Frame ${request.frameId} is no longer available`);
+
+  const cropT0 = performance.now();
+  const cropped = cropRgba(frame.rgba, frame.width, frame.height, request.crop);
+  const rawCropMs = roundMs(performance.now() - cropT0);
+
+  const pngT0 = performance.now();
+  const pngBuf = encodeFastPng(cropped.rgba, cropped.width, cropped.height);
+  const fastPngEncodeMs = roundMs(performance.now() - pngT0);
+
+  const settings = getSettings();
+  const needsSave =
+    request.action === 'save' ||
+    request.action === 'saveAs' ||
+    (request.action === 'quick' && settings.capture.quickAction.includes('save'));
+  let saveEncodeMs: number | undefined;
+  let saveImage: EncodedImage | undefined;
+  if (needsSave && settings.output.imageFormat !== 'png') {
+    const saveT0 = performance.now();
+    const encoded = encodeSaveFormat(
+      cropped.rgba,
+      cropped.width,
+      cropped.height,
+      pngBuf,
+      settings.output.imageFormat,
+      settings.output.imageQuality,
+    );
+    saveEncodeMs = roundMs(performance.now() - saveT0);
+    saveImage = {
+      bytes: bufferToArrayBuffer(encoded.bytes),
+      mime: encoded.mime,
+      width: cropped.width,
+      height: cropped.height,
+    };
+  }
+
+  const deliverRequest: DeliverRequest = {
+    action: request.action,
+    image: {
+      bytes: bufferToArrayBuffer(pngBuf),
+      mime: 'image/png',
+      width: cropped.width,
+      height: cropped.height,
+    },
+    ...(saveImage ? { saveImage } : {}),
+    ...(request.screenRect ? { screenRect: request.screenRect } : {}),
+    ...(request.quiet !== undefined ? { quiet: request.quiet } : {}),
+    ...(request.perf ? { perf: request.perf } : {}),
+  };
+
+  return { deliverRequest, pngBuf, rawCropMs, fastPngEncodeMs, saveEncodeMs };
 }
 
 /** Handlers shared by all windows. Feature modules register their own on import. */
@@ -109,65 +164,19 @@ export function registerIpc(): void {
   handle('capture:deliver-raw', async (request, { kind, win }) => {
     const handlerStart = performance.now();
     const ipcTransferMs = transferMs(request.perf);
-    const frame = getFrame(request.frameId);
-    if (!frame) {
-      (await import('./capture/session')).endCapture(win);
-      throw new Error(`Frame ${request.frameId} is no longer available`);
+    const { endCapture } = await import('./capture/session');
+    let encoded: ReturnType<typeof encodeRawDelivery>;
+    let endCaptureMs: number;
+    try {
+      encoded = encodeRawDelivery(request);
+    } finally {
+      const endCaptureT0 = performance.now();
+      endCapture(win);
+      endCaptureMs = roundMs(performance.now() - endCaptureT0);
     }
 
-    const cropT0 = performance.now();
-    const cropped = cropRgba(frame.rgba, frame.width, frame.height, request.crop);
-    const rawCropMs = roundMs(performance.now() - cropT0);
-
-    const pngT0 = performance.now();
-    const pngBuf = encodeFastPng(cropped.rgba, cropped.width, cropped.height);
-    const fastPngEncodeMs = roundMs(performance.now() - pngT0);
-
-    const settings = getSettings();
-    const needsSave =
-      request.action === 'save' ||
-      request.action === 'saveAs' ||
-      (request.action === 'quick' && settings.capture.quickAction.includes('save'));
-    let saveEncodeMs: number | undefined;
-    let saveImage: EncodedImage | undefined;
-    if (needsSave && settings.output.imageFormat !== 'png') {
-      const saveT0 = performance.now();
-      const encoded = encodeSaveFormat(
-        cropped.rgba,
-        cropped.width,
-        cropped.height,
-        pngBuf,
-        settings.output.imageFormat,
-        settings.output.imageQuality,
-      );
-      saveEncodeMs = roundMs(performance.now() - saveT0);
-      saveImage = {
-        bytes: bufferToArrayBuffer(encoded.bytes),
-        mime: encoded.mime,
-        width: cropped.width,
-        height: cropped.height,
-      };
-    }
-
-    // Cropping & encoding are done; close the overlay and release all display frames now.
-    const endCaptureT0 = performance.now();
-    (await import('./capture/session')).endCapture(win);
-    const endCaptureMs = roundMs(performance.now() - endCaptureT0);
-
-    const deliverRequest: DeliverRequest = {
-      action: request.action,
-      image: {
-        bytes: bufferToArrayBuffer(pngBuf),
-        mime: 'image/png',
-        width: cropped.width,
-        height: cropped.height,
-      },
-      ...(saveImage ? { saveImage } : {}),
-      ...(request.screenRect ? { screenRect: request.screenRect } : {}),
-      ...(request.quiet !== undefined ? { quiet: request.quiet } : {}),
-      ...(request.perf ? { perf: request.perf } : {}),
-    };
-
+    const { deliverRequest, pngBuf, rawCropMs, fastPngEncodeMs, saveEncodeMs } = encoded;
+    const { image, saveImage } = deliverRequest;
     const deliverPerf: PerfMetrics = {};
     try {
       return await (await import('./deliver')).deliver(deliverRequest, undefined, deliverPerf, () =>
@@ -179,8 +188,8 @@ export function registerIpc(): void {
           action: request.action,
           kind: kind as WindowKind,
           fastPath: true,
-          width: cropped.width,
-          height: cropped.height,
+          width: image.width,
+          height: image.height,
           pngBytes: pngBuf.byteLength,
           ...(saveImage ? { saveBytes: saveImage.bytes.byteLength } : {}),
         },
