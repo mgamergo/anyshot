@@ -11,33 +11,53 @@ const WATCHER = 'org.kde.StatusNotifierWatcher';
 const WATCHER_STARTUP_MS = 60_000;
 const WATCHER_RETRY_MS = 500;
 const WATCHER_IDLE_MS = 30_000;
+const HELPER_UNAVAILABLE = Symbol('D-Bus helper unavailable');
 
-/** Returns the unique owner, null if there is no watcher, or undefined if the bus is unavailable. */
-function watcherOwner(): Promise<string | null | undefined> {
+function queryWatcherOwner(
+  helper: string,
+  args: string[],
+): Promise<string | null | undefined | typeof HELPER_UNAVAILABLE> {
   return new Promise((resolve) => {
     execFile(
-      'gdbus',
-      [
-        'call',
-        '--session',
-        '--dest',
-        'org.freedesktop.DBus',
-        '--object-path',
-        '/org/freedesktop/DBus',
-        '--method',
-        'org.freedesktop.DBus.GetNameOwner',
-        WATCHER,
-      ],
+      helper,
+      args,
       { timeout: 2000, env: { ...process.env, LC_ALL: 'C' } },
       (error, stdout, stderr) => {
-        if (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
+          resolve(HELPER_UNAVAILABLE);
+        } else if (error) {
           resolve(stderr.includes('org.freedesktop.DBus.Error.NameHasNoOwner') ? null : undefined);
         } else {
-          resolve(stdout.match(/'(:[^']+)'/)?.[1]);
+          resolve(stdout.match(/['"](:[^'"]+)['"]/)?.[1]);
         }
       },
     );
   });
+}
+
+/** Returns the unique owner, null if there is no watcher, or undefined if the query failed. */
+async function watcherOwner(): Promise<string | null | undefined> {
+  const owner = await queryWatcherOwner('gdbus', [
+    'call',
+    '--session',
+    '--dest',
+    'org.freedesktop.DBus',
+    '--object-path',
+    '/org/freedesktop/DBus',
+    '--method',
+    'org.freedesktop.DBus.GetNameOwner',
+    WATCHER,
+  ]);
+  if (owner !== HELPER_UNAVAILABLE) return owner;
+  const fallback = await queryWatcherOwner('dbus-send', [
+    '--session',
+    '--print-reply',
+    '--dest=org.freedesktop.DBus',
+    '/org/freedesktop/DBus',
+    'org.freedesktop.DBus.GetNameOwner',
+    `string:${WATCHER}`,
+  ]);
+  return fallback === HELPER_UNAVAILABLE ? undefined : fallback;
 }
 
 /** Starts the tray without delaying hotkeys or CLI dispatch. */

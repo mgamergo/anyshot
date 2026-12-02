@@ -11,6 +11,10 @@ type NodeScreenshots = typeof import('node-screenshots');
 
 const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
 const forced = process.env.ANYSHOT_CAPTURE_BACKEND;
+export const GRIM_TIMEOUT_MS = 10_000;
+const DESKTOP_CAPTURE_TIMEOUT_MS = isWayland ? 60_000 : 5000;
+
+type BeforeDesktopCapture = (timeoutMs: number) => boolean;
 
 let native: NodeScreenshots | null | undefined;
 
@@ -82,7 +86,7 @@ function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promis
     execFile(
       bin,
       ['-t', 'ppm', ...target, '-'],
-      { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: 10_000 },
+      { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: GRIM_TIMEOUT_MS },
       (error, stdout, stderr) => {
         if (error) {
           reject(new Error(`grim failed: ${stderr.toString().trim() || error.message}`));
@@ -104,7 +108,7 @@ function grabWithGrim(bin: string, display: Display, perf?: PerfMetrics): Promis
 export async function grabDisplay(
   display: Display,
   perf?: PerfMetrics,
-  onPortalPicker?: () => boolean,
+  beforeDesktopCapture?: BeforeDesktopCapture,
 ): Promise<Frame> {
   const grabT0 = performance.now();
   const grimBin = grimBackend();
@@ -152,7 +156,7 @@ export async function grabDisplay(
       console.warn('[capture] native grab failed, falling back', error);
     }
   }
-  const frame = await grabWithDesktopCapturer(display, perf, onPortalPicker);
+  const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
   if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
   return frame;
 }
@@ -164,12 +168,12 @@ export async function grabDisplay(
 export async function grabDisplays(
   displays: Display[],
   perfs?: PerfMetrics[],
-  onPortalPicker?: () => boolean,
+  beforeDesktopCapture?: BeforeDesktopCapture,
 ): Promise<Frame[]> {
   if (displays.length === 0) return [];
   if (displays.length === 1) {
     const first = displays[0];
-    return first ? [await grabDisplay(first, perfs?.[0], onPortalPicker)] : [];
+    return first ? [await grabDisplay(first, perfs?.[0], beforeDesktopCapture)] : [];
   }
   const grabT0 = performance.now();
   // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
@@ -256,7 +260,7 @@ export async function grabDisplays(
     const display = displays[idx];
     if (!display) continue;
     const perf = perfs?.[idx];
-    const frame = await grabWithDesktopCapturer(display, perf, onPortalPicker);
+    const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
     if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
     frames[idx] = frame;
   }
@@ -270,17 +274,25 @@ export async function grabDisplays(
 async function grabWithDesktopCapturer(
   display: Display,
   perf?: PerfMetrics,
-  onPortalPicker?: () => boolean,
+  beforeDesktopCapture?: BeforeDesktopCapture,
 ): Promise<Frame> {
   const width = Math.round(display.bounds.width * display.scaleFactor);
   const height = Math.round(display.bounds.height * display.scaleFactor);
   const srcT0 = performance.now();
-  // Give the capture session a chance to extend its deadline or decline a late picker.
-  if (isWayland && onPortalPicker?.() === false) throw new Error('Capture ended');
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width, height },
-  });
+  // A closed session can decline a fallback before Electron opens a picker.
+  if (beforeDesktopCapture?.(DESKTOP_CAPTURE_TIMEOUT_MS) === false) {
+    throw new Error('Capture ended');
+  }
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const sources = await Promise.race([
+    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width, height } }),
+    new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error('Screen source selection timed out')),
+        DESKTOP_CAPTURE_TIMEOUT_MS,
+      );
+    }),
+  ]).finally(() => clearTimeout(timeout));
   if (perf) perf.desktopCapturer_getSources = roundMs(performance.now() - srcT0);
   const source = sources.find((s) => s.display_id === String(display.id)) ?? sources[0];
   if (!source) throw new Error('No screen source available');

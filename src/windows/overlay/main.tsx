@@ -764,7 +764,11 @@ async function activate(
     if (currentAnnotator.view.paintPerf) perf.merge(currentAnnotator.view.paintPerf);
     perf.mark('boot_active_total', activeStart);
     perf.mark('boot_total');
-    void api.invoke('overlay:painted', { metrics: perf.metrics, sentEpochMs: epochMs() });
+    void api.invoke('overlay:painted', {
+      frameId: nextInit.frameId,
+      metrics: perf.metrics,
+      sentEpochMs: epochMs(),
+    });
   } catch (error) {
     console.error(`[overlay] failed to ${action}`, error);
     if (gen === sessionGen) void api.invoke('overlay:cancel');

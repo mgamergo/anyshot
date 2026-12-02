@@ -30,16 +30,17 @@ export type UpdateCheckResult =
   | { state: 'unavailable'; message: string }
   | { state: 'error'; message: string };
 
-/** Linux package updates need a graphical way to authorize the package manager. */
+/** Debian updates use pkexec to authorize the package manager. */
 export function canSelfUpdate(
   platform: string,
   env: Record<string, string | undefined>,
   packageType?: string,
-  hasGraphicalSudo = false,
+  hasPkexec = false,
 ): boolean {
   if (platform === 'win32') return true;
   if (platform !== 'linux') return false;
-  if (packageType === 'deb' || packageType === 'rpm') return hasGraphicalSudo;
+  if (packageType === 'deb') return hasPkexec;
+  if (packageType === 'rpm') return false;
   return !!env.APPIMAGE;
 }
 
@@ -54,7 +55,7 @@ export function installKind(
   if (platform === 'win32') return 'Windows installer';
   if (platform === 'linux') {
     if (packageType === 'deb') return 'Debian package';
-    if (packageType === 'rpm') return 'RPM package';
+    if (packageType === 'rpm') return 'RPM package (manual updates)';
     if (env.APPIMAGE) return 'AppImage';
   }
   return 'Packaged';

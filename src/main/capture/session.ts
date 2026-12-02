@@ -10,7 +10,7 @@ import { getSettings } from '../settings-store';
 import { SYSTEM_AUDIO_AVAILABLE } from '../system-audio';
 import { recordTiming } from '../test-hooks';
 import { createWindow, send } from '../windows';
-import { grabDisplay, grabDisplays } from './grab';
+import { GRIM_TIMEOUT_MS, grabDisplay, grabDisplays } from './grab';
 import { focusedDisplay, isNiri, overlayTitle, placeOverlay } from './niri';
 
 interface OverlayState {
@@ -35,6 +35,7 @@ interface Session {
   /** Overlays are hidden while the result is encoded; the session ends soon. */
   finishing: boolean;
   watchdog?: ReturnType<typeof setTimeout>;
+  deadline?: number;
   ended: Promise<void>;
   end: () => void;
 }
@@ -46,7 +47,6 @@ let lastArea: { displayId: number; rect: Rect } | null = null;
 
 const isLinux = process.platform === 'linux';
 export const CAPTURE_TIMEOUT_MS = 5000;
-const PORTAL_PICKER_TIMEOUT_MS = 60_000;
 export const WARM_IDLE_MS = 30_000;
 
 export function isCapturing(): boolean {
@@ -72,6 +72,7 @@ export async function startCapture(
       visible.win.focus();
       return;
     }
+    if (session.deadline !== undefined && performance.now() < session.deadline) return;
     recoverCapture(session, 'a new capture was requested while all overlays were hidden');
   }
   const delay = appState.delaySeconds;
@@ -128,16 +129,21 @@ export async function startCapture(
   // Kick off all display grabs concurrently BEFORE window lookup/creation so they overlap
   // and no newly shown overlay can ever land in another display's grab.
   const grabPerfs: PerfMetrics[] = targets.map(() => ({}));
-  let usedPortalPicker = false;
-  const onPortalPicker = () => {
-    if (session !== current) return false;
-    usedPortalPicker = true;
-    watchCapture(current, PORTAL_PICKER_TIMEOUT_MS, 'screen picker did not finish');
+  watchCapture(current, GRIM_TIMEOUT_MS + CAPTURE_TIMEOUT_MS, 'display grab did not finish');
+  const beforeDesktopCapture = (timeoutMs: number) => {
+    if (
+      session !== current ||
+      current.finishing ||
+      (current.deadline !== undefined && performance.now() >= current.deadline)
+    )
+      return false;
+    // Each display gets its own bounded fallback, including time for a Wayland picker.
+    watchCapture(current, timeoutMs + CAPTURE_TIMEOUT_MS, 'display grab did not finish');
     return true;
   };
   let grabPromises: Promise<Frame>[];
   if (targets.length > 1 && typeof grabDisplays === 'function') {
-    const allGrabs = grabDisplays(targets, grabPerfs, onPortalPicker);
+    const allGrabs = grabDisplays(targets, grabPerfs, beforeDesktopCapture);
     grabPromises = targets.map((_, idx) =>
       allGrabs.then((frames) => {
         const frame = frames[idx];
@@ -147,7 +153,7 @@ export async function startCapture(
     );
   } else {
     grabPromises = targets.map((display, idx) =>
-      grabDisplay(display, grabPerfs[idx], onPortalPicker),
+      grabDisplay(display, grabPerfs[idx], beforeDesktopCapture),
     );
   }
 
@@ -213,7 +219,7 @@ export async function startCapture(
   }
 
   await Promise.race([Promise.allSettled(grabPromises), current.ended]);
-  if (usedPortalPicker && !current.finishing && !allOverlaysVisible(current)) watchOpening();
+  if (!current.finishing && !allOverlaysVisible(current)) watchOpening();
 }
 
 function buildInit(
@@ -293,7 +299,7 @@ function attachOverlayLifecycle(win: BrowserWindow): void {
         if (state.frameId) releaseFrame(state.frameId);
         session.overlays.delete(contentsId);
         if (session.overlays.size === 0) endCapture();
-        else if (!session.finishing && allOverlaysVisible(session)) clearTimeout(session.watchdog);
+        else if (!session.finishing && allOverlaysVisible(session)) clearWatchdog(session);
       }
     }
   });
@@ -348,9 +354,16 @@ function allOverlaysVisible(current: Session): boolean {
 function watchCapture(current: Session, timeout: number, reason: string): void {
   if (session !== current) return;
   clearTimeout(current.watchdog);
+  current.deadline = performance.now() + timeout;
   current.watchdog = setTimeout(() => {
     if (current.finishing || !allOverlaysVisible(current)) recoverCapture(current, reason);
   }, timeout);
+}
+
+function clearWatchdog(current: Session): void {
+  clearTimeout(current.watchdog);
+  current.watchdog = undefined;
+  current.deadline = undefined;
 }
 
 function recoverCapture(current: Session, reason: string, error?: unknown): void {
@@ -376,7 +389,7 @@ export function endCapture(owner?: BrowserWindow): void {
 
 function closeSession(current: Session, recycle: boolean): void {
   session = null;
-  clearTimeout(current.watchdog);
+  clearWatchdog(current);
   current.end();
   const keepWarm = getSettings().capture.instantCapture && !quitting;
   for (const state of current.overlays.values()) {
@@ -575,40 +588,40 @@ handle('overlay:init', (_req, { win }) => {
   return state.init;
 });
 
-handle('overlay:painted', (paintedPerf, { win }) => {
-  const state = session?.overlays.get(win.webContents.id);
-  if (!session || !state || state.painted) return;
+handle('overlay:painted', ({ frameId, sentEpochMs, metrics: paintedMetrics }, { win }) => {
+  const current = session;
+  if (!current) return;
+  const state = current.overlays.get(win.webContents.id);
+  if (!state || state.win !== win || state.frameId !== frameId || state.painted) return;
   state.painted = true;
-  if (session.finishing) return;
-  const ipcLatency = paintedPerf
-    ? Math.max(0, roundMs(epochMs() - paintedPerf.sentEpochMs))
-    : undefined;
+  if (current.finishing) return;
+  const ipcLatency = Math.max(0, roundMs(epochMs() - sentEpochMs));
   // X11 window managers keep panels above plain always-on-top windows.
   if (isNiri) win.setTitle?.(overlayTitle(state.display));
   if (isLinux) win.setFullScreen(true);
   const showT0 = performance.now();
   win.show();
-  if (allOverlaysVisible(session)) clearTimeout(session.watchdog);
-  if (state.display.id === session.cursorId) win.focus();
-  if (isNiri) void placeOnNiri(session, state.display, win, session.cursorId);
+  if (allOverlaysVisible(current)) clearWatchdog(current);
+  if (state.display.id === current.cursorId) win.focus();
+  if (isNiri) void placeOnNiri(current, state.display, win, current.cursorId);
   const winShowMs = roundMs(performance.now() - showT0);
-  if (!session.shown) {
-    session.shown = true;
-    const overlayShown = roundMs(performance.now() - session.hotkeyAt);
-    recordTiming('hotkeyToOverlay', performance.now() - session.startedAt);
+  if (!current.shown) {
+    current.shown = true;
+    const overlayShown = roundMs(performance.now() - current.hotkeyAt);
+    recordTiming('hotkeyToOverlay', performance.now() - current.startedAt);
     const metrics: PerfMetrics = {
       ...state.perf,
-      ...(paintedPerf?.metrics ?? {}),
-      ...(ipcLatency !== undefined ? { overlay_painted_ipc: ipcLatency } : {}),
+      ...paintedMetrics,
+      overlay_painted_ipc: ipcLatency,
       win_show: winShowMs,
-      startCapture_to_overlay_shown: roundMs(performance.now() - session.startedAt),
+      startCapture_to_overlay_shown: roundMs(performance.now() - current.startedAt),
       overlay_shown: overlayShown,
     };
     logPerf({
       phase: 'open-overlay',
       ts: new Date().toISOString(),
       meta: {
-        mode: session.mode,
+        mode: current.mode,
         warm: state.isWarm,
         width: state.display.bounds.width,
         height: state.display.bounds.height,

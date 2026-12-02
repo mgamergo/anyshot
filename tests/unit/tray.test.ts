@@ -121,6 +121,34 @@ describe.skipIf(process.platform !== 'linux')('Linux tray watcher', () => {
     expect(trays[0]?.destroy).toHaveBeenCalledOnce();
   });
 
+  it('tracks a late watcher through dbus-send when gdbus is missing', async () => {
+    execFile.mockImplementation((file, _args, _options, callback) => {
+      if (file === 'gdbus') {
+        callback(Object.assign(new Error('gdbus not found'), { code: 'ENOENT' }), '', '');
+      } else if (owner) {
+        callback(null, `method return time=1.0\n   string "${owner}"\n`, '');
+      } else {
+        callback(new Error('no owner'), '', 'Error org.freedesktop.DBus.Error.NameHasNoOwner');
+      }
+    });
+    stop = startTray(() => {});
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(trays).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(trays).toHaveLength(1);
+    expect(execFile).toHaveBeenCalledWith(
+      'dbus-send',
+      expect.arrayContaining(['--session', 'string:org.kde.StatusNotifierWatcher']),
+      expect.anything(),
+      expect.any(Function),
+    );
+
+    owner = ':1.10';
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(trays).toHaveLength(2);
+    expect(trays[0]?.destroy).toHaveBeenCalledOnce();
+  });
+
   it('ignores ownership checks that complete after shutdown', async () => {
     execFile.mockReset();
     stop = startTray(() => {});

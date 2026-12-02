@@ -11,19 +11,15 @@ export function readPackageType(): string | undefined {
   }
 }
 
-/** Match electron-updater's graphical helpers and its use of absolute PATH entries. */
-export function hasGraphicalSudo(): boolean {
+/** Finds an executable pkexec in an absolute PATH entry. */
+export function findPkexec(): string | undefined {
   const directories = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute);
-  return ['gksudo', 'kdesudo', 'pkexec', 'beesu'].some((helper) =>
-    directories.some((dir) => {
-      const path = join(dir, helper);
-      try {
-        if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return false;
-        accessSync(path, constants.X_OK);
-        return true;
-      } catch {
-        return false;
-      }
-    }),
-  );
+  for (const dir of directories) {
+    const path = join(dir, 'pkexec');
+    try {
+      if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch {}
+  }
 }

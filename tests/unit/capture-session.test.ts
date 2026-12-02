@@ -14,12 +14,13 @@ import { frameCount, type Frame } from '../../src/main/frames';
 import { registerIpc } from '../../src/main/ipc-handlers';
 import type { OverlayInit } from '../../src/shared/ipc';
 
-const { createWindow, send, grabDisplay, state, handlers } = vi.hoisted(() => ({
+const { createWindow, send, grabDisplay, state, handlers, GRIM_TIMEOUT_MS } = vi.hoisted(() => ({
   createWindow: vi.fn(),
   send: vi.fn(),
   grabDisplay: vi.fn<typeof import('../../src/main/capture/grab').grabDisplay>(),
   state: { instantCapture: false, nextId: 1, displayCount: 1 },
   handlers: new Map<string, (req: unknown, ctx: { win: Overlay }) => unknown>(),
+  GRIM_TIMEOUT_MS: 10_000,
 }));
 
 vi.mock('electron', () => {
@@ -36,7 +37,11 @@ vi.mock('electron', () => {
     },
   };
 });
-vi.mock('../../src/main/capture/grab', () => ({ grabDisplay, grabDisplays: undefined }));
+vi.mock('../../src/main/capture/grab', () => ({
+  grabDisplay,
+  grabDisplays: undefined,
+  GRIM_TIMEOUT_MS,
+}));
 vi.mock('../../src/main/capture/niri', () => ({ isNiri: false }));
 vi.mock('../../src/main/windows', () => ({ createWindow, send }));
 vi.mock('../../src/main/ipc', () => ({
@@ -78,8 +83,16 @@ class Overlay extends EventEmitter {
 
 const frame: Frame = { width: 1, height: 1, rgba: new Uint8Array(4) };
 
+async function paint(win: Overlay, frameId?: string): Promise<string> {
+  const initialize = handlers.get('overlay:init');
+  if (!initialize) throw new Error('Expected overlay init handler');
+  const id = frameId ?? ((await initialize(undefined, { win })) as OverlayInit).frameId;
+  handlers.get('overlay:painted')?.({ frameId: id, metrics: {}, sentEpochMs: 0 }, { win });
+  return id;
+}
+
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   state.instantCapture = false;
   state.nextId = 1;
   state.displayCount = 1;
@@ -131,7 +144,7 @@ describe('capture sessions', () => {
     await startCapture('area');
     expect(createWindow).toHaveBeenCalledTimes(1);
     const firstWin = createWindow.mock.results[0]?.value as Overlay;
-    handlers.get('overlay:painted')?.(undefined, { win: firstWin });
+    await paint(firstWin);
 
     endCapture();
     expect(firstWin.isDestroyed()).toBe(true);
@@ -150,7 +163,7 @@ describe('capture sessions', () => {
     expect(createWindow).toHaveBeenCalledTimes(1);
     const win = createWindow.mock.results[0]?.value as Overlay;
 
-    handlers.get('overlay:painted')?.(undefined, { win });
+    await paint(win);
     endCapture();
     expect(win.isDestroyed()).toBe(false);
     expect(win.hide).toHaveBeenCalledTimes(1);
@@ -166,7 +179,7 @@ describe('capture sessions', () => {
     );
 
     // Returning to standby starts the 30s idle auto-unload timer.
-    handlers.get('overlay:painted')?.(undefined, { win });
+    await paint(win);
     endCapture();
     await vi.advanceTimersByTimeAsync(WARM_IDLE_MS - 1);
     expect(win.isDestroyed()).toBe(false);
@@ -189,7 +202,7 @@ describe('capture sessions', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     await startCapture('area');
     expect(createWindow).toHaveBeenCalledTimes(1);
-    handlers.get('overlay:painted')?.(undefined, { win: prewarmed });
+    await paint(prewarmed);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(prewarmed.isDestroyed()).toBe(false);
 
@@ -205,7 +218,7 @@ describe('capture sessions', () => {
     state.instantCapture = true;
     await startCapture('area');
     const win = createWindow.mock.results[0]?.value as Overlay;
-    handlers.get('overlay:painted')?.(undefined, { win });
+    await paint(win);
     endCapture();
 
     grabDisplay.mockRejectedValueOnce(new Error('grab failed'));
@@ -237,7 +250,7 @@ describe('capture sessions', () => {
     const win = createWindow.mock.results[0]?.value as Overlay;
 
     handlers.get('overlay:hide')?.(undefined, { win });
-    handlers.get('overlay:painted')?.(undefined, { win });
+    await paint(win);
     expect(win.show).not.toHaveBeenCalled();
 
     endCapture();
@@ -252,7 +265,7 @@ describe('capture sessions', () => {
     await startCapture('area');
     const [first, second] = createWindow.mock.results.map(({ value }) => value as Overlay);
     if (!first || !second) throw new Error('Expected one overlay per display');
-    handlers.get('overlay:painted')?.(undefined, { win: second });
+    await paint(second);
     await startCapture('area');
     expect(first.focus).not.toHaveBeenCalled();
     expect(second.focus).toHaveBeenCalled();
@@ -266,17 +279,21 @@ describe('capture sessions', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('overlays did not become visible'));
   });
 
-  it('starts a new capture on the next hotkey when a warm reset is stuck', async () => {
+  it('recovers a warm reset that misses its paint deadline and allows a new capture', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     state.instantCapture = true;
     await startCapture('area');
     const old = createWindow.mock.results[0]?.value as Overlay;
-    handlers.get('overlay:painted')?.(undefined, { win: old });
+    await paint(old);
     endCapture();
     await startCapture('area');
     expect(createWindow).toHaveBeenCalledTimes(1);
     send.mockClear();
 
+    await startCapture('area');
+    expect(old.isDestroyed()).toBe(false);
+    expect(createWindow).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS);
     await startCapture('area');
     expect(old.isDestroyed()).toBe(true);
     expect(send).not.toHaveBeenCalledWith(old, 'overlay:standby', undefined);
@@ -284,7 +301,22 @@ describe('capture sessions', () => {
     handlers.get('overlay:cancel')?.(undefined, { win: old });
     expect(isCapturing()).toBe(true);
     expect(frameCount()).toBe(1);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('while all overlays were hidden'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('overlays did not become visible'));
+  });
+
+  it('ignores a late paint acknowledgment from a previous capture on the same warm overlay', async () => {
+    state.instantCapture = true;
+    await startCapture('area');
+    const win = createWindow.mock.results[0]?.value as Overlay;
+    const oldFrame = await paint(win);
+    endCapture();
+    await startCapture('area');
+
+    expect(createWindow).toHaveBeenCalledTimes(1);
+    await paint(win, oldFrame);
+    expect(win.isVisible()).toBe(false);
+    expect(await paint(win)).not.toBe(oldFrame);
+    expect(win.isVisible()).toBe(true);
   });
 
   it('expires finishing and unblocks queued hotkeys without recycling that overlay', async () => {
@@ -292,7 +324,7 @@ describe('capture sessions', () => {
     state.instantCapture = true;
     await startCapture('area');
     const old = createWindow.mock.results[0]?.value as Overlay;
-    handlers.get('overlay:painted')?.(undefined, { win: old });
+    await paint(old);
     handlers.get('overlay:hide')?.(undefined, { win: old });
     const nextCaptures = Promise.all([startCapture('area'), startCapture('area')]);
     await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS - 1);
@@ -312,28 +344,40 @@ describe('capture sessions', () => {
     grabDisplay.mockReturnValue(new Promise(() => {}));
     const started = startCapture('area');
 
-    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(GRIM_TIMEOUT_MS + CAPTURE_TIMEOUT_MS);
     await started;
     expect(isCapturing()).toBe(false);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('overlays did not become visible'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('display grab did not finish'));
   });
 
-  it('gives the Wayland picker time to respond before starting the overlay deadline', async () => {
+  it('keeps the capture active through a grim timeout and the fallback picker', async () => {
     let resolveGrab = (_frame: Frame) => {};
-    grabDisplay.mockImplementation((_display, _perf, onPortalPicker) => {
-      onPortalPicker?.();
+    const fallbackStarted = vi.fn();
+    grabDisplay.mockImplementation(async (_display, _perf, beforeCapture) => {
+      await new Promise((resolve) => setTimeout(resolve, GRIM_TIMEOUT_MS));
+      const allowed = beforeCapture?.(60_000);
+      fallbackStarted(allowed);
+      if (!allowed) throw new Error('Capture ended');
       return new Promise((resolve) => {
         resolveGrab = resolve;
       });
     });
     const started = startCapture('area');
-    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS * 2);
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS + 1);
+    await startCapture('area');
+    expect(grabDisplay).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fallbackStarted).toHaveBeenCalledExactlyOnceWith(true);
+    await startCapture('area');
+    expect(createWindow).toHaveBeenCalledOnce();
     expect(isCapturing()).toBe(true);
 
     resolveGrab(frame);
     await started;
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS - 1);
     const win = createWindow.mock.results[0]?.value as Overlay;
-    handlers.get('overlay:painted')?.(undefined, { win });
+    await paint(win);
     expect(win.isVisible()).toBe(true);
   });
 

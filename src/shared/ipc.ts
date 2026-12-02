@@ -286,7 +286,7 @@ export interface InvokeContract {
   'app:info': Channel<void, AppInfo>;
 
   'overlay:init': Channel<void, OverlayInit>;
-  'overlay:painted': Channel<OverlayPaintedPerf | undefined, void>;
+  'overlay:painted': Channel<OverlayPaintedPerf & { frameId: string }, void>;
   'overlay:selection-start': Channel<void, void>;
   'overlay:cancel': Channel<void, void>;
   'overlay:hide': Channel<void, void>;

@@ -4,11 +4,16 @@ import type { UpdateOffer, UpdateStatus } from '../../src/shared/update';
 const mocks = vi.hoisted(() => ({
   handle: vi.fn(),
   send: vi.fn(),
-  runCommand: vi.fn(),
+  spawnSync: vi.fn(),
   relaunch: vi.fn(),
   quit: vi.fn(),
-  hasGraphicalSudo: vi.fn(() => true),
+  findPkexec: vi.fn<() => string | undefined>(),
+  readPackageType: vi.fn(() => 'deb'),
 }));
+
+const installer = "/tmp/anyshot's update [3]; test.deb";
+
+vi.mock('node:child_process', () => ({ spawnSync: mocks.spawnSync }));
 
 vi.mock('electron', async () => {
   const { EventEmitter } = await import('node:events');
@@ -19,9 +24,7 @@ vi.mock('electron-updater', async () => {
   const { EventEmitter } = await import('node:events');
   const { autoUpdater } = await import('electron');
   class DebUpdater extends EventEmitter {
-    protected installerPath = '/tmp/anyshot.deb';
-    protected downloadedUpdateHelper = { file: this.installerPath };
-    protected runCommandWithSudoIfNeeded = mocks.runCommand;
+    protected installerPath = installer;
     protected app = { relaunch: mocks.relaunch };
 
     protected doInstall(_options: { isForceRunAfter: boolean }): boolean {
@@ -43,15 +46,15 @@ vi.mock('electron-updater', async () => {
       });
     }
   }
-  return { default: { DebUpdater } };
+  return { default: { DebUpdater, autoUpdater: new DebUpdater() } };
 });
 
 vi.mock('../../src/main/ipc', () => ({ handle: mocks.handle }));
 vi.mock('../../src/main/paths', () => ({}));
 vi.mock('../../src/main/settings-store', () => ({}));
 vi.mock('../../src/main/update-platform', () => ({
-  readPackageType: () => 'deb',
-  hasGraphicalSudo: mocks.hasGraphicalSudo,
+  readPackageType: mocks.readPackageType,
+  findPkexec: mocks.findPkexec,
 }));
 vi.mock('../../src/main/windows', () => ({
   createWindow: () => ({ once: vi.fn() }),
@@ -69,24 +72,32 @@ const offer: UpdateOffer = {
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
+  mocks.spawnSync.mockReset().mockReturnValue({ status: 0, stderr: '' });
+  mocks.findPkexec.mockReset().mockReturnValue('/usr/bin/pkexec');
+  mocks.readPackageType.mockReturnValue('deb');
 });
 
 it.each([
-  ['Command pkexec exited with code 126', 'Update authorization was cancelled.'],
-  ['Command pkexec exited with code 127', 'Could not authorize the update.'],
-  ['Command pkexec exited with code 2', 'Command pkexec exited with code 2'],
+  [{ status: 126 }, 'Update authorization was cancelled.'],
+  [{ status: 127 }, 'Could not authorize the update.'],
+  [{ status: 2 }, 'dpkg failed (exit code 2).'],
+  [{ status: 1, stderr: 'dpkg: dependency problems\n' }, 'dpkg: dependency problems'],
+  [{ status: null, signal: 'SIGTERM' }, 'dpkg failed (signal SIGTERM).'],
+  [{ error: new Error('spawn pkexec ENOENT') }, 'spawn pkexec ENOENT'],
 ])('reports %s and allows retry without quitting', async (failure, message) => {
   const update = await import('../../src/main/update');
   update.useUpdater(await update.electronUpdater());
   update.showUpdate(offer);
   const install = mocks.handle.mock.calls.find(([channel]) => channel === 'update:install')?.[1];
-  mocks.runCommand.mockImplementationOnce(() => {
-    throw new Error(failure);
-  });
+  mocks.spawnSync.mockReturnValueOnce({ stderr: '', ...failure });
 
   await install();
 
-  expect(mocks.runCommand.mock.calls).toEqual([[['dpkg', '-i', '/tmp/anyshot.deb']]]);
+  expect(mocks.spawnSync).toHaveBeenCalledExactlyOnceWith(
+    '/usr/bin/pkexec',
+    ['/usr/bin/dpkg', '-i', installer],
+    { encoding: 'utf8', shell: false },
+  );
   expect(mocks.send).toHaveBeenLastCalledWith(expect.anything(), 'update:status', {
     state: 'error',
     message,
@@ -96,7 +107,25 @@ it.each([
 
   await install();
 
-  expect(mocks.runCommand).toHaveBeenCalledTimes(2);
+  expect(mocks.spawnSync).toHaveBeenCalledTimes(2);
   expect(mocks.relaunch).toHaveBeenCalledTimes(1);
   expect(mocks.quit).toHaveBeenCalledTimes(1);
+});
+
+it('reports a missing pkexec without running an installer', async () => {
+  mocks.findPkexec.mockReturnValue(undefined);
+  const { electronUpdater } = await import('../../src/main/update');
+  const updater = await electronUpdater();
+  await expect(updater.install()).rejects.toThrow('pkexec is required to authorize the update.');
+  expect(mocks.spawnSync).not.toHaveBeenCalled();
+  expect(mocks.quit).not.toHaveBeenCalled();
+});
+
+it('blocks RPM installation even if an install is requested directly', async () => {
+  mocks.readPackageType.mockReturnValue('rpm');
+  const { electronUpdater } = await import('../../src/main/update');
+  const updater = await electronUpdater();
+  await expect(updater.install()).rejects.toThrow('RPM packages require a manual update.');
+  expect(mocks.spawnSync).not.toHaveBeenCalled();
+  expect(mocks.quit).not.toHaveBeenCalled();
 });

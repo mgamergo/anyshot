@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { setImmediate } from 'node:timers/promises';
 import {
   app,
@@ -18,7 +19,7 @@ import {
 import { handle } from './ipc';
 import { isTest } from './paths';
 import { getSettings } from './settings-store';
-import { hasGraphicalSudo, readPackageType } from './update-platform';
+import { findPkexec, readPackageType } from './update-platform';
 import { createWindow, send } from './windows';
 
 /** The part of electron-updater the app uses; tests substitute a fake. */
@@ -45,10 +46,20 @@ export async function electronUpdater(): Promise<Updater> {
   const DebianUpdater = class extends lib.DebUpdater {
     protected override doInstall(options: InstallOptions): boolean {
       const installer = this.installerPath;
-      const path = this.downloadedUpdateHelper?.file;
-      if (!installer || !path) throw new Error('The downloaded installer is missing.');
-      if (/['\r\n]/.test(path)) throw new Error('The installer path cannot be passed to dpkg.');
-      this.runCommandWithSudoIfNeeded(['dpkg', '-i', installer.replace(/[*?[\]{}\t]/g, '\\$&')]);
+      if (!installer) throw new Error('The downloaded installer is missing.');
+      const pkexec = findPkexec();
+      if (!pkexec) throw new Error('pkexec is required to authorize the update.');
+      const result = spawnSync(pkexec, ['/usr/bin/dpkg', '-i', installer], {
+        encoding: 'utf8',
+        shell: false,
+      });
+      if (result.error) throw result.error;
+      if (result.status === 126) throw new Error('Update authorization was cancelled.');
+      if (result.status === 127) throw new Error('Could not authorize the update.');
+      if (result.status !== 0) {
+        const reason = result.signal ? `signal ${result.signal}` : `exit code ${result.status}`;
+        throw new Error(result.stderr.trim() || `dpkg failed (${reason}).`);
+      }
       if (options.isForceRunAfter) this.app.relaunch();
       return true;
     }
@@ -78,9 +89,7 @@ export async function electronUpdater(): Promise<Updater> {
       }
     },
     async install() {
-      if ((packageType === 'deb' || packageType === 'rpm') && !hasGraphicalSudo()) {
-        throw new Error('A graphical authorization helper is required to install the update.');
-      }
+      if (packageType === 'rpm') throw new Error('RPM packages require a manual update.');
       await installAndRestart(autoUpdater);
     },
   };
@@ -101,12 +110,6 @@ async function installAndRestart(updater: AppUpdater): Promise<void> {
     updater.quitAndInstall(true, true);
     // BaseUpdater emits this event on the next immediate only after a successful install.
     if (!failure) await setImmediate();
-    if (failure?.message === 'Command pkexec exited with code 126') {
-      throw new Error('Update authorization was cancelled.');
-    }
-    if (failure?.message === 'Command pkexec exited with code 127') {
-      throw new Error('Could not authorize the update.');
-    }
     if (failure) throw failure;
     if (!quitting) throw new Error('The update installer did not complete.');
   } finally {
@@ -197,7 +200,7 @@ async function runCheck(): Promise<UpdateCheckResult> {
       process.platform,
       process.env,
       packageType,
-      (packageType === 'deb' || packageType === 'rpm') && hasGraphicalSudo(),
+      packageType === 'deb' && Boolean(findPkexec()),
     ),
     check: () => current.check(),
   });

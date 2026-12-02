@@ -50,11 +50,16 @@ describe('self-update', () => {
     expect(canSelfUpdate('darwin', {})).toBe(false);
   });
 
-  it.each(['deb', 'rpm'])('requires graphical authorization for %s updates', (packageType) => {
-    expect(canSelfUpdate('linux', {}, packageType, true)).toBe(true);
-    expect(canSelfUpdate('linux', {}, packageType, false)).toBe(false);
-    expect(canSelfUpdate('linux', { APPIMAGE: '/a.AppImage' }, packageType, false)).toBe(false);
-    expect(canSelfUpdate('darwin', {}, packageType, true)).toBe(false);
+  it('requires pkexec for Debian updates', () => {
+    expect(canSelfUpdate('linux', {}, 'deb', true)).toBe(true);
+    expect(canSelfUpdate('linux', {}, 'deb', false)).toBe(false);
+    expect(canSelfUpdate('linux', { APPIMAGE: '/a.AppImage' }, 'deb', false)).toBe(false);
+    expect(canSelfUpdate('darwin', {}, 'deb', true)).toBe(false);
+  });
+
+  it('keeps RPM updates release-link only', () => {
+    expect(canSelfUpdate('linux', {}, 'rpm', true)).toBe(false);
+    expect(canSelfUpdate('linux', { APPIMAGE: '/a.AppImage' }, 'rpm', true)).toBe(false);
   });
 
   it('keeps the manual download for unrecognized Linux packages', () => {
@@ -143,7 +148,7 @@ describe('version details', () => {
     expect(installKind('win32', {}, true)).toBe('Windows installer');
     expect(installKind('linux', { APPIMAGE: '/a.AppImage' }, true)).toBe('AppImage');
     expect(installKind('linux', {}, true, 'deb')).toBe('Debian package');
-    expect(installKind('linux', {}, true, 'rpm')).toBe('RPM package');
+    expect(installKind('linux', {}, true, 'rpm')).toBe('RPM package (manual updates)');
     expect(installKind('linux', {}, true)).toBe('Packaged');
     expect(installKind('linux', {}, false, 'deb')).toBe('Development build');
     expect(installKind('win32', {}, false)).toBe('Development build');
