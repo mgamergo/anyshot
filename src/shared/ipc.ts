@@ -260,7 +260,7 @@ export interface AppInfo {
   node: string;
   v8: string;
   os: string;
-  /** How anyshot was installed: Windows installer, AppImage, Debian package, development build. */
+  /** The installation format, as shown in Settings ▸ About. */
   install: string;
   /** False when run from source; its version then has no release. */
   packaged: boolean;

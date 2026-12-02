@@ -24,6 +24,7 @@ import { getHotkeyReport } from './hotkeys';
 import { handle } from './ipc';
 import { logPerf } from './perf';
 import { getSettings, onSettingsChanged, patchSettings } from './settings-store';
+import { readPackageType } from './update-platform';
 import { broadcast } from './windows';
 
 function logDeliverPerf(
@@ -216,7 +217,7 @@ export function registerIpc(): void {
     node: process.versions.node,
     v8: process.versions.v8,
     os: osName(process.platform, release(), process.arch),
-    install: installKind(process.platform, process.env, app.isPackaged),
+    install: installKind(process.platform, process.env, app.isPackaged, readPackageType()),
     packaged: app.isPackaged,
   }));
   // The update module loads on first use, so this works before the startup check has run.

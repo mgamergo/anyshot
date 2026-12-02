@@ -1,4 +1,12 @@
-import { app, type BrowserWindow, Notification } from 'electron';
+import { setImmediate } from 'node:timers/promises';
+import {
+  app,
+  autoUpdater as electronAutoUpdater,
+  type BrowserWindow,
+  Notification,
+} from 'electron';
+import type { AppUpdater } from 'electron-updater';
+import type { InstallOptions } from 'electron-updater/out/BaseUpdater';
 import {
   canSelfUpdate,
   checkNotice,
@@ -10,6 +18,7 @@ import {
 import { handle } from './ipc';
 import { isTest } from './paths';
 import { getSettings } from './settings-store';
+import { hasGraphicalSudo, readPackageType } from './update-platform';
 import { createWindow, send } from './windows';
 
 /** The part of electron-updater the app uses; tests substitute a fake. */
@@ -17,10 +26,7 @@ export interface Updater {
   /** The newer release, or null when this is the latest. Rejects when offline. */
   check(): Promise<{ version: string; releaseNotes: string | null } | null>;
   download(onProgress: (percent: number) => void): Promise<void>;
-  /**
-   * Quits, installs and restarts. Rejects if installing fails instead (an
-   * AppImage in a folder the user can't write to): the app then keeps running.
-   */
+  /** Installs and schedules a restart, or rejects while the app is still running. */
   install(): Promise<void>;
 }
 
@@ -32,7 +38,22 @@ export interface Updater {
 export async function electronUpdater(): Promise<Updater> {
   const module = await import('electron-updater');
   // CommonJS: autoUpdater is a getter on its exports, which ESM named imports don't see.
-  const { autoUpdater } = module.default ?? module;
+  const lib = module.default ?? module;
+  const packageType = readPackageType();
+  // DebUpdater normally tries apt-get after any dpkg error. That can prompt
+  // for authorization again and report success even if dpkg never ran.
+  const DebianUpdater = class extends lib.DebUpdater {
+    protected override doInstall(options: InstallOptions): boolean {
+      const installer = this.installerPath;
+      const path = this.downloadedUpdateHelper?.file;
+      if (!installer || !path) throw new Error('The downloaded installer is missing.');
+      if (/['\r\n]/.test(path)) throw new Error('The installer path cannot be passed to dpkg.');
+      this.runCommandWithSudoIfNeeded(['dpkg', '-i', installer.replace(/[*?[\]{}\t]/g, '\\$&')]);
+      if (options.isForceRunAfter) this.app.relaunch();
+      return true;
+    }
+  };
+  const autoUpdater = packageType === 'deb' ? new DebianUpdater() : lib.autoUpdater;
   if (!autoUpdater) throw new Error('electron-updater has no autoUpdater');
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
@@ -56,15 +77,42 @@ export async function electronUpdater(): Promise<Updater> {
         autoUpdater.off('download-progress', listener);
       }
     },
-    install() {
-      return new Promise<void>((_resolve, reject) => {
-        // Install failures are emitted, not thrown; on success the app quits.
-        autoUpdater.once('error', reject);
-        // Silent: the installer already ran once with the user's choices; then restart.
-        autoUpdater.quitAndInstall(true, true);
-      });
+    async install() {
+      if ((packageType === 'deb' || packageType === 'rpm') && !hasGraphicalSudo()) {
+        throw new Error('A graphical authorization helper is required to install the update.');
+      }
+      await installAndRestart(autoUpdater);
     },
   };
+}
+
+async function installAndRestart(updater: AppUpdater): Promise<void> {
+  let failure: Error | undefined;
+  let quitting = false;
+  const onError = (error: Error) => {
+    failure = error;
+  };
+  const onQuit = () => {
+    quitting = true;
+  };
+  updater.once('error', onError);
+  electronAutoUpdater.once('before-quit-for-update', onQuit);
+  try {
+    updater.quitAndInstall(true, true);
+    // BaseUpdater emits this event on the next immediate only after a successful install.
+    if (!failure) await setImmediate();
+    if (failure?.message === 'Command pkexec exited with code 126') {
+      throw new Error('Update authorization was cancelled.');
+    }
+    if (failure?.message === 'Command pkexec exited with code 127') {
+      throw new Error('Could not authorize the update.');
+    }
+    if (failure) throw failure;
+    if (!quitting) throw new Error('The update installer did not complete.');
+  } finally {
+    updater.off('error', onError);
+    electronAutoUpdater.off('before-quit-for-update', onQuit);
+  }
 }
 
 let updater: Updater | null = null;
@@ -92,7 +140,23 @@ export function useUpdater(next: Updater): void {
  */
 export async function checkAtStartup(): Promise<void> {
   if (!app.isPackaged || isTest || !getSettings().general.checkForUpdates) return;
-  await checkNow();
+  const result = await checkNow();
+  if (
+    result.state === 'available' &&
+    process.platform === 'linux' &&
+    process.env.XDG_SESSION_TYPE === 'wayland' &&
+    Notification.isSupported()
+  ) {
+    // Wayland compositors can deny activation when the app starts in the tray.
+    const notification = new Notification({
+      title: `anyshot ${result.offer.version} is available`,
+      body: 'Click to view the update.',
+    });
+    notification.on('click', () => {
+      if (offer) showUpdate(offer);
+    });
+    notification.show();
+  }
 }
 
 /**
@@ -126,9 +190,15 @@ async function runCheck(): Promise<UpdateCheckResult> {
       message: 'This is a development build. Installed builds can check for updates.',
     };
   }
+  const packageType = readPackageType();
   const result = await lookForUpdate({
     current: app.getVersion(),
-    canInstall: canSelfUpdate(process.platform, process.env),
+    canInstall: canSelfUpdate(
+      process.platform,
+      process.env,
+      packageType,
+      (packageType === 'deb' || packageType === 'rpm') && hasGraphicalSudo(),
+    ),
     check: () => current.check(),
   });
   if (result.state === 'available') showUpdate(result.offer);
