@@ -69,6 +69,8 @@ let drag: Drag | null = null;
 let spaceHeld = false;
 let chromeFrame = 0;
 let sessionGen = 0;
+let finishId = 0;
+let activeExport: AbortController | undefined;
 
 function byId(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -364,6 +366,11 @@ async function finish(action: DeliverAction): Promise<void> {
   const gen = sessionGen;
   const currentBitmap = bitmap;
   const perf = new PerfTimer();
+  const id = ++finishId;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let hidden = false;
+  activeExport = controller;
   try {
     ui.set({ busy: true });
     annotator.controller.store.set({ popover: null });
@@ -383,13 +390,18 @@ async function finish(action: DeliverAction): Promise<void> {
     const blank = isBlankDoc(doc);
     const saveFormat = wantsSaveFormat(action);
     const format = init.settings.output.imageFormat;
-    // Fire-and-forget hide so encoding or native delivery starts without waiting for an IPC roundtrip.
-    void api.invoke('overlay:hide');
+    hidden = await api.invoke('overlay:hide', { id });
+    if (!hidden) {
+      if (gen === sessionGen) ui.set({ busy: false });
+      return;
+    }
+    if (signal.aborted) return;
     // fast-encode.ts cannot encode WebP natively yet, so WebP saves stay on the worker export path.
     if (blank && !(saveFormat && format === 'webp')) {
       perf.mark('finish_pre_ipc');
       await api.invoke('capture:deliver-raw', {
         action,
+        finishId: id,
         frameId: init.frameId,
         crop: region,
         screenRect,
@@ -403,6 +415,7 @@ async function finish(action: DeliverAction): Promise<void> {
         source: currentBitmap,
         region,
         doc,
+        signal,
         ...(saveFormat
           ? {
               save: {
@@ -413,14 +426,15 @@ async function finish(action: DeliverAction): Promise<void> {
           : {}),
       }),
       // Annotated captures also keep their original pixels, so history reopens them editable.
-      blank ? null : exportImage({ source: currentBitmap, region, thumbMax: 16 }),
+      blank ? null : exportImage({ source: currentBitmap, region, thumbMax: 16, signal }),
     ]);
-    if (gen !== sessionGen) return;
+    if (gen !== sessionGen || signal.aborted) return;
     perf.mark('export_all_total', exportStart);
     perf.merge(out.perf);
     perf.mark('finish_pre_ipc');
     await api.invoke('capture:deliver', {
       action,
+      finishId: id,
       image: out.png,
       thumb: out.thumb,
       screenRect,
@@ -429,8 +443,16 @@ async function finish(action: DeliverAction): Promise<void> {
       perf: { metrics: perf.metrics, sentEpochMs: epochMs() },
     });
   } catch (error) {
+    if (gen !== sessionGen || signal.aborted) return;
     console.error('[overlay] finish failed', error);
-    if (gen === sessionGen) await api.invoke('overlay:cancel');
+    controller.abort();
+    if (hidden) await api.invoke('overlay:finish-failed', { id });
+    else {
+      ui.set({ busy: false });
+      showToast('Could not export the image. Try again.');
+    }
+  } finally {
+    if (activeExport === controller) activeExport = undefined;
   }
 }
 
@@ -607,7 +629,7 @@ function Actions() {
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** A message at the bottom of the screen that goes away by itself (a picked colour). */
+/** A message at the bottom of the screen that goes away by itself. */
 function showToast(message: string): void {
   clearTimeout(toastTimer);
   ui.set({ toast: message });
@@ -682,6 +704,8 @@ async function loadFrame(
 
 /** Releases per-capture GPU resources and resets UI state so a warm overlay can be reused. */
 function resetOverlay(): void {
+  activeExport?.abort();
+  activeExport = undefined;
   if (chromeFrame) {
     cancelAnimationFrame(chromeFrame);
     chromeFrame = 0;
@@ -789,6 +813,12 @@ function setupOnce(): void {
   api.on('settings:changed', applyTheme);
   api.on('overlay:clear-selection', () => {
     if (ui.get().phase !== 'loading') setSelection(null);
+  });
+  api.on('overlay:finish-failed', ({ id, message }) => {
+    if (id !== finishId || !ui.get().busy) return;
+    activeExport?.abort();
+    ui.set({ busy: false });
+    showToast(message);
   });
   api.on('overlay:standby', () => {
     sessionGen++;

@@ -32,8 +32,13 @@ interface Session {
   /** The display the user is on; its overlay gets keyboard focus. */
   cursorId: number;
   shown: boolean;
-  /** Overlays are hidden while the result is encoded; the session ends soon. */
-  finishing: boolean;
+  /** Overlays are hidden while this attempt encodes the result. */
+  finishing?: {
+    win: BrowserWindow;
+    id: number;
+    settled: Promise<void>;
+    settle: () => void;
+  };
   watchdog?: ReturnType<typeof setTimeout>;
   deadline?: number;
   ended: Promise<void>;
@@ -47,6 +52,7 @@ let lastArea: { displayId: number; rect: Rect } | null = null;
 
 const isLinux = process.platform === 'linux';
 export const CAPTURE_TIMEOUT_MS = 5000;
+export const FINISH_TIMEOUT_MS = 120_000;
 export const WARM_IDLE_MS = 30_000;
 
 export function isCapturing(): boolean {
@@ -61,8 +67,8 @@ export async function startCapture(
   const hotkeyToStart = roundMs(performance.now() - triggeredAt);
   if (session?.finishing) {
     // A hotkey pressed while the previous capture is still being delivered starts a new one after it.
-    await session.ended;
-    // Another caller waiting for the same delivery may already have started it.
+    await session.finishing.settled;
+    // The export may have recovered, or another waiting caller may have started a capture.
     if (session) return;
   }
   if (quitting) return;
@@ -105,7 +111,6 @@ export async function startCapture(
     overlays: new Map(),
     cursorId: cursor.id,
     shown: false,
-    finishing: false,
     ended,
     end,
   };
@@ -299,6 +304,8 @@ function attachOverlayLifecycle(win: BrowserWindow): void {
         if (state.frameId) releaseFrame(state.frameId);
         session.overlays.delete(contentsId);
         if (session.overlays.size === 0) endCapture();
+        else if (session.finishing?.win === win)
+          restoreOverlays(session, 'The export window closed.');
         else if (!session.finishing && allOverlaysVisible(session)) clearWatchdog(session);
       }
     }
@@ -356,7 +363,7 @@ function watchCapture(current: Session, timeout: number, reason: string): void {
   clearTimeout(current.watchdog);
   current.deadline = performance.now() + timeout;
   current.watchdog = setTimeout(() => {
-    if (current.finishing || !allOverlaysVisible(current)) recoverCapture(current, reason);
+    if (!allOverlaysVisible(current)) recoverCapture(current, reason);
   }, timeout);
 }
 
@@ -390,6 +397,7 @@ export function endCapture(owner?: BrowserWindow): void {
 function closeSession(current: Session, recycle: boolean): void {
   session = null;
   clearWatchdog(current);
+  current.finishing?.settle();
   current.end();
   const keepWarm = getSettings().capture.instantCapture && !quitting;
   for (const state of current.overlays.values()) {
@@ -563,12 +571,33 @@ function schedulePrewarm(): void {
   }, 300);
 }
 
-/** Hides overlays immediately (e.g. while an image is being encoded) without destroying them. */
-export function hideOverlays(): void {
-  if (!session || session.finishing) return;
-  session.finishing = true;
-  watchCapture(session, CAPTURE_TIMEOUT_MS, 'capture did not finish');
-  for (const { win } of session.overlays.values()) if (!win.isDestroyed()) win.hide();
+/** Rejects a result from an export attempt that expired or lost its session. */
+export function isFinishingCapture(win: BrowserWindow, id: number | undefined): boolean {
+  return session?.finishing?.win === win && session.finishing.id === id;
+}
+
+function restoreOverlays(current: Session, message: string): void {
+  const finishing = current.finishing;
+  if (session !== current || !finishing) return;
+  clearWatchdog(current);
+  current.finishing = undefined;
+  finishing.settle();
+  const ready = [...current.overlays.values()].filter(
+    ({ win, painted }) => painted && !win.isDestroyed(),
+  );
+  const focus =
+    ready.find(({ win }) => win === finishing.win) ??
+    ready.find(({ display }) => display.id === current.cursorId) ??
+    ready[0];
+  for (const { win, display } of ready) {
+    if (isNiri) win.setTitle?.(overlayTitle(display));
+    if (isLinux && !win.isFullScreen()) win.setFullScreen(true);
+    win.show();
+    if (isNiri && focus) void placeOnNiri(current, display, win, focus.display.id);
+  }
+  if (focus) focus.win.focus();
+  else watchCapture(current, CAPTURE_TIMEOUT_MS, 'overlays did not become visible');
+  send(finishing.win, 'overlay:finish-failed', { id: finishing.id, message });
 }
 
 export function overlayDisplay(win: BrowserWindow): Display | undefined {
@@ -639,8 +668,30 @@ handle('overlay:selection-start', (_req, { win }) => {
 });
 
 handle('overlay:cancel', (_req, { win }) => endCapture(win));
-handle('overlay:hide', (_req, { win }) => {
-  if (overlayDisplay(win)) hideOverlays();
+handle('overlay:hide', ({ id }, { win }) => {
+  const current = session;
+  if (!current?.overlays.has(win.webContents.id) || current.finishing) return false;
+  clearWatchdog(current);
+  let settle = () => {};
+  const settled = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  current.finishing = { win, id, settled, settle };
+  // Worker replay and encoding at full resolution can take much longer than opening an overlay.
+  current.watchdog = setTimeout(
+    () => restoreOverlays(current, 'Image export timed out. Try again.'),
+    FINISH_TIMEOUT_MS,
+  );
+  for (const { win: overlay } of current.overlays.values()) {
+    if (!overlay.isDestroyed()) overlay.hide();
+  }
+  return true;
+});
+
+handle('overlay:finish-failed', ({ id }, { win }) => {
+  if (session && isFinishingCapture(win, id)) {
+    restoreOverlays(session, 'Could not export the image. Try again.');
+  }
 });
 
 handle('capture:remember-area', ({ rect }, { win }) => {

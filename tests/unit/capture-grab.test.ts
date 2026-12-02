@@ -77,4 +77,42 @@ describe.skipIf(process.platform !== 'linux')('Wayland display grabs', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     await grab;
   });
+
+  it('waits a bounded time for the old request and grabs fresh sources once it settles', async () => {
+    vi.stubEnv('ANYSHOT_CAPTURE_BACKEND', 'desktop-capturer');
+    const { DESKTOP_CAPTURE_WAIT_MS, grabDisplay } = await import('../../src/main/capture/grab');
+    const thumbnail = {
+      getSize: () => ({ width: 1, height: 1 }),
+      toBitmap: vi.fn(() => Buffer.from([1, 2, 3, 255])),
+    };
+    const source = { display_id: String(display.id), thumbnail };
+    let resolveOld = (_sources: unknown[]) => {};
+    getSources
+      .mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+      .mockResolvedValueOnce([source]);
+
+    const first = expect(grabDisplay(display)).rejects.toThrow('Screen source selection timed out');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await first;
+
+    const second = expect(grabDisplay(display)).rejects.toThrow('previous screen source request');
+    await vi.advanceTimersByTimeAsync(DESKTOP_CAPTURE_WAIT_MS);
+    await second;
+    expect(getSources).toHaveBeenCalledOnce();
+
+    const beforeCapture = vi.fn(() => true);
+    const third = grabDisplay(display, undefined, beforeCapture);
+    await vi.advanceTimersByTimeAsync(DESKTOP_CAPTURE_WAIT_MS - 1);
+    expect(getSources).toHaveBeenCalledOnce();
+    const staleBitmap = vi.fn();
+    resolveOld([{ ...source, thumbnail: { ...thumbnail, toBitmap: staleBitmap } }]);
+    await expect(third).resolves.toEqual({
+      width: 1,
+      height: 1,
+      rgba: new Uint8Array([3, 2, 1, 255]),
+    });
+    expect(staleBitmap).not.toHaveBeenCalled();
+    expect(getSources).toHaveBeenCalledTimes(2);
+    expect(beforeCapture.mock.calls).toEqual([[DESKTOP_CAPTURE_WAIT_MS], [60_000]]);
+  });
 });

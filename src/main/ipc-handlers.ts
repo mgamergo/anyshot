@@ -131,7 +131,11 @@ export function registerIpc(): void {
     const ipcTransferMs = transferMs(request.perf);
     const endCaptureT0 = performance.now();
     // The overlay has already encoded everything it needs; close it right away.
-    if (kind === 'overlay') (await import('./capture/session')).endCapture(win);
+    if (kind === 'overlay') {
+      const { endCapture, isFinishingCapture } = await import('./capture/session');
+      if (!isFinishingCapture(win, request.finishId)) return { ok: false };
+      endCapture(win);
+    }
     const endCaptureMs = kind === 'overlay' ? roundMs(performance.now() - endCaptureT0) : undefined;
     // Editors hold the entry their edits go to, which changes on a first save or Save as copy.
     const holdEntry = kind === 'editor' ? (await import('./editor')).holdEntry : undefined;
@@ -165,7 +169,8 @@ export function registerIpc(): void {
   handle('capture:deliver-raw', async (request, { kind, win }) => {
     const handlerStart = performance.now();
     const ipcTransferMs = transferMs(request.perf);
-    const { endCapture } = await import('./capture/session');
+    const { endCapture, isFinishingCapture } = await import('./capture/session');
+    if (!isFinishingCapture(win, request.finishId)) return { ok: false };
     let encoded: ReturnType<typeof encodeRawDelivery>;
     let endCaptureMs: number;
     try {

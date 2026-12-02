@@ -5,6 +5,7 @@ import {
   CAPTURE_TIMEOUT_MS,
   dropWarm,
   endCapture,
+  FINISH_TIMEOUT_MS,
   isCapturing,
   prewarm,
   startCapture,
@@ -19,7 +20,7 @@ const { createWindow, send, grabDisplay, state, handlers, GRIM_TIMEOUT_MS } = vi
   send: vi.fn(),
   grabDisplay: vi.fn<typeof import('../../src/main/capture/grab').grabDisplay>(),
   state: { instantCapture: false, nextId: 1, displayCount: 1 },
-  handlers: new Map<string, (req: unknown, ctx: { win: Overlay }) => unknown>(),
+  handlers: new Map<string, (req: unknown, ctx: { win: Overlay; kind?: 'overlay' }) => unknown>(),
   GRIM_TIMEOUT_MS: 10_000,
 }));
 
@@ -249,7 +250,7 @@ describe('capture sessions', () => {
     await startCapture('screen');
     const win = createWindow.mock.results[0]?.value as Overlay;
 
-    handlers.get('overlay:hide')?.(undefined, { win });
+    handlers.get('overlay:hide')?.({ id: 1 }, { win });
     await paint(win);
     expect(win.show).not.toHaveBeenCalled();
 
@@ -319,24 +320,48 @@ describe('capture sessions', () => {
     expect(win.isVisible()).toBe(true);
   });
 
-  it('expires finishing and unblocks queued hotkeys without recycling that overlay', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('keeps a slow export active past the opening deadline and restores it on timeout', async () => {
+    registerIpc();
     state.instantCapture = true;
     await startCapture('area');
-    const old = createWindow.mock.results[0]?.value as Overlay;
-    await paint(old);
-    handlers.get('overlay:hide')?.(undefined, { win: old });
+    const win = createWindow.mock.results[0]?.value as Overlay;
+    const frameId = await paint(win);
+    const hide = handlers.get('overlay:hide');
+    expect(hide?.({ id: 1 }, { win })).toBe(true);
     const nextCaptures = Promise.all([startCapture('area'), startCapture('area')]);
-    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS - 1);
-    handlers.get('overlay:hide')?.(undefined, { win: old });
+    await vi.advanceTimersByTimeAsync(CAPTURE_TIMEOUT_MS);
+    expect(win.isVisible()).toBe(false);
+    expect(win.isDestroyed()).toBe(false);
+    expect(frameCount()).toBe(1);
+    expect(hide?.({ id: 9 }, { win })).toBe(false);
     expect(createWindow).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(FINISH_TIMEOUT_MS - CAPTURE_TIMEOUT_MS);
     await nextCaptures;
-    expect(old.isDestroyed()).toBe(true);
-    expect(send).not.toHaveBeenCalledWith(old, 'overlay:standby', undefined);
-    expect(createWindow).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('capture did not finish'));
+    expect(isCapturing()).toBe(true);
+    expect(win.isVisible()).toBe(true);
+    expect(frameCount()).toBe(1);
+    expect(win.focus).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledExactlyOnceWith(win, 'overlay:finish-failed', {
+      id: 1,
+      message: 'Image export timed out. Try again.',
+    });
+    expect(createWindow).toHaveBeenCalledTimes(1);
+
+    expect(hide?.({ id: 2 }, { win })).toBe(true);
+    // An old response still in transit must not deliver or close the new attempt.
+    const deliver = handlers.get('capture:deliver');
+    expect(await deliver?.({ finishId: 1 }, { win, kind: 'overlay' })).toEqual({ ok: false });
+    const raw = handlers.get('capture:deliver-raw');
+    expect(await raw?.({ frameId, finishId: 1 }, { win })).toEqual({ ok: false });
+    expect(win.isVisible()).toBe(false);
+    expect(frameCount()).toBe(1);
+    handlers.get('overlay:finish-failed')?.({ id: 2 }, { win });
+    expect(win.isVisible()).toBe(true);
+    expect(send).toHaveBeenLastCalledWith(win, 'overlay:finish-failed', {
+      id: 2,
+      message: 'Could not export the image. Try again.',
+    });
   });
 
   it('recovers even when the display grab never settles', async () => {
@@ -387,12 +412,12 @@ describe('capture sessions', () => {
     await startCapture('area');
     const win = createWindow.mock.results[0]?.value as Overlay;
     const init = (await handlers.get('overlay:init')?.(undefined, { win })) as OverlayInit;
-    handlers.get('overlay:hide')?.(undefined, { win });
+    handlers.get('overlay:hide')?.({ id: 1 }, { win });
 
     const deliver = handlers.get('capture:deliver-raw');
     if (!deliver) throw new Error('Expected raw delivery handler');
     await expect(
-      deliver({ action: 'quick', frameId: init.frameId, crop: init.bounds }, { win }),
+      deliver({ action: 'quick', finishId: 1, frameId: init.frameId, crop: init.bounds }, { win }),
     ).rejects.toThrow('RGBA buffer too small');
     expect(isCapturing()).toBe(false);
     expect(win.isDestroyed()).toBe(true);

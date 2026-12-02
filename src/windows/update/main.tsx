@@ -27,7 +27,7 @@ function Progress({ status }: { status: UpdateStatus }) {
   if (status.state === 'error')
     return (
       <p class="error" role="alert" data-testid="update-error">
-        The update failed: {status.message}
+        {status.message}
       </p>
     );
   return null;

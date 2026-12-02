@@ -13,6 +13,7 @@ const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE =
 const forced = process.env.ANYSHOT_CAPTURE_BACKEND;
 export const GRIM_TIMEOUT_MS = 10_000;
 const DESKTOP_CAPTURE_TIMEOUT_MS = isWayland ? 60_000 : 5000;
+export const DESKTOP_CAPTURE_WAIT_MS = 5000;
 
 type BeforeDesktopCapture = (timeoutMs: number) => boolean;
 
@@ -267,6 +268,18 @@ export async function grabDisplays(
   return frames as Frame[];
 }
 
+let pendingDesktopCapture: Promise<void> | undefined;
+
+function withTimeout<T>(request: Promise<T>, ms: number, message: string): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    request,
+    new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]).finally(() => clearTimeout(timeout));
+}
+
 /**
  * Electron's own capturer. On Wayland this goes through the desktop's
  * screen-share portal and may show a system picker.
@@ -278,21 +291,36 @@ async function grabWithDesktopCapturer(
 ): Promise<Frame> {
   const width = Math.round(display.bounds.width * display.scaleFactor);
   const height = Math.round(display.bounds.height * display.scaleFactor);
-  const srcT0 = performance.now();
+  // Electron cannot cancel getSources(). Hold the slot until it settles, even
+  // after its original caller timed out. Its results belong to that caller.
+  if (pendingDesktopCapture) {
+    if (beforeDesktopCapture?.(DESKTOP_CAPTURE_WAIT_MS) === false) throw new Error('Capture ended');
+    const deadline = performance.now() + DESKTOP_CAPTURE_WAIT_MS;
+    const message = 'A previous screen source request is still pending';
+    while (pendingDesktopCapture) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(message);
+      await withTimeout(pendingDesktopCapture, remaining, message);
+    }
+  }
   // A closed session can decline a fallback before Electron opens a picker.
   if (beforeDesktopCapture?.(DESKTOP_CAPTURE_TIMEOUT_MS) === false) {
     throw new Error('Capture ended');
   }
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const sources = await Promise.race([
-    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width, height } }),
-    new Promise<never>((_, reject) => {
-      timeout = setTimeout(
-        () => reject(new Error('Screen source selection timed out')),
-        DESKTOP_CAPTURE_TIMEOUT_MS,
-      );
-    }),
-  ]).finally(() => clearTimeout(timeout));
+  const srcT0 = performance.now();
+  const request = desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width, height },
+  });
+  const clearPending = () => {
+    pendingDesktopCapture = undefined;
+  };
+  pendingDesktopCapture = request.then(clearPending, clearPending);
+  const sources = await withTimeout(
+    request,
+    DESKTOP_CAPTURE_TIMEOUT_MS,
+    'Screen source selection timed out',
+  );
   if (perf) perf.desktopCapturer_getSources = roundMs(performance.now() - srcT0);
   const source = sources.find((s) => s.display_id === String(display.id)) ?? sources[0];
   if (!source) throw new Error('No screen source available');
