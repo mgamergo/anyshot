@@ -5,7 +5,11 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi, it as vitestIt } from 'vitest';
+
+// The Debian package installer only runs on Linux; Windows lacks POSIX modes and pkexec.
+const it = vitestIt.skipIf(process.platform === 'win32');
+
 import type { UpdateOffer, UpdateStatus } from '../../src/shared/update';
 
 const mocks = vi.hoisted(() => ({
