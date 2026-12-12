@@ -2,9 +2,11 @@ import { link, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBroker, type Message, messageType, sessionBus, Variant } from 'dbus-native';
+import { type Message, messageType, Variant } from 'dbus-native';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { readPortalFile, requestScreenshot, splitDesktop } from '../../src/main/capture/portal';
+
+import { startTestPortal } from './desktop-portal-fixture';
 
 const { show, destroy } = vi.hoisted(() => ({ show: vi.fn(), destroy: vi.fn() }));
 vi.mock('../../src/main/linux-session', () => ({ isGnome: true }));
@@ -87,23 +89,11 @@ describe.skipIf(process.platform !== 'linux')('screenshot portal', () => {
   });
 
   async function portalFixture() {
-    const broker = createBroker();
-    const address = await new Promise<string>((resolve, reject) => {
-      broker.once('error', reject);
-      broker.listen((_error, address) => resolve(address));
-    });
-    vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', address);
-    const desktop = sessionBus();
-    const root = '/org/freedesktop/portal/desktop';
+    const { desktop, root } = await startTestPortal();
     const file = join(tmpdir(), 'Screenshot (1).png');
     const reply = { status: 0 as number | undefined, path: file };
     const closed = vi.fn();
     const calls: unknown[] = [];
-    onTestFinished(async () => {
-      await desktop.close();
-      await new Promise<void>((resolve) => broker.close(resolve));
-    });
-    await desktop.requestName('org.freedesktop.portal.Desktop', 0);
     desktop.setMethodCallHandler(root, 'org.freedesktop.portal.Screenshot', 'Screenshot', [
       (
         parent: string,

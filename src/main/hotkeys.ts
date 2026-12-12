@@ -10,7 +10,7 @@ import { isWayland } from './linux-session';
 
 export type { HotkeyFailure, HotkeyReport } from '../shared/ipc';
 
-let registered = new Map<string, HotkeyAction>();
+let shortcutSession: AbortController | undefined;
 let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
 
 const MODIFIER_ALIASES: Record<string, string> = {
@@ -45,10 +45,10 @@ export function getHotkeyReport(): HotkeyReport {
 export function registerHotkeys(
   hotkeys: Settings['hotkeys'],
   run: (action: HotkeyAction) => void,
-  options?: { portal?: boolean },
+  options?: { portal?: boolean; xwayland?: (report: HotkeyReport) => void },
 ): HotkeyReport {
-  globalShortcut.unregisterAll();
-  registered = new Map();
+  unregisterHotkeys();
+  const registered = new Map<string, HotkeyAction>();
   const portal = options?.portal ?? isWayland;
   const report: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
   for (const action of HOTKEY_ACTIONS) {
@@ -62,19 +62,47 @@ export function registerHotkeys(
     }
     let ok = false;
     try {
-      ok = globalShortcut.register(accelerator, () => run(action));
+      ok = !!options?.xwayland || globalShortcut.register(accelerator, () => run(action));
     } catch {
       ok = false;
     }
     if (ok) {
       registered.set(canonical, action);
-      if (portal) report.unconfirmed.push(action);
+      if (portal || options?.xwayland) report.unconfirmed.push(action);
       else report.registered.push(action);
     } else {
       report.failed.push({ action, accelerator });
     }
   }
   latestReport = report;
+  if (options?.xwayland && report.unconfirmed.length > 0) {
+    const publish = options.xwayland;
+    shortcutSession = new AbortController();
+    const { signal } = shortcutSession;
+    const update = (bound: HotkeyAction[] | undefined) => {
+      if (signal.aborted) return;
+      if (!bound) {
+        // No GlobalShortcuts service. X11 keys still work in XWayland apps.
+        publish(registerHotkeys(hotkeys, run, { portal: true }));
+        return;
+      }
+      const failed = report.unconfirmed
+        .filter((action) => !bound.includes(action))
+        .map((action) => ({ action, accelerator: hotkeys[action] }));
+      latestReport = { registered: bound, failed: [...report.failed, ...failed], unconfirmed: [] };
+      publish(latestReport);
+    };
+    void import('./wayland-shortcuts')
+      .then(({ listenForShortcuts }) =>
+        listenForShortcuts(hotkeys, report.unconfirmed, run, update, signal),
+      )
+      .catch((error) => {
+        if (signal.aborted) return;
+        if (!(error instanceof Error && error.name === 'AbortError'))
+          console.warn('[hotkeys] portal registration failed', error);
+        update([]);
+      });
+  }
   if (report.failed.length > 0) {
     console.warn('[hotkeys] could not register', report.failed);
   }
@@ -82,8 +110,9 @@ export function registerHotkeys(
 }
 
 export function unregisterHotkeys(): void {
+  shortcutSession?.abort();
+  shortcutSession = undefined;
   globalShortcut.unregisterAll();
-  registered.clear();
   latestReport = { registered: [], unconfirmed: [], failed: [] };
 }
 

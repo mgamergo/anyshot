@@ -1,32 +1,17 @@
-import { randomUUID } from 'node:crypto';
-import { on, once } from 'node:events';
+import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { lstat, open, unlink } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import {
-  DBusError,
-  type Message,
-  type MessageBus,
-  messageType,
-  sessionBus,
-  Variant,
-} from 'dbus-native';
+import { type MessageBus, Variant } from 'dbus-native';
 import { app, BrowserWindow, type Display, Notification, nativeImage, screen } from 'electron';
+import { connectPortal, portalRequest, registerDesktop, unavailable } from '../desktop-portal';
 import type { Frame } from '../frames';
 import { isGnome } from '../linux-session';
 import { cropRgba } from './fast-encode';
 import { bgraToRgba } from './match';
 
-const DESKTOP = 'org.freedesktop.portal.Desktop';
-const PATH = '/org/freedesktop/portal/desktop';
-const REQUEST = 'org.freedesktop.portal.Request';
 const PERMISSIONS = 'org.freedesktop.impl.portal.PermissionStore';
-const PORTAL_UNAVAILABLE = new Set([
-  'org.freedesktop.DBus.Error.ServiceUnknown',
-  'org.freedesktop.DBus.Error.UnknownInterface',
-  'org.freedesktop.DBus.Error.UnknownMethod',
-]);
 
 async function screenshotPermission(bus: MessageBus, id: string, signal: AbortSignal) {
   const permissions = await bus
@@ -75,39 +60,9 @@ async function permissionParent(signal: AbortSignal): Promise<BrowserWindow> {
   }
 }
 
-async function registerDesktop(bus: MessageBus, signal: AbortSignal): Promise<string> {
-  try {
-    await bus.invoke<void>(
-      {
-        destination: DESKTOP,
-        path: PATH,
-        interface: 'org.freedesktop.host.portal.Registry',
-        member: 'Register',
-        signature: 'sa{sv}',
-        body: ['anyshot', {}],
-      },
-      { signal },
-    );
-    return 'anyshot';
-  } catch (error) {
-    // Older portals and AppImages without a .desktop file use the host identity.
-    if (
-      error instanceof DBusError &&
-      error.dbusName &&
-      (PORTAL_UNAVAILABLE.has(error.dbusName) ||
-        error.dbusName === 'org.freedesktop.portal.Error.Failed')
-    )
-      return '';
-    throw error;
-  }
-}
-
 export async function requestScreenshot(signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
-  const bus = sessionBus({ timeout: 5000 });
-  // Socket errors can arrive while registering, before the Response listener exists.
-  // The bus rejects outstanding calls on disconnect.
-  bus.connection.on('error', () => {});
+  const bus = connectPortal();
   let parent: BrowserWindow | undefined;
   try {
     const id = await registerDesktop(bus, signal);
@@ -142,64 +97,15 @@ async function takeScreenshot(
   windowId: string,
   signal: AbortSignal,
 ): Promise<string> {
-  // A fast portal can send the unicast Response in the same read as the method reply.
-  const messages = on(bus.connection, 'message', { signal, close: ['close'] });
-  let handle: string | undefined;
-  try {
-    const token = `anyshot_${randomUUID().replaceAll('-', '')}`;
-    const path = await bus.invoke<unknown>(
-      {
-        destination: DESKTOP,
-        path: PATH,
-        interface: 'org.freedesktop.portal.Screenshot',
-        member: 'Screenshot',
-        signature: 'sa{sv}',
-        body: [
-          windowId,
-          { handle_token: new Variant('s', token), interactive: new Variant('b', false) },
-        ],
-      },
-      { signal },
-    );
-    if (typeof path !== 'string' || !path.startsWith(`${PATH}/request/`)) {
-      throw new Error('Invalid screenshot request handle');
-    }
-    handle = path;
-    // The screenshot call may have activated the service. Only accept that owner's signal.
-    const owner = await bus.getNameOwner(DESKTOP);
-    for await (const [raw] of messages) {
-      const message: Message = raw;
-      if (
-        message.type !== messageType.signal ||
-        message.sender !== owner ||
-        message.path !== handle ||
-        message.interface !== REQUEST ||
-        message.member !== 'Response'
-      )
-        continue;
-      const [code, results] = message.body ?? [];
-      if (code === 1) throw new DOMException('Screenshot cancelled', 'AbortError');
-      if (
-        code !== 0 ||
-        !results ||
-        typeof results !== 'object' ||
-        !('uri' in results) ||
-        typeof results.uri !== 'string'
-      ) {
-        throw new Error('Screenshot portal denied access or failed to take a screenshot');
-      }
-      return fileURLToPath(results.uri);
-    }
-    throw new Error('Screenshot portal disconnected');
-  } finally {
-    if (signal.aborted && handle) {
-      // close() flushes pending writes before disconnecting.
-      void bus
-        .invoke({ destination: DESKTOP, path: handle, interface: REQUEST, member: 'Close' })
-        .catch(() => {});
-    }
-    await messages.return?.();
-  }
+  const { uri } = await portalRequest(bus, signal, {
+    interface: 'org.freedesktop.portal.Screenshot',
+    member: 'Screenshot',
+    signature: 'sa{sv}',
+    args: [windowId],
+    options: { interactive: new Variant('b', false) },
+  });
+  if (typeof uri !== 'string') throw new Error('Screenshot portal returned no image');
+  return fileURLToPath(uri);
 }
 
 /** GNOME writes the entire desktop to Pictures, even for a cancelled area selection. */
@@ -280,7 +186,7 @@ export async function grabPortal(
       targets,
     );
   } catch (error) {
-    if (error instanceof DBusError && error.dbusName && PORTAL_UNAVAILABLE.has(error.dbusName)) {
+    if (unavailable(error)) {
       return undefined;
     }
     const timeout = signal.aborted && signal.reason?.name === 'TimeoutError';

@@ -63,6 +63,10 @@ export function isCapturing(): boolean {
   return session !== null;
 }
 
+export function whenCaptureEnds(): Promise<void> | undefined {
+  return session?.ended;
+}
+
 /** Starts a capture: freezes every display and shows one overlay per display. */
 export async function startCapture(
   mode: CaptureMode,
