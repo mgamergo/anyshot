@@ -6,6 +6,7 @@ import { focusedDisplay, focusedWindowId, isNiri, placeInCorner } from './captur
 import { release, retain } from './history';
 import { handle } from './ipc';
 import './item-actions';
+import { isPlasma } from './linux-session';
 import { getSettings } from './settings-store';
 import { createWindow, send } from './windows';
 
@@ -74,6 +75,7 @@ export function revealFloating(): void {
   if (!win || win.isDestroyed() || !ready) return;
   // A capture can begin before the previous clipboard write or preview load completes.
   if (process.platform === 'linux' && getLoadedCaptureSession()?.isCapturing()) return;
+  if (isPlasma) win.setOpacity(1);
   win.showInactive();
   if (isNiri) void placeOnNiri(win, targetDisplay());
 }

@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { FIXTURE, showFixture } from './fixture';
@@ -150,11 +150,13 @@ test('Linux keeps previews in the corner and excludes them from later captures',
 
 test('a failed Linux auto-copy keeps the screenshot in history and the preview', async () => {
   test.skip(process.platform !== 'linux');
-  await ctx.app.evaluate(({ clipboard }) => {
+  await writeFile(join(ctx.userData, 'wl-copy'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  await ctx.app.evaluate(({ clipboard }, dir) => {
+    process.env.PATH = `${dir}:${process.env.PATH}`;
     clipboard.write = async () => {
       throw new Error('clipboard unavailable');
     };
-  });
+  }, ctx.userData);
   await dragCard();
   await expect.poll(historyWidths).toEqual([FIXTURE.card.width]);
   await expect((await pageOf(ctx.app, 'floating')).getByTestId('floating-card')).toBeVisible();

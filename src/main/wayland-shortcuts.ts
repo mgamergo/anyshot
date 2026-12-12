@@ -49,13 +49,17 @@ export function xdgTrigger(accelerator: string): string {
     .join('+');
 }
 
-function shortcutIds(shortcuts: unknown): Set<string> {
+function shortcutState(shortcuts: unknown): Map<string, boolean> {
   if (!Array.isArray(shortcuts)) throw new Error('Invalid shortcut list');
-  return new Set(
-    shortcuts.flatMap((entry) =>
-      Array.isArray(entry) && typeof entry[0] === 'string' ? [entry[0]] : [],
-    ),
-  );
+  const state = new Map<string, boolean>();
+  for (const entry of shortcuts) {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue;
+    // Plasma retains disabled actions with an empty trigger. Respect that choice
+    // without asking to bind the same shortcuts again at every launch.
+    const details: { trigger_description?: string } | undefined = entry[1];
+    state.set(entry[0], details?.trigger_description !== '');
+  }
+  return state;
 }
 
 /** Chromium's X11 listener only sees X11 keys. The compositor owns global keys
@@ -93,8 +97,8 @@ export async function listenForShortcuts(
       signature: 'oa{sv}',
       args: [session],
     });
-    let ids = shortcutIds(listed.shortcuts);
-    if (ids.size !== bindings.size || [...bindings.keys()].some((id) => !ids.has(id))) {
+    let state = shortcutState(listed.shortcuts);
+    if (state.size !== bindings.size || [...bindings.keys()].some((id) => !state.has(id))) {
       const shortcuts = [...bindings].map(([id, action]) => [
         id,
         {
@@ -108,10 +112,10 @@ export async function listenForShortcuts(
         signature: 'oa(sa{sv})sa{sv}',
         args: [session, shortcuts, ''],
       });
-      ids = shortcutIds(result.shortcuts);
+      state = shortcutState(result.shortcuts);
     }
     const publish = () =>
-      report([...bindings].flatMap(([id, action]) => (ids.has(id) ? [action] : [])));
+      report([...bindings].flatMap(([id, action]) => (state.get(id) ? [action] : [])));
     publish();
     // The portal sends these signals directly to the calling connection.
     for await (const [raw] of on(bus.connection, 'message', { signal, close: ['close'] })) {
@@ -127,9 +131,9 @@ export async function listenForShortcuts(
         continue;
       const value = message.body[1];
       if (message.member === 'ShortcutsChanged') {
-        ids = shortcutIds(value);
+        state = shortcutState(value);
         publish();
-      } else if (message.member === 'Activated' && typeof value === 'string' && ids.has(value)) {
+      } else if (message.member === 'Activated' && typeof value === 'string' && state.get(value)) {
         const action = bindings.get(value);
         if (action) run(action);
       }

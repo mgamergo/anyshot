@@ -15,7 +15,7 @@ it('translates settings accelerators to XKB trigger names', () => {
 describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  async function fixture(saved: string[] = []) {
+  async function fixture(saved: string[] = [], disabled?: string) {
     const { desktop, root } = await startTestPortal();
     const session = `${root}/session/test/anyshot`;
     const api = 'org.freedesktop.portal.GlobalShortcuts';
@@ -39,8 +39,8 @@ describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => 
       });
       return path;
     };
-    const rows = (ids: string[]) =>
-      ids.map((id) => [id, { trigger_description: new Variant('s', id) }]);
+    const rows = (ids: string[], empty?: string) =>
+      ids.map((id) => [id, { trigger_description: new Variant('s', id === empty ? '' : id) }]);
     desktop.setMethodCallHandler(root, api, 'CreateSession', [
       (_options: unknown, msg: Message) =>
         respond(msg, { session_handle: new Variant('s', session) }),
@@ -48,7 +48,7 @@ describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => 
     ]);
     desktop.setMethodCallHandler(root, api, 'ListShortcuts', [
       (_handle: string, _options: unknown, msg: Message) =>
-        respond(msg, { shortcuts: new Variant('a(sa{sv})', rows(saved)) }),
+        respond(msg, { shortcuts: new Variant('a(sa{sv})', rows(saved, disabled)) }),
       'o',
     ]);
     desktop.setMethodCallHandler(root, api, 'BindShortcuts', [
@@ -123,5 +123,17 @@ describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => 
     ]);
     expect(binds).not.toHaveBeenCalled();
     expect(report).toHaveBeenCalledWith(['captureArea', 'captureScreen']);
+  });
+
+  it('respects a blank Plasma trigger until the desktop assigns a key', async () => {
+    const area = 'captureArea-ALT+SHIFT+x';
+    const full = 'captureScreen-ALT+SHIFT+f';
+    const { report, binds, change } = await fixture([area, full], area);
+    expect(binds).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledWith(['captureScreen']);
+    change([area, full]);
+    await vi.waitFor(() =>
+      expect(report).toHaveBeenLastCalledWith(['captureArea', 'captureScreen']),
+    );
   });
 });

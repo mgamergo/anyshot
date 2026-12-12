@@ -30,6 +30,14 @@ describe.skipIf(process.platform !== 'linux')('Linux window backend', () => {
     expect(needsXwayland([])).toBe(false);
   });
 
+  it.each(['KDE', 'Plasma'])('uses XWayland and detects preview fades on %s', async (desktop) => {
+    vi.stubEnv('XDG_CURRENT_DESKTOP', desktop);
+    const { isGnome, isPlasma, needsXwayland } = await import('../../src/main/linux-session');
+    expect(isGnome).toBe(false);
+    expect(isPlasma).toBe(true);
+    expect(needsXwayland([])).toBe(true);
+  });
+
   it('respects explicit X11 sessions even when WAYLAND_DISPLAY is inherited', async () => {
     vi.stubEnv('XDG_SESSION_TYPE', 'x11');
     const { needsXwayland, isWayland } = await import('../../src/main/linux-session');

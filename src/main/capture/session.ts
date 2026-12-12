@@ -5,7 +5,7 @@ import { epochMs, type PerfMetrics, roundMs } from '../../shared/perf';
 import { appState } from '../app-state';
 import { type Frame, putFrame, releaseFrame } from '../frames';
 import { handle } from '../ipc';
-import { isGnomeOrPlasma } from '../linux-session';
+import { isGnomeOrPlasma, isPlasma } from '../linux-session';
 import { logPerf } from '../perf';
 import { getSettings } from '../settings-store';
 import { SYSTEM_AUDIO_AVAILABLE } from '../system-audio';
@@ -55,6 +55,7 @@ let lastArea: { displayId: number; rect: Rect } | null = null;
 let lastOverlayClosed = -Infinity;
 
 const isLinux = process.platform === 'linux';
+const WINDOW_FADE_MS = 200;
 export const CAPTURE_TIMEOUT_MS = 5000;
 export const FINISH_TIMEOUT_MS = 120_000;
 export const WARM_IDLE_MS = 30_000;
@@ -129,10 +130,14 @@ export async function startCapture(
   watchOpening();
   if (isLinux) {
     const previews = windowsOf('floating').filter((win) => win.isVisible());
-    for (const preview of previews) preview.hide();
+    for (const preview of previews) {
+      // KWin keeps drawing a fading copy of the window long after hide() returns.
+      if (isPlasma) preview.setOpacity(0);
+      preview.hide();
+    }
     // A rapid retry can capture the closing animation even after the overlay
     // has been destroyed. Wait only for the remainder of that transition.
-    const remaining = isGnomeOrPlasma ? lastOverlayClosed + 200 - performance.now() : 0;
+    const remaining = isGnomeOrPlasma ? lastOverlayClosed + WINDOW_FADE_MS - performance.now() : 0;
     const settle = Math.max(previews.length ? 50 : 0, remaining);
     if (settle > 0) {
       await new Promise((resolve) => setTimeout(resolve, settle));

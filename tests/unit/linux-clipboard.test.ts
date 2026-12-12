@@ -25,6 +25,8 @@ describe.skipIf(process.platform !== 'linux')('Linux clipboard', () => {
     dir = await mkdtemp(join(tmpdir(), 'anyshot-copy-'));
     vi.stubEnv('PATH', dir);
     vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
+    vi.stubEnv('XDG_CURRENT_DESKTOP', 'GNOME');
+    vi.stubEnv('NIRI_SOCKET', undefined);
     getSwitchValue.mockReturnValue('wayland');
   });
 
@@ -63,7 +65,18 @@ describe.skipIf(process.platform !== 'linux')('Linux clipboard', () => {
     expect(write).toHaveBeenCalledOnce();
   });
 
-  it('keeps using Electron on XWayland', async () => {
+  it('uses the Wayland clipboard on Plasma even with X11 windows', async () => {
+    vi.stubEnv('XDG_CURRENT_DESKTOP', 'KDE');
+    getSwitchValue.mockReturnValue('x11');
+    await writeFile(join(dir, 'wl-copy'), '#!/bin/sh\n/bin/cat > "$PATH/data"\n', { mode: 0o700 });
+    const { copyPng } = await import('../../src/main/clipboard');
+    const png = await readFile('resources/icon-256.png');
+    await copyPng(png);
+    expect(await readFile(join(dir, 'data'))).toEqual(png);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps using Electron on GNOME with XWayland', async () => {
     getSwitchValue.mockReturnValue('x11');
     await writeFile(join(dir, 'wl-copy'), '#!/bin/sh\n/bin/cat >/dev/null\n', { mode: 0o700 });
     const { copyText } = await import('../../src/main/clipboard');

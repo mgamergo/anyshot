@@ -7,9 +7,9 @@ export const isWayland =
 
 const desktops = XDG_CURRENT_DESKTOP?.toLowerCase().split(':') ?? [];
 export const isGnome = isWayland && !NIRI_SOCKET && desktops.includes('gnome');
-export const isGnomeOrPlasma =
-  isGnome ||
-  (isWayland && !NIRI_SOCKET && (desktops.includes('kde') || desktops.includes('plasma')));
+export const isPlasma =
+  isWayland && !NIRI_SOCKET && (desktops.includes('kde') || desktops.includes('plasma'));
+export const isGnomeOrPlasma = isGnome || isPlasma;
 
 /** Native Wayland cannot position an unfocused preview, pins or recording controls. */
 export function needsXwayland(args: readonly string[]): boolean {
