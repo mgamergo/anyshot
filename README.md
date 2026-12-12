@@ -49,9 +49,11 @@ anyshot sits quietly in your tray until you need it. Press a shortcut, drag over
 
 ## Screenshots on Linux
 
-On GNOME and Plasma with Wayland, allow screenshot access when your desktop asks. The desktop can also ask you to approve global shortcuts. You can change those bindings in your desktop's keyboard settings. Regular screenshots use the screenshot portal, while recording and scrolling capture use screen sharing and can still ask you to choose a display. When available, XWayland keeps previews in your chosen corner without taking focus.
+On GNOME and Plasma with Wayland, allow screenshot access when your desktop asks. Regular screenshots use the screenshot portal. Recording and scrolling capture use screen sharing and can still ask you to choose a display. When available, XWayland keeps [previews in your chosen corner](docs/screenshots/linux-preview.png) without taking focus.
 
-On niri and other compositors with the screen-copy protocol, install `grim` for direct capture and `wl-clipboard` for copying after the selection closes. If your desktop handles global shortcuts, bind `anyshot --capture` for an area or `anyshot --capture-screen` for the whole display.
+Your desktop may also ask you to approve global shortcuts. GNOME needs a desktop entry to register them. The Debian package includes one. For a standalone AppImage, install its `anyshot.desktop` in `~/.local/share/applications/` with `Exec` pointing to the AppImage, then restart anyshot. You can also bind `--capture` or `--capture-screen` to the executable in your desktop's keyboard settings.
+
+On niri and other compositors with the screen-copy protocol, install `grim` for direct capture. Install `wl-clipboard` for reliable copying on Plasma and native Wayland.
 
 ## Updates
 
