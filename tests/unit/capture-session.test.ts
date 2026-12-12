@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { DesktopCapturerSource } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appState } from '../../src/main/app-state';
 import {
@@ -24,6 +25,13 @@ const { createWindow, send, grabDisplay, state, handlers, GRIM_TIMEOUT_MS } = vi
   GRIM_TIMEOUT_MS: 10_000,
 }));
 
+const { startRecording, startScrollCapture } = vi.hoisted(() => ({
+  startRecording: vi.fn(),
+  startScrollCapture: vi.fn(),
+}));
+vi.mock('../../src/main/recording', () => ({ startRecording }));
+vi.mock('../../src/main/scroll', () => ({ startScrollCapture }));
+
 vi.mock('electron', () => {
   const display = { id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1, height: 1 } };
   const second = { id: 2, scaleFactor: 1.1, bounds: { ...display.bounds, x: 1 } };
@@ -40,7 +48,9 @@ vi.mock('../../src/main/linux-session', () => ({
   get isGnomeOrPlasma() {
     return state.xwayland;
   },
-  isWayland: false,
+  get isWayland() {
+    return state.xwayland;
+  },
 }));
 vi.mock('../../src/main/capture/grab', () => ({
   grabDisplay,
@@ -127,12 +137,28 @@ describe('capture sessions', () => {
   });
 
   it.each(['record', 'gif', 'scroll'] as const)(
-    'requests screen sharing for %s selection',
+    'uses the same Wayland display for the %s selector and the stream',
     async (mode) => {
       state.displayCount = 2;
+      state.xwayland = true;
+      const source = { display_id: '2' } as DesktopCapturerSource;
+      grabDisplay.mockResolvedValueOnce({ ...frame, source });
       await startCapture(mode);
       expect(grabDisplay).toHaveBeenCalledOnce();
       expect(grabDisplay.mock.calls[0]?.[3]?.screenShare).toBe(true);
+      const win = createWindow.mock.results[0]?.value as Overlay;
+      expect(win.setBounds).toHaveBeenCalledWith(expect.objectContaining({ x: 1 }));
+      const rect = { x: 0, y: 0, width: 1, height: 1 };
+      const gif = mode === 'gif';
+      const display = expect.objectContaining({ id: 2 });
+      if (mode === 'scroll') {
+        await handlers.get('capture:scroll')?.({ rect, gif }, { win });
+        expect(startScrollCapture).toHaveBeenCalledWith(display, rect, source);
+      } else {
+        await handlers.get('capture:record')?.({ rect, gif }, { win });
+        expect(startRecording).toHaveBeenCalledWith(display, rect, gif, undefined, source);
+      }
+      expect(isCapturing()).toBe(false);
     },
   );
 

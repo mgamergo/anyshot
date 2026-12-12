@@ -16,6 +16,7 @@ import {
   StreamTarget,
   WebMOutputFormat,
 } from 'mediabunny';
+import type { Size } from '../../shared/geometry';
 import type { RecorderInit, RecorderStatus } from '../../shared/ipc';
 import { RECORDING_QUALITY_PRESETS, recordingSize } from '../../shared/recording-quality';
 import type { GifMessage } from '../../workers/gif.worker';
@@ -70,9 +71,25 @@ function fileTarget(path: string, onBytes: (n: number) => void): StreamTarget {
 
 const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
 
-function cropFor(init: RecorderInit, track: MediaStreamTrack): CropRectangle {
+async function cropFor(init: RecorderInit, track: MediaStreamTrack): Promise<CropRectangle> {
   // The stream may be scaled relative to the display's physical size.
-  const settings = track.getSettings();
+  let settings = track.getSettings();
+  if (init.waitForFrameSize) {
+    // PipeWire reports the primary display's dimensions until the selected
+    // stream starts. A crop computed too early can include pixels outside it.
+    const probe = track.clone();
+    try {
+      const size = await Promise.race([
+        firstSample(probe),
+        stopped,
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ]);
+      if (!size) throw new Error('No video frame from the selected screen');
+      settings = size;
+    } finally {
+      probe.stop();
+    }
+  }
   const sx = (settings.width ?? init.displaySize.width) / init.displaySize.width;
   const sy = (settings.height ?? init.displaySize.height) / init.displaySize.height;
   return {
@@ -84,14 +101,20 @@ function cropFor(init: RecorderInit, track: MediaStreamTrack): CropRectangle {
 }
 
 /** Resolves when the track delivers its first frame or audio data, or ends. Stops the track. */
-async function firstSample(track: MediaStreamTrack): Promise<void> {
+async function firstSample(track: MediaStreamTrack): Promise<Size | undefined> {
   try {
     const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     const { value } = await reader.read();
+    const size =
+      value instanceof VideoFrame
+        ? { width: value.displayWidth, height: value.displayHeight }
+        : undefined;
     value?.close();
     void reader.cancel();
+    return size;
   } catch (error) {
     console.warn('[recorder] could not watch for the first sample', error);
+    return undefined;
   } finally {
     track.stop();
   }
@@ -120,7 +143,7 @@ async function record(init: RecorderInit): Promise<string> {
   try {
     const video = stream.getVideoTracks()[0];
     if (!video) throw new Error('No screen video track');
-    const crop = cropFor(init, video);
+    const crop = await cropFor(init, video);
     const quality = BITRATE[RECORDING_QUALITY_PRESETS[init.quality].bitrate];
     // The area at most at the quality's resolution (a 4K area at 1080p comes out 1920 × 1080).
     const size = recordingSize(crop.width, crop.height, init.quality);

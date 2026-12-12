@@ -101,25 +101,30 @@ describe.skipIf(process.platform !== 'linux')('Wayland display grabs', () => {
     expect(getSources).not.toHaveBeenCalled();
   });
 
-  it('uses screen-sharing consent for stream selection even if stills are denied', async () => {
-    vi.stubEnv('XDG_CURRENT_DESKTOP', 'ubuntu:GNOME');
-    vi.stubEnv('ANYSHOT_CAPTURE_BACKEND', undefined);
-    const { grabDisplay } = await import('../../src/main/capture/grab');
-    grabPortal.mockRejectedValue(new Error('Permission denied'));
-    getSources.mockResolvedValue([
-      {
-        display_id: '1',
-        thumbnail: {
-          getSize: () => ({ width: 1, height: 1 }),
-          toBitmap: () => Buffer.from([1, 2, 3, 255]),
+  it.each(['ubuntu:GNOME', 'niri'])(
+    'selects the stream before cropping on %s even if stills are denied',
+    async (desktop) => {
+      vi.stubEnv('XDG_CURRENT_DESKTOP', desktop);
+      vi.stubEnv('ANYSHOT_CAPTURE_BACKEND', undefined);
+      const { grabDisplay } = await import('../../src/main/capture/grab');
+      grabPortal.mockRejectedValue(new Error('Permission denied'));
+      getSources.mockResolvedValue([
+        {
+          display_id: '1',
+          thumbnail: {
+            getSize: () => ({ width: 1, height: 1 }),
+            toBitmap: () => Buffer.from([1, 2, 3, 255]),
+          },
         },
-      },
-    ]);
-    const result = await grabDisplay(display, undefined, undefined, { screenShare: true });
-    expect([...result.rgba]).toEqual([3, 2, 1, 255]);
-    expect(getSources).toHaveBeenCalledOnce();
-    expect(grabPortal).not.toHaveBeenCalled();
-  });
+      ]);
+      const result = await grabDisplay(display, undefined, undefined, { screenShare: true });
+      expect([...result.rgba]).toEqual([3, 2, 1, 255]);
+      expect(result.source?.display_id).toBe('1');
+      expect(getSources).toHaveBeenCalledOnce();
+      expect(grabPortal).not.toHaveBeenCalled();
+      expect(execFile).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps working grim captures off both portals', async () => {
     const { grabDisplay } = await import('../../src/main/capture/grab');

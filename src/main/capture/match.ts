@@ -47,12 +47,37 @@ export function matchMonitor<M extends MonitorInfo>(
   return best;
 }
 
-/** Converts BGRA (Chromium's native bitmap order) to RGBA in place. */
+/** PipeWire can omit display_id and fit the thumbnail into the requested size.
+ * Only infer a monitor from its aspect ratio when the match is unambiguous. */
+export function sharedDisplay<T extends DisplayInfo>(
+  displays: readonly T[],
+  displayId: string,
+  thumbnail: { width: number; height: number },
+): T | undefined {
+  if (displayId) return displays.find((display) => String(display.id) === displayId);
+  const matches = displays.filter(
+    ({ bounds }) =>
+      Math.abs(thumbnail.width * bounds.height - thumbnail.height * bounds.width) <=
+      Math.max(bounds.width, bounds.height),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Chromium bitmaps are premultiplied BGRA. PNG and ImageData use straight RGBA. */
 export function bgraToRgba(pixels: Uint8Array): Uint8Array {
   const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2);
   for (let i = 0; i < words.length; i++) {
     const v = words[i] as number;
-    words[i] = (v & 0xff00ff00) | ((v & 0xff) << 16) | ((v >>> 16) & 0xff);
+    const alpha = v >>> 24;
+    if (alpha === 255 || !alpha) {
+      words[i] = (v & 0xff00ff00) | ((v & 0xff) << 16) | ((v >>> 16) & 0xff);
+    } else {
+      const scale = 255 / alpha;
+      const r = Math.round(((v >>> 16) & 0xff) * scale);
+      const g = Math.round(((v >>> 8) & 0xff) * scale);
+      const b = Math.round((v & 0xff) * scale);
+      words[i] = (alpha << 24) | (b << 16) | (g << 8) | r;
+    }
   }
   return pixels;
 }

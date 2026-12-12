@@ -1,8 +1,15 @@
-import { type BrowserWindow, type Display, Notification, screen } from 'electron';
+import {
+  type BrowserWindow,
+  type DesktopCapturerSource,
+  type Display,
+  Notification,
+  screen,
+} from 'electron';
 import { evenRect, placeBeside, pointerInCrop, type Rect, scaleRect } from '../shared/geometry';
 import type { ScrollInit } from '../shared/ipc';
 import { setCaptureDisplay } from './display-media';
 import { handle } from './ipc';
+import { isGnome } from './linux-session';
 import { getSettings } from './settings-store';
 import { createWindow } from './windows';
 
@@ -14,7 +21,11 @@ let active: { win: BrowserWindow; init: ScrollInit; display: Display } | null = 
  * Scroll capture: a small control window sits just outside the region (so it
  * is never in the frames) while the user scrolls; frames are stitched in a worker.
  */
-export async function startScrollCapture(display: Display, rect: Rect): Promise<void> {
+export async function startScrollCapture(
+  display: Display,
+  rect: Rect,
+  source?: DesktopCapturerSource,
+): Promise<void> {
   if (active) return;
   const { bounds, scaleFactor, workArea } = display;
   const settings = getSettings();
@@ -50,16 +61,22 @@ export async function startScrollCapture(display: Display, rect: Rect): Promise<
     height: HUD.height,
     frame: false,
     resizable: false,
+    // Mutter can put a “window is ready” notification over the first captured
+    // rows when an inactive, focusable control window opens.
+    focusable: !isGnome,
     skipTaskbar: true,
     alwaysOnTop: true,
     transparent: true,
     // Frames must keep flowing while the user works in another window.
     webPreferences: { backgroundThrottling: false },
   });
-  setCaptureDisplay(win.webContents, display.id);
+  setCaptureDisplay(win.webContents, display.id, source);
   win.setAlwaysOnTop(true, 'screen-saver');
   // Show without focus so the page being scrolled keeps keyboard and wheel focus.
-  win.once('ready-to-show', () => win.showInactive());
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    if (isGnome) win.setFocusable(true);
+  });
   active = { win, init, display };
   win.once('closed', () => {
     if (active?.win === win) active = null;

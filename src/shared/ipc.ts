@@ -208,6 +208,7 @@ export interface RecorderInit {
   displayId: number;
   /** Physical pixel size of the whole display, to scale the crop to the stream's size. */
   displaySize: Size;
+  waitForFrameSize: boolean;
   /** Crop region in physical pixels of the captured display stream. */
   crop: Rect;
   scaleFactor: number;

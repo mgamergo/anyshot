@@ -1,6 +1,13 @@
 import { type FileHandle, open, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { app, BrowserWindow, type Display, Notification, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  type DesktopCapturerSource,
+  type Display,
+  Notification,
+  shell,
+} from 'electron';
 import { expandTemplate } from '../shared/filename';
 import { evenRect, outsideFrame, placeBeside, type Rect, scaleRect } from '../shared/geometry';
 import type { RecorderInit, RecorderStatus } from '../shared/ipc';
@@ -11,6 +18,7 @@ import { nudgeCapture } from './capture-nudge';
 import { copyText } from './clipboard';
 import { setCaptureDisplay } from './display-media';
 import { handle } from './ipc';
+import { isWayland } from './linux-session';
 import { paths } from './paths';
 import { registerMediaRoute } from './protocol';
 import { getSettings } from './settings-store';
@@ -49,6 +57,7 @@ export async function startRecording(
   rect: Rect,
   gif: boolean,
   chosen?: unknown,
+  source?: DesktopCapturerSource,
 ): Promise<void> {
   if (active) return;
   const settings = getSettings();
@@ -60,6 +69,7 @@ export async function startRecording(
   const init: RecorderInit = {
     displayId: display.id,
     displaySize: physical,
+    waitForFrameSize: isWayland,
     crop: evenRect(scaleRect(rect, display.scaleFactor)),
     scaleFactor: display.scaleFactor,
     fps: gif ? Math.min(15, settings.recording.fps) : settings.recording.fps,
@@ -95,7 +105,7 @@ export async function startRecording(
   // Kept out of screen captures (Windows 10 2004+ and macOS), in case it overlaps the area.
   win.setContentProtection(true);
   win.setAlwaysOnTop(true, 'screen-saver');
-  setCaptureDisplay(win.webContents, display.id);
+  setCaptureDisplay(win.webContents, display.id, source);
   active = {
     win,
     display,

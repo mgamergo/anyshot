@@ -78,13 +78,11 @@ async function run(init: ScrollInit): Promise<void> {
 }
 
 async function capture(stream: MediaStream, init: ScrollInit): Promise<void> {
-  const track = stream.getVideoTracks()[0];
   const video = document.getElementById('video') as HTMLVideoElement;
   video.srcObject = stream;
   await video.play();
-  const settings = track?.getSettings() ?? {};
-  const sx = (settings.width ?? init.displaySize.width) / init.displaySize.width;
-  const sy = (settings.height ?? init.displaySize.height) / init.displaySize.height;
+  const sx = video.videoWidth / init.displaySize.width;
+  const sy = video.videoHeight / init.displaySize.height;
   const crop = {
     x: Math.round(init.crop.x * sx),
     y: Math.round(init.crop.y * sy),

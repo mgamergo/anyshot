@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, join } from 'node:path';
-import { type Display, desktopCapturer } from 'electron';
+import { type DesktopCapturerSource, type Display, desktopCapturer } from 'electron';
 import { type PerfMetrics, roundMs } from '../../shared/perf';
 import type { Frame } from '../frames';
 import { isGnomeOrPlasma, isWayland } from '../linux-session';
@@ -20,6 +20,11 @@ type BeforeDesktopCapture = (timeoutMs: number) => boolean;
 interface GrabOptions {
   signal?: AbortSignal;
   screenShare?: boolean;
+}
+
+export interface GrabbedFrame extends Frame {
+  /** The source already approved for this Wayland recording or scrolling selection. */
+  source?: DesktopCapturerSource;
 }
 
 let native: NodeScreenshots | null | undefined;
@@ -111,7 +116,7 @@ export async function grabDisplay(
   perf?: PerfMetrics,
   beforeDesktopCapture?: BeforeDesktopCapture,
   options?: GrabOptions,
-): Promise<Frame> {
+): Promise<GrabbedFrame> {
   const [frame] = await grabDisplays(
     [display],
     perf ? [perf] : undefined,
@@ -128,12 +133,14 @@ export async function grabDisplays(
   perfs?: PerfMetrics[],
   beforeDesktopCapture?: BeforeDesktopCapture,
   { signal, screenShare }: GrabOptions = {},
-): Promise<Frame[]> {
+): Promise<GrabbedFrame[]> {
   if (displays.length === 0) return [];
   const grabT0 = performance.now();
   // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
-  const frames: (Frame | undefined)[] = new Array(displays.length).fill(undefined);
-  const grimBin = grimBackend();
+  const frames: (GrabbedFrame | undefined)[] = new Array(displays.length).fill(undefined);
+  // grim can freeze a still but cannot authorize a stream. Select the live
+  // source up front so choosing another output cannot change the crop later.
+  const grimBin = screenShare ? null : grimBackend();
   if (grimBin) {
     await Promise.all(
       displays.map(async (display, idx) => {
@@ -236,11 +243,11 @@ export async function grabDisplays(
     const display = displays[idx];
     if (!display) continue;
     const perf = perfs?.[idx];
-    const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
+    const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture, screenShare);
     if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
     frames[idx] = frame;
   }
-  return frames as Frame[];
+  return frames as GrabbedFrame[];
 }
 
 let pendingDesktopCapture: Promise<void> | undefined;
@@ -263,7 +270,8 @@ async function grabWithDesktopCapturer(
   display: Display,
   perf?: PerfMetrics,
   beforeDesktopCapture?: BeforeDesktopCapture,
-): Promise<Frame> {
+  screenShare?: boolean,
+): Promise<GrabbedFrame> {
   const width = Math.round(display.bounds.width * display.scaleFactor);
   const height = Math.round(display.bounds.height * display.scaleFactor);
   // Electron cannot cancel getSources(). Hold the slot until it settles, even
@@ -313,5 +321,6 @@ async function grabWithDesktopCapturer(
     rgba,
     width: size.width,
     height: size.height,
+    ...(screenShare && isWayland ? { source } : {}),
   };
 }

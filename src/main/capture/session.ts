@@ -1,17 +1,18 @@
-import { type BrowserWindow, type Display, screen } from 'electron';
+import { type BrowserWindow, type DesktopCapturerSource, type Display, screen } from 'electron';
 import type { Rect } from '../../shared/geometry';
 import type { CaptureMode, OverlayInit } from '../../shared/ipc';
 import { epochMs, type PerfMetrics, roundMs } from '../../shared/perf';
 import { appState } from '../app-state';
-import { type Frame, putFrame, releaseFrame } from '../frames';
+import { putFrame, releaseFrame } from '../frames';
 import { handle } from '../ipc';
-import { isGnomeOrPlasma, isPlasma } from '../linux-session';
+import { isGnomeOrPlasma, isPlasma, isWayland } from '../linux-session';
 import { logPerf } from '../perf';
 import { getSettings } from '../settings-store';
 import { SYSTEM_AUDIO_AVAILABLE } from '../system-audio';
 import { recordTiming } from '../test-hooks';
 import { createWindow, send, windowsOf } from '../windows';
-import { GRIM_TIMEOUT_MS, grabDisplay, grabDisplays } from './grab';
+import { GRIM_TIMEOUT_MS, type GrabbedFrame, grabDisplay, grabDisplays } from './grab';
+import { sharedDisplay } from './match';
 import { focusedDisplay, isNiri, overlayTitle, placeOverlay } from './niri';
 
 interface OverlayState {
@@ -32,6 +33,7 @@ interface Session {
   overlays: Map<number, OverlayState>;
   /** The display the user is on; its overlay gets keyboard focus. */
   cursorId: number;
+  source?: DesktopCapturerSource;
   chooseScreenOnShow?: boolean;
   shown: boolean;
   /** Overlays are hidden while this attempt encodes the result. */
@@ -158,7 +160,6 @@ export async function startCapture(
   const screenShare = mode === 'record' || mode === 'gif' || mode === 'scroll';
   const single = screenShare || (immediateScreen && !current.chooseScreenOnShow);
   const targets = single ? [cursor] : displays;
-  const targetIds = new Set(targets.map((d) => d.id));
   const instantCapture = getSettings().capture.instantCapture;
 
   // Kick off all display grabs concurrently BEFORE window lookup/creation so they overlap
@@ -176,7 +177,7 @@ export async function startCapture(
     watchCapture(current, timeoutMs + CAPTURE_TIMEOUT_MS, 'display grab did not finish');
     return true;
   };
-  let grabPromises: Promise<Frame>[];
+  let grabPromises: Promise<GrabbedFrame>[];
   const grabOptions = { signal: current.controller.signal, screenShare };
   if (targets.length > 1 && typeof grabDisplays === 'function') {
     const allGrabs = grabDisplays(targets, grabPerfs, beforeDesktopCapture, grabOptions);
@@ -193,6 +194,25 @@ export async function startCapture(
     );
   }
 
+  // The user can pick a different screen from the pointer's. Wait for the
+  // selection before claiming a warm window, which is tied to its output.
+  if (screenShare && isWayland) {
+    try {
+      const frame = await Promise.race([grabPromises[0], current.ended]);
+      if (session !== current || !frame) return;
+      if (frame.source) {
+        current.source = frame.source;
+        cursor = sharedDisplay(displays, frame.source.display_id, frame) ?? cursor;
+        current.cursorId = cursor.id;
+        targets[0] = cursor;
+      }
+    } catch (error) {
+      recoverCapture(current, 'could not select a screen to share', error);
+      return;
+    }
+  }
+
+  const targetIds = new Set(targets.map((d) => d.id));
   for (let i = 0; i < targets.length; i++) {
     const display = targets[i];
     const grab = grabPromises[i];
@@ -770,16 +790,18 @@ handle('capture:to-editor', async ({ image, doc }) => {
 
 handle('capture:record', async (request, { win }) => {
   const display = overlayDisplay(win);
+  const source = session?.source;
   endCapture();
   if (!display) return;
   const { startRecording } = await import('../recording');
-  await startRecording(display, request.rect, request.gif, request.audio);
+  await startRecording(display, request.rect, request.gif, request.audio, source);
 });
 
 handle('capture:scroll', async (request, { win }) => {
   const display = overlayDisplay(win);
+  const source = session?.source;
   endCapture();
   if (!display) return;
   const { startScrollCapture } = await import('../scroll');
-  await startScrollCapture(display, request.rect);
+  await startScrollCapture(display, request.rect, source);
 });
