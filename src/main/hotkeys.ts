@@ -6,15 +6,17 @@ import {
   type HotkeyAction,
   type Settings,
 } from '../shared/settings';
+import { isGnome, isWayland } from './linux-session';
 
 export type { HotkeyFailure, HotkeyReport } from '../shared/ipc';
 
-let registered = new Map<string, HotkeyAction>();
-let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
-
-function isWaylandPortal(): boolean {
-  return process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
+interface ShortcutSet {
+  hotkeys: Settings['hotkeys'];
+  actions: HotkeyAction[];
 }
+
+let shortcutSession: { controller: AbortController; saved?: ShortcutSet } | undefined;
+let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
 
 const MODIFIER_ALIASES: Record<string, string> = {
   ctrl: 'commandorcontrol',
@@ -48,11 +50,12 @@ export function getHotkeyReport(): HotkeyReport {
 export function registerHotkeys(
   hotkeys: Settings['hotkeys'],
   run: (action: HotkeyAction) => void,
-  options?: { portal?: boolean },
+  options?: { portal?: boolean; xwayland?: (report: HotkeyReport) => void },
 ): HotkeyReport {
-  globalShortcut.unregisterAll();
-  registered = new Map();
-  const portal = options?.portal ?? isWaylandPortal();
+  const saved = shortcutSession?.saved;
+  unregisterHotkeys();
+  const registered = new Map<string, HotkeyAction>();
+  const portal = options?.portal ?? isWayland;
   const report: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
   for (const action of HOTKEY_ACTIONS) {
     const accelerator = hotkeys[action];
@@ -65,19 +68,77 @@ export function registerHotkeys(
     }
     let ok = false;
     try {
-      ok = globalShortcut.register(accelerator, () => run(action));
+      ok = !!options?.xwayland || globalShortcut.register(accelerator, () => run(action));
     } catch {
       ok = false;
     }
     if (ok) {
       registered.set(canonical, action);
-      if (portal) report.unconfirmed.push(action);
+      if (portal || options?.xwayland) report.unconfirmed.push(action);
       else report.registered.push(action);
     } else {
       report.failed.push({ action, accelerator });
     }
   }
   latestReport = report;
+  if (options?.xwayland && report.unconfirmed.length > 0) {
+    const publish = options.xwayland;
+    const session = { controller: new AbortController(), saved };
+    shortcutSession = session;
+    const { signal } = session.controller;
+    const update = (bound: HotkeyAction[] | undefined) => {
+      if (signal.aborted) return;
+      if (!bound) {
+        // No GlobalShortcuts service. X11 keys still work in XWayland apps.
+        publish(registerHotkeys(hotkeys, run, { portal: true }));
+        return;
+      }
+      const failed = report.unconfirmed
+        .filter((action) => !bound.includes(action))
+        .map((action) => ({ action, accelerator: hotkeys[action] }));
+      latestReport = { registered: bound, failed: [...report.failed, ...failed], unconfirmed: [] };
+      publish(latestReport);
+    };
+    void import('./wayland-shortcuts')
+      .then(async ({ listenForShortcuts }) => {
+        const requested = { hotkeys, actions: report.unconfirmed };
+        try {
+          await listenForShortcuts(
+            hotkeys,
+            requested.actions,
+            run,
+            (bound) => {
+              if (bound) session.saved = requested;
+              update(bound);
+            },
+            signal,
+          );
+        } catch (error) {
+          // GNOME rejects the whole edit on cancel and replaces its saved list
+          // on every successful bind. Restore the entire prior set (even disabled
+          // entries), but only dispatch and report unchanged actions.
+          if (signal.aborted || !isGnome || !saved || latestReport !== report) throw error;
+          const unchanged = (key: HotkeyAction) =>
+            requested.actions.includes(key) && saved.hotkeys[key] === hotkeys[key];
+          if (!saved.actions.some(unchanged) || requested.actions.every(unchanged)) throw error;
+          await listenForShortcuts(
+            saved.hotkeys,
+            saved.actions,
+            (key) => {
+              if (unchanged(key)) run(key);
+            },
+            (bound) => update(bound?.filter(unchanged)),
+            signal,
+          );
+        }
+      })
+      .catch((error) => {
+        if (signal.aborted) return;
+        if (!(error instanceof Error && error.name === 'AbortError'))
+          console.warn('[hotkeys] portal registration failed', error);
+        update([]);
+      });
+  }
   if (report.failed.length > 0) {
     console.warn('[hotkeys] could not register', report.failed);
   }
@@ -85,8 +146,9 @@ export function registerHotkeys(
 }
 
 export function unregisterHotkeys(): void {
+  shortcutSession?.controller.abort();
+  shortcutSession = undefined;
   globalShortcut.unregisterAll();
-  registered.clear();
   latestReport = { registered: [], unconfirmed: [], failed: [] };
 }
 

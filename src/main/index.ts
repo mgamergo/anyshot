@@ -1,12 +1,19 @@
 import { app, Menu } from 'electron';
 import { PerfTimer } from '../shared/perf';
 import type { Settings } from '../shared/settings';
-import { getLoadedCaptureSession, loadCaptureSession, runAction, setCaptureDelay } from './actions';
+import {
+  getLoadedCaptureSession,
+  isCaptureAction,
+  loadCaptureSession,
+  runAction,
+  setCaptureDelay,
+} from './actions';
 import { onAppState } from './app-state';
 import { type AppAction, handleSecondInstance, parseCli } from './cli';
 import { flushHistory } from './history';
 import { notifyHotkeyFailures, registerHotkeys, unregisterHotkeys } from './hotkeys';
 import { registerIpc } from './ipc-handlers';
+import { isGnomeOrPlasma, isWayland, needsXwayland } from './linux-session';
 import { isTest } from './paths';
 import { logPerf } from './perf';
 import { registerAppScheme } from './protocol';
@@ -22,17 +29,31 @@ let stopTray: (() => void) | undefined;
 
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
+} else if (
+  needsXwayland(process.argv) &&
+  app.commandLine.getSwitchValue('ozone-platform') === 'wayland'
+) {
+  // Chromium chooses its backend before loading main. A late appendSwitch changes
+  // child processes only. Relaunch the first instance with the original CLI actions.
+  const { APPIMAGE, APPDIR } = process.env;
+  app.relaunch({
+    execPath:
+      APPIMAGE && APPDIR && process.execPath.startsWith(`${APPDIR}/`) ? APPIMAGE : process.execPath,
+    args: ['--ozone-platform=x11', ...process.argv.slice(1)],
+  });
+  app.exit(0);
 }
 
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
 if (isWayland) {
   // Lets globalShortcut go through the desktop's GlobalShortcuts portal.
   app.commandLine.appendSwitch('enable-features', 'GlobalShortcutsPortal');
 }
 registerAppScheme();
 
-function dispatch(action: AppAction, file?: string): void {
-  runAction(action, file).catch((error) => console.error(`[action] ${action} failed`, error));
+function dispatch(action: AppAction, file?: string): Promise<void> {
+  return runAction(action, file).catch((error) =>
+    console.error(`[action] ${action} failed`, error),
+  );
 }
 
 function refreshTray(settings: Settings): void {
@@ -42,8 +63,13 @@ function refreshTray(settings: Settings): void {
   if (isTest) Menu.setApplicationMenu(menu);
 }
 
+const useShortcutPortal =
+  !isTest && isGnomeOrPlasma && app.commandLine.getSwitchValue('ozone-platform') === 'x11';
+
 function applyHotkeys(hotkeys: Settings['hotkeys']): void {
-  const report = registerHotkeys(hotkeys, (action) => dispatch(action));
+  const report = registerHotkeys(hotkeys, dispatch, {
+    xwayland: useShortcutPortal ? (next) => broadcast('hotkeys:changed', next) : undefined,
+  });
   broadcast('hotkeys:changed', report);
   if (report.failed.length > 0 && !isTest) notifyHotkeyFailures(report.failed);
 }
@@ -90,7 +116,10 @@ app.whenReady().then(async () => {
     if (isTest) refreshTray(settings);
     stopTray = startTray(() => refreshTray(getSettings()));
   });
-  perf.sync('hotkeys_ready', () => applyHotkeys(settings.hotkeys));
+  const commands = parseCli(process.argv);
+  const deferShortcuts =
+    useShortcutPortal && commands.some(({ action }) => isCaptureAction(action));
+  if (!deferShortcuts) perf.sync('hotkeys_ready', () => applyHotkeys(settings.hotkeys));
   perf.mark('index_to_hotkeys_ready');
   perf.set('process_to_hotkeys_ready', process.uptime() * 1000);
   onSettingsChanged((next, prev) => {
@@ -149,5 +178,11 @@ app.whenReady().then(async () => {
       .then((m) => m.checkAtStartup())
       .catch((error) => console.warn('[update] check skipped', error));
   }, 5000);
-  for (const command of parseCli(process.argv)) dispatch(command.action, command.file);
+  const launched = commands.map(({ action, file }) => dispatch(action, file));
+  if (deferShortcuts) {
+    // A first-run shortcut permission dialog must not cover a CLI capture.
+    await Promise.all(launched);
+    await getLoadedCaptureSession()?.whenCaptureEnds();
+    if (!quittingAfterFlush) applyHotkeys(getSettings().hotkeys);
+  }
 });

@@ -1,18 +1,34 @@
-import { desktopCapturer, session, type WebContents, webContents } from 'electron';
+import {
+  type DesktopCapturerSource,
+  desktopCapturer,
+  session,
+  type WebContents,
+  webContents,
+} from 'electron';
 import { onSessionReady } from './windows';
 
-const targets = new WeakMap<WebContents, number>();
+const targets = new WeakMap<WebContents, { displayId: number; source?: DesktopCapturerSource }>();
 
-export function setCaptureDisplay(contents: WebContents, displayId: number): void {
-  targets.set(contents, displayId);
+export function setCaptureDisplay(
+  contents: WebContents,
+  displayId: number,
+  source?: DesktopCapturerSource,
+): void {
+  targets.set(contents, { displayId, source });
 }
 
-// Main picks the source, so no picker is shown (except on Wayland, where the portal always asks).
 onSessionReady(() => {
   session.defaultSession.setDisplayMediaRequestHandler(async ({ frame }, callback) => {
     const contents = frame && webContents.fromFrame(frame);
-    const displayId = contents && targets.get(contents);
-    if (!contents || displayId == null) return callback({});
+    const target = contents && targets.get(contents);
+    if (!contents || !target || contents.isDestroyed()) return callback({});
+    // The PipeWire picker that supplied the selection thumbnail authorized this
+    // source. Asking again could record a different screen than the one cropped.
+    if (target.source) {
+      targets.delete(contents);
+      return callback({ video: target.source });
+    }
+    const { displayId } = target;
     try {
       const sources = await desktopCapturer.getSources({ types: ['screen'] });
       const source =

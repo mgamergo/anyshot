@@ -1,16 +1,25 @@
 import { type FileHandle, open, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { app, BrowserWindow, type Display, Notification, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  type DesktopCapturerSource,
+  type Display,
+  Notification,
+  shell,
+} from 'electron';
 import { expandTemplate } from '../shared/filename';
 import { evenRect, outsideFrame, placeBeside, type Rect, scaleRect } from '../shared/geometry';
 import type { RecorderInit, RecorderStatus } from '../shared/ipc';
 import { recordingAudio } from '../shared/recording-audio';
 import { appState, setAppState } from './app-state';
 import { createUniqueFile } from './atomic-file';
+import { isNiri, showNiriControls } from './capture/niri';
 import { nudgeCapture } from './capture-nudge';
 import { copyText } from './clipboard';
 import { setCaptureDisplay } from './display-media';
 import { handle } from './ipc';
+import { isWayland } from './linux-session';
 import { paths } from './paths';
 import { registerMediaRoute } from './protocol';
 import { getSettings } from './settings-store';
@@ -49,6 +58,7 @@ export async function startRecording(
   rect: Rect,
   gif: boolean,
   chosen?: unknown,
+  source?: DesktopCapturerSource,
 ): Promise<void> {
   if (active) return;
   const settings = getSettings();
@@ -60,6 +70,7 @@ export async function startRecording(
   const init: RecorderInit = {
     displayId: display.id,
     displaySize: physical,
+    waitForFrameSize: isWayland,
     crop: evenRect(scaleRect(rect, display.scaleFactor)),
     scaleFactor: display.scaleFactor,
     fps: gif ? Math.min(15, settings.recording.fps) : settings.recording.fps,
@@ -95,7 +106,7 @@ export async function startRecording(
   // Kept out of screen captures (Windows 10 2004+ and macOS), in case it overlaps the area.
   win.setContentProtection(true);
   win.setAlwaysOnTop(true, 'screen-saver');
-  setCaptureDisplay(win.webContents, display.id);
+  setCaptureDisplay(win.webContents, display.id, source);
   active = {
     win,
     display,
@@ -211,7 +222,19 @@ function current(win: BrowserWindow): Recording {
   return active;
 }
 
-handle('recorder:init', (_req, { win }) => current(win).init);
+handle('recorder:init', async (_req, { win }) => {
+  const { init, display, area } = current(win);
+  if (isNiri && getSettings().recording.showControls && !win.isVisible()) {
+    try {
+      await showNiriControls(win, display, area, HUD.gap);
+    } catch (error) {
+      // If the screen is full, keep the controls in the tray and out of the video.
+      if (!win.isDestroyed()) win.hide();
+      console.warn('[recorder] could not place controls outside the recording', error);
+    }
+  }
+  return init;
+});
 
 handle('recorder:open-file', async ({ ext }, { win }) => {
   const recording = current(win);
@@ -253,7 +276,9 @@ handle('recorder:status', (status, { win }) => {
     recordTiming('recordingStarted', status.elapsedMs);
     // Capture has started: make sure Windows sends a first frame of a still screen.
     nudgeCapture(recording.display.bounds);
-    if (getSettings().recording.showControls) {
+    // On niri the controls already mapped before capture. Its focus ring can
+    // fill the entire transparent border window and obscure the recording.
+    if (!isNiri && getSettings().recording.showControls) {
       recording.win.showInactive();
       recording.border = showBorder(recording.area, recording.display);
     }

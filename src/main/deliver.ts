@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { dialog, type Rectangle } from 'electron';
+import { dialog, Notification, type Rectangle } from 'electron';
 import { EXTENSIONS, expandTemplate } from '../shared/filename';
 import type { DeliverAction, DeliverRequest, DeliverResult, EncodedImage } from '../shared/ipc';
 import { type PerfMetrics, roundMs } from '../shared/perf';
@@ -116,7 +116,18 @@ export async function deliver(
   let result: DeliverResult = { ok: true };
 
   // Populate the clipboard first and immediately so the user can paste right away.
-  if (steps.includes('copy')) await copyPng(png, perf);
+  let copyFailed = false;
+  if (steps.includes('copy')) {
+    try {
+      await copyPng(png, perf);
+    } catch (error) {
+      // The quick capture overlay has already closed. Keep the screenshot available
+      // through the configured save, history and preview even if the clipboard failed.
+      if (process.platform !== 'linux' || request.action !== 'quick') throw error;
+      copyFailed = true;
+      console.warn('[capture] Could not copy the screenshot to the clipboard', error);
+    }
+  }
 
   for (const step of steps) {
     if (step === 'save' || step === 'saveAs') {
@@ -133,6 +144,11 @@ export async function deliver(
   }
 
   const edit = checkEditable(request.edit);
+  if (copyFailed) {
+    const message = 'Could not copy the screenshot to the clipboard.';
+    result = { ...result, ok: false, error: message };
+    new Notification({ title: 'anyshot', body: message }).show();
+  }
   const historyT0 = performance.now();
   const existing = request.historyId
     ? await replaceImage(request.historyId, {

@@ -1,5 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { ppmToRgba, waylandOutputName } from '../../src/main/capture/match';
+import {
+  bgraToRgba,
+  ppmToRgba,
+  sharedDisplay,
+  waylandOutputName,
+} from '../../src/main/capture/match';
+
+it('restores straight RGBA for translucent desktop edges without darkening them twice', () => {
+  const bitmap = new Uint8Array([30, 20, 10, 255, 50, 34, 19, 149, 0, 0, 0, 0]);
+  expect([...bgraToRgba(bitmap)]).toEqual([10, 20, 30, 255, 33, 58, 86, 149, 0, 0, 0, 0]);
+});
+
+it('identifies a shared screen by ID or a unique aspect ratio, never by guesswork between identical screens', () => {
+  const laptop = { id: 33, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 800 } };
+  const second = { id: 35, scaleFactor: 1, bounds: { x: 1280, y: 0, width: 1024, height: 768 } };
+  const displays = [laptop, second];
+  const thumbnail = { width: 1067, height: 800 };
+  expect(sharedDisplay(displays, '33', thumbnail)).toBe(laptop);
+  expect(sharedDisplay(displays, '', thumbnail)).toBe(second);
+  expect(sharedDisplay([...displays, { ...second, id: 36 }], '', thumbnail)).toBeUndefined();
+});
 
 describe('waylandOutputName', () => {
   it('takes the connector from an Electron Wayland display label', () => {

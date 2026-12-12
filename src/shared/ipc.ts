@@ -208,6 +208,7 @@ export interface RecorderInit {
   displayId: number;
   /** Physical pixel size of the whole display, to scale the crop to the stream's size. */
   displaySize: Size;
+  waitForFrameSize: boolean;
   /** Crop region in physical pixels of the captured display stream. */
   crop: Rect;
   scaleFactor: number;
@@ -458,6 +459,7 @@ export interface EventContract {
   'settings:changed': Settings;
   'hotkeys:changed': HotkeyReport;
   'overlay:clear-selection': undefined;
+  'overlay:capture-screen': string;
   'overlay:reset': OverlayInit;
   'overlay:standby': undefined;
   'overlay:finish-failed': { id: number; message: string };
@@ -475,6 +477,7 @@ export const EVENT_CHANNELS: readonly EventChannel[] = [
   'settings:changed',
   'hotkeys:changed',
   'overlay:clear-selection',
+  'overlay:capture-screen',
   'overlay:reset',
   'overlay:standby',
   'overlay:finish-failed',

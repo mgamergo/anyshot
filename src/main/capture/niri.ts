@@ -1,5 +1,7 @@
 import { createConnection } from 'node:net';
 import { type BrowserWindow, type Display, screen } from 'electron';
+import { placeBeside, type Rect } from '../../shared/geometry';
+import { isWayland } from '../linux-session';
 import { waylandOutputName } from './match';
 
 /**
@@ -7,10 +9,7 @@ import { waylandOutputName } from './match';
  * overlay would open (and go fullscreen) on the focused monitor. niri's IPC
  * socket lets us move each overlay to its own output after it maps.
  */
-const socketPath =
-  process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland'
-    ? process.env.NIRI_SOCKET
-    : undefined;
+const socketPath = isWayland ? process.env.NIRI_SOCKET : undefined;
 
 export const isNiri = Boolean(socketPath);
 
@@ -156,7 +155,9 @@ export function placeInCorner(
 ): Promise<void> {
   if (!isNiri) return Promise.resolve();
   const previous = placements.get(title) ?? Promise.resolve();
-  const run = previous.then(() => placeNow(title, display, corner, restoreFocusTo));
+  const run = previous
+    .then(() => placeNow(title, display, corner, restoreFocusTo))
+    .catch((error) => console.warn('[floating] could not place preview on niri', error));
   placements.set(title, run);
   void run.finally(() => {
     if (placements.get(title) === run) placements.delete(title);
@@ -164,29 +165,56 @@ export function placeInCorner(
   return run;
 }
 
+/** Finish mapping and moving the controls before the first frame is sampled.
+ * A newly mapped Wayland window starts in the middle of the output. */
+export async function showNiriControls(
+  win: BrowserWindow,
+  display: Display,
+  area: Rect,
+  gap: number,
+): Promise<void> {
+  const previous = await focusedWindowId();
+  if (win.isDestroyed()) return;
+  win.showInactive();
+  await placeNow(win.getTitle(), display, { area, gap }, previous);
+}
+
 async function placeNow(
   title: string,
   display: Display,
-  corner: string,
+  target: string | { area: Rect; gap: number },
   restoreFocusTo?: number,
 ): Promise<void> {
   let found: NiriWindow | undefined;
   try {
     found = await findWindow(title);
-    if (!found) return;
+    if (!found) throw new Error('floating window did not appear');
     const output = waylandOutputName(display.label);
     if (output) await action({ MoveWindowToMonitor: { id: found.id, output } });
     await action({ MoveWindowToFloating: { id: found.id } });
     const origin = await moveFloating(found.id, { SetFixed: 0 }, { SetFixed: 0 });
-    const area = await workingArea(found.id, origin.pos, output);
+    const work = await workingArea(found.id, origin.pos, output);
     const [width, height] = origin.size;
-    const x = corner.endsWith('left') ? 0 : Math.max(0, area.width - width);
-    const y = corner.startsWith('top') ? 0 : Math.max(0, area.height - height);
-    await moveFloating(found.id, { SetFixed: x }, { SetFixed: y });
-  } catch (error) {
-    console.warn('[floating] could not place preview on niri', error);
+    const position =
+      typeof target === 'string'
+        ? {
+            x: target.endsWith('left') ? 0 : Math.max(0, work.width - width),
+            y: target.startsWith('top') ? 0 : Math.max(0, work.height - height),
+          }
+        : placeBeside(
+            {
+              ...target.area,
+              x: target.area.x - display.bounds.x - origin.pos[0],
+              y: target.area.y - display.bounds.y - origin.pos[1],
+            },
+            { width, height },
+            target.gap,
+            { x: 0, y: 0, ...work },
+          );
+    if (!position) throw new Error('Select a smaller area to leave room for the controls.');
+    await moveFloating(found.id, { SetFixed: position.x }, { SetFixed: position.y });
   } finally {
-    // Give focus back only if the preview still holds it: never undo the user's own choice.
+    // Only return focus if our window still holds it. The user may have switched apps.
     if (found && restoreFocusTo !== undefined && restoreFocusTo !== found.id) {
       try {
         if ((await focusedWindowId()) === found.id) {

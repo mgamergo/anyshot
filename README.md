@@ -47,6 +47,16 @@ anyshot sits quietly in your tray until you need it. Press a shortcut, drag over
 - **Pick up where you left off.** A history of everything you've captured, and an editor for captures, image files and your clipboard. Annotations stay editable.
 - **Stays out of the way.** No windows and next to no resources while idle. Every shortcut and option is yours to change.
 
+## Screenshots on Linux
+
+On GNOME and Plasma with Wayland, allow screenshot access when your desktop asks. Regular screenshots use the screenshot portal. Recording and scrolling capture use screen sharing and can still ask you to choose a display. When available, XWayland keeps [previews in your chosen corner](docs/screenshots/linux-preview.png) without taking focus.
+
+Your desktop may also ask you to approve global shortcuts. GNOME needs a desktop entry to register them. The Debian package includes one. For a standalone AppImage, install its `anyshot.desktop` in `~/.local/share/applications/` with `Exec` pointing to the AppImage, then restart anyshot. You can also bind `--capture` or `--capture-screen` to the executable in your desktop's keyboard settings.
+
+On niri and other compositors with the screen-copy protocol, install `grim` for direct capture. Install `wl-clipboard` for reliable copying on Plasma and native Wayland.
+
+On niri, recording controls appear beside the selection without a border around the recording. If the selection fills the screen, use the tray menu to pause or stop recording.
+
 ## Updates
 
 Settings → About and the tray menu can check for new releases. Windows installers, AppImages, and Debian packages with `pkexec` can install updates in the app. RPM builds link to the release page for manual updates. GitHub Releases publishes Linux installers as Debian packages and AppImages.

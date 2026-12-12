@@ -5,9 +5,10 @@ import {
   _electron,
   type ElectronApplication,
   expect,
-  type Page,
   type Locator,
+  type Page,
 } from '@playwright/test';
+import { needsXwayland } from '../../src/main/linux-session';
 import type { WindowKind } from '../../src/shared/ipc';
 import { FIXTURE } from './fixture';
 
@@ -42,7 +43,8 @@ export async function launch(
     await writeFile(join(userData, 'settings.json'), JSON.stringify(initial));
     const errors: string[] = [];
     const app = await _electron.launch({
-      args: ['.', ...args],
+      // Attach directly to the final process on desktops where Anyshot would relaunch.
+      args: [...(needsXwayland(args) ? ['--ozone-platform=x11'] : []), '.', ...args],
       env: {
         ...process.env,
         ANYSHOT_TEST: '1',
