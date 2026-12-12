@@ -13,7 +13,7 @@ import { bgraToRgba } from './match';
 
 const PERMISSIONS = 'org.freedesktop.impl.portal.PermissionStore';
 
-async function screenshotPermission(bus: MessageBus, id: string | undefined, signal: AbortSignal) {
+async function screenshotPermission(bus: MessageBus, id: string, signal: AbortSignal) {
   const permissions = await bus
     .invoke<[Record<string, string[]>, unknown]>(
       {
@@ -27,9 +27,7 @@ async function screenshotPermission(bus: MessageBus, id: string | undefined, sig
       { signal },
     )
     .catch(() => undefined);
-  const grants = permissions?.[0];
-  if (id === undefined) return grants?.anyshot?.[0] ?? grants?.['']?.[0];
-  return grants?.[id]?.[0];
+  return permissions?.[0][id]?.[0];
 }
 
 /** GNOME Shell only shows app-specific permission prompts for the focused app.

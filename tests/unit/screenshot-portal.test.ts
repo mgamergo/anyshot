@@ -9,6 +9,10 @@ import { readPortalFile, requestScreenshot, splitDesktop } from '../../src/main/
 import { startTestPortal } from './desktop-portal-fixture';
 
 const { show, destroy } = vi.hoisted(() => ({ show: vi.fn(), destroy: vi.fn() }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, readFile: vi.fn(fs.readFile) };
+});
 vi.mock('../../src/main/linux-session', () => ({ isGnome: true }));
 vi.mock('electron', async () => {
   const { EventEmitter } = await import('node:events');
@@ -51,7 +55,10 @@ describe('portal desktop layout', () => {
 });
 
 describe.skipIf(process.platform !== 'linux')('screenshot portal', () => {
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.mocked(readFile).mockReset();
+  });
 
   it('rejects a missing session bus without an unhandled socket error', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'anyshot-dbus-'));
@@ -150,17 +157,21 @@ describe.skipIf(process.platform !== 'linux')('screenshot portal', () => {
           () => {
             const granted = calls.length > 0;
             reply.path = granted ? file : first;
-            return [granted ? { anyshot: ['yes'] } : {}, new Variant('y', 0)];
+            return [granted ? { anyshot: ['yes'] } : { '': ['yes'] }, new Variant('y', 0)];
           },
           'a{sas}v',
         ],
       );
+      if (identity === 'inferred')
+        vi.mocked(readFile).mockResolvedValueOnce('0::/app.slice/app-gnome-anyshot-129.scope\n');
       await expect(requestScreenshot(AbortSignal.timeout(2000))).resolves.toBe(file);
       if (identity === 'registered') expect(register.mock.calls[0]?.[0]).toBe('anyshot');
       expect(calls).toEqual([
         ['x11:2a', false],
         ['', false],
       ]);
+      if (identity === 'inferred')
+        vi.mocked(readFile).mockResolvedValueOnce('0::/app.slice/app-gnome-anyshot-129.scope\n');
       await expect(requestScreenshot(AbortSignal.timeout(1500))).resolves.toBe(file);
       expect(calls).toHaveLength(3);
       expect(show).toHaveBeenCalledOnce();
@@ -170,8 +181,9 @@ describe.skipIf(process.platform !== 'linux')('screenshot portal', () => {
 
   it('matches even a fast unicast response, respects cancellation, and closes a stalled request', async () => {
     const { calls, closed, reply, file } = await portalFixture();
+    vi.mocked(readFile).mockResolvedValue('0::/user.slice/user-1000.slice/session-4.scope\n');
     await expect(requestScreenshot(AbortSignal.timeout(1500))).resolves.toBe(file);
-    expect(calls).toEqual([['x11:2a', false]]);
+    expect(calls).toEqual([['', false]]);
     reply.status = 1;
     await expect(requestScreenshot(AbortSignal.timeout(1500))).rejects.toMatchObject({
       name: 'AbortError',

@@ -180,10 +180,19 @@ describe('hotkeys', () => {
     registerHotkeys(DEFAULT_SETTINGS.hotkeys, run, opts);
     await vi.waitFor(() => expect(opts.xwayland).toHaveBeenCalledOnce());
     listen.mockRejectedValueOnce(new Error('BindShortcuts denied access or failed'));
-    listen.mockImplementationOnce(async (_keys, actions, _run, report) => report(actions));
+    listen.mockImplementationOnce(async (_keys, _actions, _run, report) => {
+      report(['captureArea', 'captureScreen', 'history']);
+    });
     registerHotkeys({ ...DEFAULT_SETTINGS.hotkeys, captureArea: 'Ctrl+N', history: '' }, run, opts);
     await vi.waitFor(() => expect(opts.xwayland).toHaveBeenCalledTimes(2));
-    expect(listen.mock.calls[2]?.[1]).toEqual(['captureScreen']);
+    const previous = listen.mock.calls[0];
+    const restored = listen.mock.calls[2];
+    expect(restored?.slice(0, 2)).toEqual(previous?.slice(0, 2));
+    expect(restored?.[1]).toContain('captureOcr');
+    restored?.[2]('captureArea');
+    restored?.[2]('captureScreen');
+    restored?.[2]('history');
+    expect(run).toHaveBeenCalledExactlyOnceWith('captureScreen');
     expect(getHotkeyReport().registered).toEqual(['captureScreen']);
     expect(getHotkeyReport().failed.map((failure) => failure.action)).toEqual([
       'captureArea',

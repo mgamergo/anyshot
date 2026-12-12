@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import {
   DBusError,
   type Message,
@@ -30,10 +31,7 @@ export function connectPortal(): MessageBus {
   return bus;
 }
 
-export async function registerDesktop(
-  bus: MessageBus,
-  signal: AbortSignal,
-): Promise<string | undefined> {
+export async function registerDesktop(bus: MessageBus, signal: AbortSignal): Promise<string> {
   try {
     await bus.invoke<void>(
       {
@@ -48,9 +46,14 @@ export async function registerDesktop(
     );
     return 'anyshot';
   } catch (error) {
-    // Older portals infer the desktop ID from the launch context. An unregistered
-    // AppImage on a current portal instead uses the anonymous host identity.
-    if (unavailable(error)) return undefined;
+    if (unavailable(error)) {
+      // Portals before Registry infer the app from its systemd user unit. Never
+      // suppress Anyshot's own consent prompt based on an anonymous grant.
+      const groups = await readFile('/proc/self/cgroup', 'utf8').catch(() => undefined);
+      const appUnit = /\/app-[^/\n]+\.(?:scope|service|slice)(?:\/|$)/m;
+      return groups && !appUnit.test(groups) ? '' : 'anyshot';
+    }
+    // An AppImage without an installed desktop entry uses the host identity.
     if (error instanceof DBusError && error.dbusName === 'org.freedesktop.portal.Error.Failed') {
       return '';
     }

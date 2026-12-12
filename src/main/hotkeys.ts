@@ -10,9 +10,12 @@ import { isGnome, isWayland } from './linux-session';
 
 export type { HotkeyFailure, HotkeyReport } from '../shared/ipc';
 
-let shortcutSession:
-  | { controller: AbortController; approved: Partial<Settings['hotkeys']> }
-  | undefined;
+interface ShortcutSet {
+  hotkeys: Settings['hotkeys'];
+  actions: HotkeyAction[];
+}
+
+let shortcutSession: { controller: AbortController; saved?: ShortcutSet } | undefined;
 let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
 
 const MODIFIER_ALIASES: Record<string, string> = {
@@ -49,7 +52,7 @@ export function registerHotkeys(
   run: (action: HotkeyAction) => void,
   options?: { portal?: boolean; xwayland?: (report: HotkeyReport) => void },
 ): HotkeyReport {
-  const approved = shortcutSession?.approved ?? {};
+  const saved = shortcutSession?.saved;
   unregisterHotkeys();
   const registered = new Map<string, HotkeyAction>();
   const portal = options?.portal ?? isWayland;
@@ -80,7 +83,7 @@ export function registerHotkeys(
   latestReport = report;
   if (options?.xwayland && report.unconfirmed.length > 0) {
     const publish = options.xwayland;
-    const session = { controller: new AbortController(), approved };
+    const session = { controller: new AbortController(), saved };
     shortcutSession = session;
     const { signal } = session.controller;
     const update = (bound: HotkeyAction[] | undefined) => {
@@ -90,7 +93,6 @@ export function registerHotkeys(
         publish(registerHotkeys(hotkeys, run, { portal: true }));
         return;
       }
-      session.approved = Object.fromEntries(bound.map((action) => [action, hotkeys[action]]));
       const failed = report.unconfirmed
         .filter((action) => !bound.includes(action))
         .map((action) => ({ action, accelerator: hotkeys[action] }));
@@ -99,15 +101,35 @@ export function registerHotkeys(
     };
     void import('./wayland-shortcuts')
       .then(async ({ listenForShortcuts }) => {
+        const requested = { hotkeys, actions: report.unconfirmed };
         try {
-          await listenForShortcuts(hotkeys, report.unconfirmed, run, update, signal);
+          await listenForShortcuts(
+            hotkeys,
+            requested.actions,
+            run,
+            (bound) => {
+              if (bound) session.saved = requested;
+              update(bound);
+            },
+            signal,
+          );
         } catch (error) {
-          // GNOME rejects the entire binding on cancel. Restore just the unchanged
-          // keys it already approved, in a fresh session with no new requests.
-          if (signal.aborted || !isGnome || latestReport !== report) throw error;
-          const unchanged = report.unconfirmed.filter((key) => approved[key] === hotkeys[key]);
-          if (!unchanged.length || unchanged.length === report.unconfirmed.length) throw error;
-          await listenForShortcuts(hotkeys, unchanged, run, update, signal);
+          // GNOME rejects the whole edit on cancel and replaces its saved list
+          // on every successful bind. Restore the entire prior set (even disabled
+          // entries), but only dispatch and report unchanged actions.
+          if (signal.aborted || !isGnome || !saved || latestReport !== report) throw error;
+          const unchanged = (key: HotkeyAction) =>
+            requested.actions.includes(key) && saved.hotkeys[key] === hotkeys[key];
+          if (!saved.actions.some(unchanged) || requested.actions.every(unchanged)) throw error;
+          await listenForShortcuts(
+            saved.hotkeys,
+            saved.actions,
+            (key) => {
+              if (unchanged(key)) run(key);
+            },
+            (bound) => update(bound?.filter(unchanged)),
+            signal,
+          );
         }
       })
       .catch((error) => {
