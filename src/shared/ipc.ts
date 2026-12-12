@@ -458,6 +458,7 @@ export interface EventContract {
   'settings:changed': Settings;
   'hotkeys:changed': HotkeyReport;
   'overlay:clear-selection': undefined;
+  'overlay:capture-screen': string;
   'overlay:reset': OverlayInit;
   'overlay:standby': undefined;
   'overlay:finish-failed': { id: number; message: string };
@@ -475,6 +476,7 @@ export const EVENT_CHANNELS: readonly EventChannel[] = [
   'settings:changed',
   'hotkeys:changed',
   'overlay:clear-selection',
+  'overlay:capture-screen',
   'overlay:reset',
   'overlay:standby',
   'overlay:finish-failed',

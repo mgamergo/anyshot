@@ -1,5 +1,6 @@
 import { createConnection } from 'node:net';
 import { type BrowserWindow, type Display, screen } from 'electron';
+import { isWayland } from '../linux-session';
 import { waylandOutputName } from './match';
 
 /**
@@ -7,10 +8,7 @@ import { waylandOutputName } from './match';
  * overlay would open (and go fullscreen) on the focused monitor. niri's IPC
  * socket lets us move each overlay to its own output after it maps.
  */
-const socketPath =
-  process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland'
-    ? process.env.NIRI_SOCKET
-    : undefined;
+const socketPath = isWayland ? process.env.NIRI_SOCKET : undefined;
 
 export const isNiri = Boolean(socketPath);
 

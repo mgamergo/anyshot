@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { type BrowserWindow, type Display, type Rectangle, screen } from 'electron';
 import type { FloatingItem, HistoryEntry } from '../shared/ipc';
+import { getLoadedCaptureSession } from './actions';
 import { focusedDisplay, focusedWindowId, isNiri, placeInCorner } from './capture/niri';
 import { release, retain } from './history';
 import { handle } from './ipc';
@@ -19,6 +20,7 @@ const TITLE = 'anyshot preview';
 
 let items: FloatingItem[] = [];
 let win: BrowserWindow | null = null;
+let ready = false;
 /** The display the latest capture came from; previews appear there. */
 let anchor: Display | null = null;
 
@@ -68,6 +70,14 @@ function bounds(display = targetDisplay()) {
   return { x, y, width, height };
 }
 
+export function revealFloating(): void {
+  if (!win || win.isDestroyed() || !ready) return;
+  // A capture can begin before the previous clipboard write or preview load completes.
+  if (process.platform === 'linux' && getLoadedCaptureSession()?.isCapturing()) return;
+  win.showInactive();
+  if (isNiri) void placeOnNiri(win, targetDisplay());
+}
+
 function sync(): void {
   if (items.length === 0) {
     win?.destroy();
@@ -76,6 +86,7 @@ function sync(): void {
   }
   const display = targetDisplay();
   if (!win || win.isDestroyed()) {
+    ready = false;
     win = createWindow('floating', {
       ...bounds(display),
       title: TITLE,
@@ -96,8 +107,9 @@ function sync(): void {
     // niri finds the window by its title, so the page must not rename it.
     if (isNiri) current.on?.('page-title-updated', (event) => event.preventDefault());
     current.once('ready-to-show', () => {
-      current.showInactive();
-      if (isNiri) void placeOnNiri(current, targetDisplay());
+      if (win !== current) return;
+      ready = true;
+      revealFloating();
     });
     current.once('closed', () => {
       if (win === current) {
@@ -111,7 +123,7 @@ function sync(): void {
   win.setBounds(bounds(display));
   send(win, 'floating:items', items);
   // The stack grew or shrank; keep it anchored to its corner.
-  if (isNiri) {
+  if (isNiri && win.isVisible()) {
     setTimeout(
       () => void placeInCorner(TITLE, targetDisplay(), getSettings().capture.thumbnailCorner),
       50,

@@ -8,6 +8,7 @@ import {
   type Launched,
   launch,
   pageOf,
+  pressClosing,
   verifyAndClose,
   windowKinds,
 } from './harness';
@@ -94,6 +95,70 @@ test('full-screen capture is immediate too', async () => {
   await expect(floating.getByTestId('floating-card')).toHaveCount(1);
   await expect.poll(historyWidths).toEqual([display.width]);
   expect(await windowKinds(ctx.app)).not.toContain('overlay');
+});
+
+test('Linux keeps previews in the corner and excludes them from later captures', async () => {
+  const desktop = await ctx.app.evaluate(({ app, screen }) => ({
+    platform: app.commandLine.getSwitchValue('ozone-platform'),
+    work: screen.getPrimaryDisplay().workArea,
+    size: screen.getPrimaryDisplay().size,
+  }));
+  test.skip(
+    process.platform !== 'linux' || desktop.platform === 'wayland',
+    'Requires X11 window coordinates',
+  );
+  await dragCard();
+  const floating = await pageOf(ctx.app, 'floating');
+  const preview = () =>
+    ctx.app.evaluate(
+      () => globalThis.__anyshot?.windows().find((w) => w.kind === 'floating' && w.visible)?.bounds,
+    );
+  const inCorner = async () => {
+    const bounds = await preview();
+    return (
+      bounds &&
+      bounds.x + bounds.width === desktop.work.x + desktop.work.width &&
+      bounds.y + bounds.height === desktop.work.y + desktop.work.height
+    );
+  };
+  await expect.poll(inCorner).toBe(true);
+  await expect(floating.getByTestId('floating-card')).toBeVisible();
+  await dispatch(ctx.app, 'captureArea');
+  await overlayShown();
+  await expect.poll(preview).toBeUndefined();
+  await pressClosing(await pageOf(ctx.app, 'overlay'), 'Escape');
+  await expect.poll(inCorner).toBe(true);
+  expect(await clipboardWidth()).toBe(FIXTURE.card.width);
+
+  await dispatch(ctx.app, 'captureScreen');
+  await expect(floating.getByTestId('floating-card')).toHaveCount(2);
+  await expect.poll(inCorner).toBe(true);
+  await expect.poll(clipboardWidth).toBe(desktop.size.width);
+  const pixel = await ctx.app.evaluate(async ({ clipboard, nativeImage }) => {
+    for (const item of await clipboard.read()) {
+      if (!item.types.includes('image/png')) continue;
+      const blob = (await item.getType('image/png')) as Blob;
+      const image = nativeImage.createFromBuffer(Buffer.from(await blob.arrayBuffer()));
+      const { width, height } = image.getSize();
+      const bgra = image.crop({ x: width - 100, y: height - 75, width: 1, height: 1 }).toBitmap();
+      return [bgra[2], bgra[1], bgra[0]];
+    }
+    return null;
+  });
+  expect(pixel).toEqual(FIXTURE.background);
+});
+
+test('a failed Linux auto-copy keeps the screenshot in history and the preview', async () => {
+  test.skip(process.platform !== 'linux');
+  await ctx.app.evaluate(({ clipboard }) => {
+    clipboard.write = async () => {
+      throw new Error('clipboard unavailable');
+    };
+  });
+  await dragCard();
+  await expect.poll(historyWidths).toEqual([FIXTURE.card.width]);
+  await expect((await pageOf(ctx.app, 'floating')).getByTestId('floating-card')).toBeVisible();
+  expect(ctx.mainLog.some((line) => line.includes('Could not copy the screenshot'))).toBe(true);
 });
 
 test('with instant preview on, the selection keeps the edit tools', async () => {

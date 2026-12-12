@@ -5,11 +5,12 @@ import { epochMs, type PerfMetrics, roundMs } from '../../shared/perf';
 import { appState } from '../app-state';
 import { type Frame, putFrame, releaseFrame } from '../frames';
 import { handle } from '../ipc';
+import { isGnomeOrPlasma } from '../linux-session';
 import { logPerf } from '../perf';
 import { getSettings } from '../settings-store';
 import { SYSTEM_AUDIO_AVAILABLE } from '../system-audio';
 import { recordTiming } from '../test-hooks';
-import { createWindow, send } from '../windows';
+import { createWindow, send, windowsOf } from '../windows';
 import { GRIM_TIMEOUT_MS, grabDisplay, grabDisplays } from './grab';
 import { focusedDisplay, isNiri, overlayTitle, placeOverlay } from './niri';
 
@@ -31,6 +32,7 @@ interface Session {
   overlays: Map<number, OverlayState>;
   /** The display the user is on; its overlay gets keyboard focus. */
   cursorId: number;
+  chooseScreenOnShow?: boolean;
   shown: boolean;
   /** Overlays are hidden while this attempt encodes the result. */
   finishing?: {
@@ -41,6 +43,7 @@ interface Session {
   };
   watchdog?: ReturnType<typeof setTimeout>;
   deadline?: number;
+  controller: AbortController;
   ended: Promise<void>;
   end: () => void;
 }
@@ -49,6 +52,7 @@ let session: Session | null = null;
 let delaying = false;
 let quitting = false;
 let lastArea: { displayId: number; rect: Rect } | null = null;
+let lastOverlayClosed = -Infinity;
 
 const isLinux = process.platform === 'linux';
 export const CAPTURE_TIMEOUT_MS = 5000;
@@ -111,6 +115,7 @@ export async function startCapture(
     overlays: new Map(),
     cursorId: cursor.id,
     shown: false,
+    controller: new AbortController(),
     ended,
     end,
   };
@@ -118,6 +123,18 @@ export async function startCapture(
   const watchOpening = () =>
     watchCapture(current, CAPTURE_TIMEOUT_MS, 'overlays did not become visible');
   watchOpening();
+  if (isLinux) {
+    const previews = windowsOf('floating').filter((win) => win.isVisible());
+    for (const preview of previews) preview.hide();
+    // A rapid retry can capture the closing animation even after the overlay
+    // has been destroyed. Wait only for the remainder of that transition.
+    const remaining = isGnomeOrPlasma ? lastOverlayClosed + 200 - performance.now() : 0;
+    const settle = Math.max(previews.length ? 50 : 0, remaining);
+    if (settle > 0) {
+      await new Promise((resolve) => setTimeout(resolve, settle));
+      if (session !== current) return;
+    }
+  }
   if (isNiri) {
     cursor = (await focusedDisplay()) ?? cursor;
     if (session !== current) return;
@@ -126,7 +143,14 @@ export async function startCapture(
 
   const displays = [cursor, ...screen.getAllDisplays().filter((d) => d.id !== cursor.id)];
   const displayLookupMs = roundMs(performance.now() - lookupT0);
-  const single = mode === 'record' || mode === 'gif' || mode === 'scroll';
+  const immediateScreen = mode === 'screen' && !getSettings().capture.instantPreview;
+  // XWayland's pointer can still be over the last X11 client until our overlays map.
+  current.chooseScreenOnShow = immediateScreen && isGnomeOrPlasma && displays.length > 1;
+  const single =
+    mode === 'record' ||
+    mode === 'gif' ||
+    mode === 'scroll' ||
+    (immediateScreen && !current.chooseScreenOnShow);
   const targets = single ? [cursor] : displays;
   const targetIds = new Set(targets.map((d) => d.id));
   const instantCapture = getSettings().capture.instantCapture;
@@ -148,7 +172,12 @@ export async function startCapture(
   };
   let grabPromises: Promise<Frame>[];
   if (targets.length > 1 && typeof grabDisplays === 'function') {
-    const allGrabs = grabDisplays(targets, grabPerfs, beforeDesktopCapture);
+    const allGrabs = grabDisplays(
+      targets,
+      grabPerfs,
+      beforeDesktopCapture,
+      current.controller.signal,
+    );
     grabPromises = targets.map((_, idx) =>
       allGrabs.then((frames) => {
         const frame = frames[idx];
@@ -158,7 +187,7 @@ export async function startCapture(
     );
   } else {
     grabPromises = targets.map((display, idx) =>
-      grabDisplay(display, grabPerfs[idx], beforeDesktopCapture),
+      grabDisplay(display, grabPerfs[idx], beforeDesktopCapture, current.controller.signal),
     );
   }
 
@@ -196,7 +225,7 @@ export async function startCapture(
           display,
           frameId,
           frame,
-          display.id === cursor.id,
+          display.id === cursor.id && !current.chooseScreenOnShow,
           instantCapture,
         );
         statePerf.buildInit = roundMs(performance.now() - initT0);
@@ -266,7 +295,8 @@ function createOverlayWindow(display: Display): BrowserWindow {
     frame: false,
     transparent: false,
     backgroundColor: '#000000',
-    resizable: false,
+    // Mutter refuses fullscreen for a fixed-size opaque window with Chromium's resize insets.
+    resizable: isLinux,
     movable: false,
     minimizable: false,
     maximizable: false,
@@ -306,7 +336,7 @@ function attachOverlayLifecycle(win: BrowserWindow): void {
         if (session.overlays.size === 0) endCapture();
         else if (session.finishing?.win === win)
           restoreOverlays(session, 'The export window closed.');
-        else if (!session.finishing && allOverlaysVisible(session)) clearWatchdog(session);
+        else if (!session.finishing) overlaysReady(session);
       }
     }
   });
@@ -358,6 +388,27 @@ function allOverlaysVisible(current: Session): boolean {
   );
 }
 
+function overlaysReady(current: Session): void {
+  if (!allOverlaysVisible(current)) return;
+  clearWatchdog(current);
+  if (!isGnomeOrPlasma || (current.overlays.size < 2 && !current.chooseScreenOnShow)) return;
+  // Mutter sends the real pointer position after its window opening animation.
+  // Earlier mouse events can be synthetic moves at the stale X11 coordinates.
+  setTimeout(() => {
+    if (session !== current || current.finishing) return;
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const states = [...current.overlays.values()];
+    const target = states.find((s) => s.display.id === display.id) ?? states[0];
+    if (!target || !overlayIsVisible(target.win)) return;
+    current.cursorId = target.display.id;
+    target.win.focus();
+    if (current.chooseScreenOnShow && target.frameId) {
+      current.chooseScreenOnShow = false;
+      send(target.win, 'overlay:capture-screen', target.frameId);
+    }
+  }, 250);
+}
+
 function watchCapture(current: Session, timeout: number, reason: string): void {
   if (session !== current) return;
   clearTimeout(current.watchdog);
@@ -398,14 +449,18 @@ function closeSession(current: Session, recycle: boolean): void {
   session = null;
   clearWatchdog(current);
   current.finishing?.settle();
+  current.controller.abort();
   current.end();
+  if (isGnomeOrPlasma && current.shown) lastOverlayClosed = performance.now();
   const keepWarm = getSettings().capture.instantCapture && !quitting;
   for (const state of current.overlays.values()) {
     const { win, display, frameId } = state;
     if (frameId) releaseFrame(frameId);
     if (win.isDestroyed()) continue;
     if (keepWarm && recycle && state.painted) {
-      if (isLinux && win.isFullScreen?.()) win.setFullScreen(false);
+      // Leaving fullscreen while hidden can strand a reused XWayland overlay
+      // behind the native application even when Electron reports it visible.
+      if (isLinux && !isGnomeOrPlasma && win.isFullScreen?.()) win.setFullScreen(false);
       win.hide();
       send(win, 'overlay:standby', undefined);
       const prev = warmPool.get(display.id);
@@ -421,6 +476,9 @@ function closeSession(current: Session, recycle: boolean): void {
     }
   }
   current.overlays.clear();
+  if (!quitting && isLinux && windowsOf('floating').length) {
+    void import('../floating').then(({ revealFloating }) => revealFloating());
+  }
   if (keepWarm) {
     if (warmPool.size > 0) resetWarmIdleTimer();
     schedulePrewarm();
@@ -630,7 +688,7 @@ handle('overlay:painted', ({ frameId, sentEpochMs, metrics: paintedMetrics }, { 
   if (isLinux) win.setFullScreen(true);
   const showT0 = performance.now();
   win.show();
-  if (allOverlaysVisible(current)) clearWatchdog(current);
+  overlaysReady(current);
   if (state.display.id === current.cursorId) win.focus();
   if (isNiri) void placeOnNiri(current, state.display, win, current.cursorId);
   const winShowMs = roundMs(performance.now() - showT0);

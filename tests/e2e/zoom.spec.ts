@@ -9,6 +9,7 @@ import {
   verifyAndClose,
   windowKinds,
 } from './harness';
+import { movePointer } from './pointer';
 
 let ctx: Launched;
 
@@ -71,6 +72,18 @@ test('pin zoom buttons repeat while held', async () => {
   await expect(level).toHaveText('125%');
   await level.click();
   await expect(level).toHaveText('100%');
+  // X11 sends a real pointer enter when the growing pin reaches the mouse.
+  // Keep it on the same button Playwright holds, wherever earlier tests left it.
+  if (process.platform === 'linux' && process.env.XDG_SESSION_TYPE !== 'wayland') {
+    const point = await pin.getByTestId('pin-zoom-in').evaluate((button) => {
+      const box = button.getBoundingClientRect();
+      return {
+        x: (window.screenX + box.x + box.width / 2) * devicePixelRatio,
+        y: (window.screenY + box.y + box.height / 2) * devicePixelRatio,
+      };
+    });
+    await movePointer(point.x, point.y);
+  }
   await hold(pin, pin.getByTestId('pin-zoom-in'), 800);
   await expect.poll(() => percent(level)).toBeGreaterThanOrEqual(156);
   await pressClosing(pin, 'Escape');

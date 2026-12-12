@@ -11,7 +11,7 @@ import {
   startCapture,
   WARM_IDLE_MS,
 } from '../../src/main/capture/session';
-import { frameCount, type Frame } from '../../src/main/frames';
+import { type Frame, frameCount } from '../../src/main/frames';
 import { registerIpc } from '../../src/main/ipc-handlers';
 import type { OverlayInit } from '../../src/shared/ipc';
 
@@ -19,32 +19,36 @@ const { createWindow, send, grabDisplay, state, handlers, GRIM_TIMEOUT_MS } = vi
   createWindow: vi.fn(),
   send: vi.fn(),
   grabDisplay: vi.fn<typeof import('../../src/main/capture/grab').grabDisplay>(),
-  state: { instantCapture: false, nextId: 1, displayCount: 1 },
+  state: { instantCapture: false, nextId: 1, displayCount: 1, xwayland: false, cursorX: 0 },
   handlers: new Map<string, (req: unknown, ctx: { win: Overlay; kind?: 'overlay' }) => unknown>(),
   GRIM_TIMEOUT_MS: 10_000,
 }));
 
 vi.mock('electron', () => {
   const display = { id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1, height: 1 } };
+  const second = { id: 2, scaleFactor: 1.1, bounds: { ...display.bounds, x: 1 } };
   return {
     app: { isPackaged: false, getAppPath: () => '.' },
     screen: {
-      getCursorScreenPoint: () => ({ x: 0, y: 0 }),
-      getDisplayNearestPoint: () => display,
-      getAllDisplays: () =>
-        state.displayCount === 1
-          ? [display]
-          : [display, { id: 2, scaleFactor: 1.1, bounds: { ...display.bounds, x: 1 } }],
+      getCursorScreenPoint: () => ({ x: state.cursorX, y: 0 }),
+      getDisplayNearestPoint: ({ x }: { x: number }) => (x === 1 ? second : display),
+      getAllDisplays: () => (state.displayCount === 1 ? [display] : [display, second]),
     },
   };
 });
+vi.mock('../../src/main/linux-session', () => ({
+  get isGnomeOrPlasma() {
+    return state.xwayland;
+  },
+  isWayland: false,
+}));
 vi.mock('../../src/main/capture/grab', () => ({
   grabDisplay,
   grabDisplays: undefined,
   GRIM_TIMEOUT_MS,
 }));
 vi.mock('../../src/main/capture/niri', () => ({ isNiri: false }));
-vi.mock('../../src/main/windows', () => ({ createWindow, send }));
+vi.mock('../../src/main/windows', () => ({ createWindow, send, windowsOf: () => [] }));
 vi.mock('../../src/main/ipc', () => ({
   handle: (channel: string, fn: (req: unknown, ctx: { win: Overlay }) => unknown) => {
     handlers.set(channel, fn);
@@ -97,6 +101,8 @@ beforeEach(() => {
   state.instantCapture = false;
   state.nextId = 1;
   state.displayCount = 1;
+  state.xwayland = false;
+  state.cursorX = 0;
   createWindow.mockReset().mockImplementation(() => new Overlay());
   send.mockReset();
   grabDisplay.mockReset().mockResolvedValue(frame);
@@ -111,6 +117,35 @@ afterEach(() => {
 });
 
 describe('capture sessions', () => {
+  it('only grabs the monitor under the pointer for an immediate full-screen capture', async () => {
+    state.displayCount = 2;
+    state.cursorX = 1;
+    await startCapture('screen');
+    expect(grabDisplay).toHaveBeenCalledOnce();
+    expect(grabDisplay.mock.calls[0]?.[0].id).toBe(2);
+    expect(createWindow).toHaveBeenCalledOnce();
+  });
+
+  it('waits for XWayland to update a stale pointer before committing a single screen', async () => {
+    state.displayCount = 2;
+    state.xwayland = true;
+    await startCapture('screen');
+    const [first, second] = createWindow.mock.results.map(({ value }) => value as Overlay);
+    if (!first || !second) throw new Error('Expected one overlay per display');
+    for (const win of [first, second]) {
+      const init = await handlers.get('overlay:init')?.(undefined, { win });
+      expect(init).toMatchObject({ selectAll: false });
+    }
+    await paint(first);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(send).not.toHaveBeenCalled();
+    const frameId = await paint(second);
+    state.cursorX = 1;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(send).toHaveBeenCalledExactlyOnceWith(second, 'overlay:capture-screen', frameId);
+    expect(second.focus).toHaveBeenCalled();
+  });
+
   it('starts one session for overlapping delayed requests', async () => {
     appState.delaySeconds = 1;
     const requests = Promise.all([startCapture('area'), startCapture('area')]);
@@ -130,7 +165,10 @@ describe('capture sessions', () => {
     grabDisplay.mockReturnValue(grab);
     const started = startCapture('area');
     expect(isCapturing()).toBe(true);
+    const signal = grabDisplay.mock.calls[0]?.[3];
+    expect(signal?.aborted).toBe(false);
     endCapture();
+    expect(signal?.aborted).toBe(true);
     resolveGrab(frame);
     await started;
     expect(isCapturing()).toBe(false);

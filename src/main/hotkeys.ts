@@ -6,15 +6,12 @@ import {
   type HotkeyAction,
   type Settings,
 } from '../shared/settings';
+import { isWayland } from './linux-session';
 
 export type { HotkeyFailure, HotkeyReport } from '../shared/ipc';
 
 let registered = new Map<string, HotkeyAction>();
 let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
-
-function isWaylandPortal(): boolean {
-  return process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
-}
 
 const MODIFIER_ALIASES: Record<string, string> = {
   ctrl: 'commandorcontrol',
@@ -52,7 +49,7 @@ export function registerHotkeys(
 ): HotkeyReport {
   globalShortcut.unregisterAll();
   registered = new Map();
-  const portal = options?.portal ?? isWaylandPortal();
+  const portal = options?.portal ?? isWayland;
   const report: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
   for (const action of HOTKEY_ACTIONS) {
     const accelerator = hotkeys[action];

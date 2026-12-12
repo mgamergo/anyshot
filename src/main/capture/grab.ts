@@ -5,11 +5,11 @@ import { delimiter, join } from 'node:path';
 import { type Display, desktopCapturer } from 'electron';
 import { type PerfMetrics, roundMs } from '../../shared/perf';
 import type { Frame } from '../frames';
+import { isGnomeOrPlasma, isWayland } from '../linux-session';
 import { bgraToRgba, matchMonitor, ppmToRgba, waylandOutputName } from './match';
 
 type NodeScreenshots = typeof import('node-screenshots');
 
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
 const forced = process.env.ANYSHOT_CAPTURE_BACKEND;
 export const GRIM_TIMEOUT_MS = 10_000;
 const DESKTOP_CAPTURE_TIMEOUT_MS = isWayland ? 60_000 : 5000;
@@ -40,13 +40,12 @@ let grim: string | null | undefined;
 /**
  * Path to `grim` on Wayland, or null. grim uses the wlr-screencopy protocol
  * (niri, Sway, Hyprland, river, labwc, ...), which grabs every output silently.
- * Without it Wayland falls back to the screen-share portal, which shows a
- * picker for every display.
+ * GNOME and Plasma expose the screenshot portal instead.
  */
 function grimBackend(): string | null {
   if (grim !== undefined) return grim;
   grim = null;
-  if (!isWayland || (forced && forced !== 'grim')) return grim;
+  if (!isWayland || (forced ? forced !== 'grim' : isGnomeOrPlasma)) return grim;
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, 'grim');
@@ -56,16 +55,12 @@ function grimBackend(): string | null {
       break;
     } catch {}
   }
-  if (!grim) {
-    console.warn(
-      '[capture] Wayland without grim: falling back to the screen-share portal, which asks per display. Install grim for silent capture.',
-    );
-  }
   return grim;
 }
 
-export function captureBackend(): 'grim' | 'node-screenshots' | 'desktop-capturer' {
+export function captureBackend(): 'grim' | 'portal' | 'node-screenshots' | 'desktop-capturer' {
   if (grimBackend()) return 'grim';
+  if (isWayland && forced !== 'desktop-capturer') return 'portal';
   return nativeBackend() ? 'node-screenshots' : 'desktop-capturer';
 }
 
@@ -110,72 +105,26 @@ export async function grabDisplay(
   display: Display,
   perf?: PerfMetrics,
   beforeDesktopCapture?: BeforeDesktopCapture,
+  signal?: AbortSignal,
 ): Promise<Frame> {
-  const grabT0 = performance.now();
-  const grimBin = grimBackend();
-  if (grimBin) {
-    try {
-      const frame = await grabWithGrim(grimBin, display, perf);
-      if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
-      return frame;
-    } catch (error) {
-      console.warn('[capture] grim grab failed, falling back', error);
-    }
-  }
-  const nsT0 = performance.now();
-  const ns = nativeBackend();
-  if (perf) perf.native_load = roundMs(performance.now() - nsT0);
-  if (ns) {
-    try {
-      const monT0 = performance.now();
-      const monitors = ns.Monitor.all();
-      const monitor = matchMonitor(
-        monitors.map((m) => ({
-          id: m.id(),
-          x: m.x(),
-          y: m.y(),
-          width: m.width(),
-          height: m.height(),
-          m,
-        })),
-        display,
-      );
-      if (perf) perf.Monitor_all = roundMs(performance.now() - monT0);
-      if (monitor) {
-        const capT0 = performance.now();
-        const image = await monitor.m.captureImage();
-        if (perf) perf.captureImage = roundMs(performance.now() - capT0);
-        const rawT0 = performance.now();
-        const rgba = await image.toRaw();
-        if (perf) {
-          perf.toRaw = roundMs(performance.now() - rawT0);
-          perf.grab_total = roundMs(performance.now() - grabT0);
-        }
-        return { rgba, width: image.width, height: image.height };
-      }
-    } catch (error) {
-      console.warn('[capture] native grab failed, falling back', error);
-    }
-  }
-  const frame = await grabWithDesktopCapturer(display, perf, beforeDesktopCapture);
-  if (perf) perf.grab_total = roundMs(performance.now() - grabT0);
+  const [frame] = await grabDisplays(
+    [display],
+    perf ? [perf] : undefined,
+    beforeDesktopCapture,
+    signal,
+  );
+  if (!frame) throw new Error('Missing display frame');
   return frame;
 }
 
-/**
- * Grabs all requested displays concurrently. Calls `ns.Monitor.all()` once and
- * captures every display in parallel via `Promise.all`.
- */
+/** Freeze all requested outputs together, including on a multi-monitor Wayland desktop. */
 export async function grabDisplays(
   displays: Display[],
   perfs?: PerfMetrics[],
   beforeDesktopCapture?: BeforeDesktopCapture,
+  signal?: AbortSignal,
 ): Promise<Frame[]> {
   if (displays.length === 0) return [];
-  if (displays.length === 1) {
-    const first = displays[0];
-    return first ? [await grabDisplay(first, perfs?.[0], beforeDesktopCapture)] : [];
-  }
   const grabT0 = performance.now();
   // Explicit undefineds: `every` skips array holes, so a failed grim slot must not be one.
   const frames: (Frame | undefined)[] = new Array(displays.length).fill(undefined);
@@ -192,7 +141,27 @@ export async function grabDisplays(
         }
       }),
     );
-    if (frames.every(Boolean)) return frames as Frame[];
+    if (frames.every((frame) => frame !== undefined)) return frames;
+  }
+  if (isWayland && forced !== 'desktop-capturer') {
+    const { grabPortal } = await import('./portal');
+    if (beforeDesktopCapture?.(DESKTOP_CAPTURE_TIMEOUT_MS) === false)
+      throw new Error('Capture ended');
+    const timeout = AbortSignal.timeout(DESKTOP_CAPTURE_TIMEOUT_MS);
+    const start = performance.now();
+    const desktop = await grabPortal(
+      displays,
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+    );
+    if (desktop) {
+      if (perfs) {
+        for (const perf of perfs) {
+          perf.screenshot_portal = roundMs(performance.now() - start);
+          perf.grab_total = roundMs(performance.now() - grabT0);
+        }
+      }
+      return desktop;
+    }
   }
   const nsT0 = performance.now();
   const ns = nativeBackend();

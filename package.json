@@ -1,5 +1,6 @@
 {
   "name": "anyshot",
+  "desktopName": "anyshot.desktop",
   "version": "0.1.0",
   "private": true,
   "description": "Lean screenshot, annotation and screen-recording app for Windows and Linux",
@@ -9,6 +10,7 @@
   "type": "module",
   "dependencies": {
     "@tesseract.js-data/eng": "1.0.0",
+    "dbus-native": "0.16.3",
     "electron-updater": "^6.8.11",
     "gifenc": "^1.0.3",
     "mediabunny": "^1.66.1",

@@ -7,6 +7,7 @@ import { type AppAction, handleSecondInstance, parseCli } from './cli';
 import { flushHistory } from './history';
 import { notifyHotkeyFailures, registerHotkeys, unregisterHotkeys } from './hotkeys';
 import { registerIpc } from './ipc-handlers';
+import { isWayland, needsXwayland } from './linux-session';
 import { isTest } from './paths';
 import { logPerf } from './perf';
 import { registerAppScheme } from './protocol';
@@ -22,9 +23,21 @@ let stopTray: (() => void) | undefined;
 
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
+} else if (
+  needsXwayland(process.argv) &&
+  app.commandLine.getSwitchValue('ozone-platform') === 'wayland'
+) {
+  // Chromium chooses its backend before loading main. A late appendSwitch changes
+  // child processes only. Relaunch the first instance with the original CLI actions.
+  const { APPIMAGE, APPDIR } = process.env;
+  app.relaunch({
+    execPath:
+      APPIMAGE && APPDIR && process.execPath.startsWith(`${APPDIR}/`) ? APPIMAGE : process.execPath,
+    args: ['--ozone-platform=x11', ...process.argv.slice(1)],
+  });
+  app.exit(0);
 }
 
-const isWayland = process.platform === 'linux' && process.env.XDG_SESSION_TYPE === 'wayland';
 if (isWayland) {
   // Lets globalShortcut go through the desktop's GlobalShortcuts portal.
   app.commandLine.appendSwitch('enable-features', 'GlobalShortcutsPortal');

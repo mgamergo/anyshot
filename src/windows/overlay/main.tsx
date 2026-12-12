@@ -772,6 +772,11 @@ async function activate(
     perf.merge(currentAnnotator.view.initPerf);
     perf.sync('setSource', () => currentAnnotator.view.setSource(loaded));
     perf.sync('ui_setup', () => {
+      // On multi-monitor XWayland, main needs both windows mapped to locate the pointer.
+      if (init.mode === 'screen' && !init.selectAll) {
+        dimEl.classList.add('off');
+        return;
+      }
       ui.set({ phase: 'idle' });
       if (init.selectAll) selectCapture(fullScreen(), 'screen');
       else if (init.mode === 'last' && init.lastSelection)
@@ -811,6 +816,11 @@ function setupOnce(): void {
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('contextmenu', (e) => e.preventDefault());
   api.on('settings:changed', applyTheme);
+  api.on('overlay:capture-screen', (frameId) => {
+    if (init.frameId !== frameId || !bitmap || init.mode !== 'screen') return;
+    selectCapture(fullScreen(), 'screen');
+    afterSelected();
+  });
   api.on('overlay:clear-selection', () => {
     if (ui.get().phase !== 'loading') setSelection(null);
   });
