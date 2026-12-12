@@ -13,7 +13,7 @@ import { bgraToRgba } from './match';
 
 const PERMISSIONS = 'org.freedesktop.impl.portal.PermissionStore';
 
-async function screenshotPermission(bus: MessageBus, id: string, signal: AbortSignal) {
+async function screenshotPermission(bus: MessageBus, id: string | undefined, signal: AbortSignal) {
   const permissions = await bus
     .invoke<[Record<string, string[]>, unknown]>(
       {
@@ -27,7 +27,9 @@ async function screenshotPermission(bus: MessageBus, id: string, signal: AbortSi
       { signal },
     )
     .catch(() => undefined);
-  return permissions?.[0][id]?.[0];
+  const grants = permissions?.[0];
+  if (id === undefined) return grants?.anyshot?.[0] ?? grants?.['']?.[0];
+  return grants?.[id]?.[0];
 }
 
 /** GNOME Shell only shows app-specific permission prompts for the focused app.
@@ -68,7 +70,7 @@ export async function requestScreenshot(signal: AbortSignal): Promise<string> {
     const id = await registerDesktop(bus, signal);
     const choice = isGnome ? await screenshotPermission(bus, id, signal) : undefined;
     const mayPrompt = isGnome && choice !== 'yes' && choice !== 'no';
-    if (mayPrompt && id && !BrowserWindow.getFocusedWindow()) {
+    if (mayPrompt && id !== '' && !BrowserWindow.getFocusedWindow()) {
       parent = await permissionParent(signal);
     }
     const windowId =

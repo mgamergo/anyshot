@@ -54,10 +54,10 @@ function shortcutState(shortcuts: unknown): Map<string, boolean> {
   const state = new Map<string, boolean>();
   for (const entry of shortcuts) {
     if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue;
-    // Plasma retains disabled actions with an empty trigger. Respect that choice
-    // without asking to bind the same shortcuts again at every launch.
+    // Plasma returns an empty trigger and GNOME omits it for disabled actions.
+    // Keep the ID so a disabled shortcut doesn't reopen the binding dialog.
     const details: { trigger_description?: string } | undefined = entry[1];
-    state.set(entry[0], details?.trigger_description !== '');
+    state.set(entry[0], Boolean(details?.trigger_description));
   }
   return state;
 }

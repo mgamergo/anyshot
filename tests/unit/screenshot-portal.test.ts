@@ -124,43 +124,54 @@ describe.skipIf(process.platform !== 'linux')('screenshot portal', () => {
     return { calls, file, closed, reply, desktop, root };
   }
 
-  it('gives GNOME a parent for initial consent and discards the dialog frame only after a grant', async () => {
-    const { calls, reply, desktop, root, file } = await portalFixture();
-    const dir = await mkdtemp(join(tmpdir(), 'anyshot-grant-'));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const first = join(dir, 'dialog.png');
-    await writeFile(first, await readFile('resources/icon-256.png'));
-    const register = vi.fn();
-    desktop.setMethodCallHandler(root, 'org.freedesktop.host.portal.Registry', 'Register', [
-      register,
-      '',
-    ]);
-    const store = 'org.freedesktop.impl.portal.PermissionStore';
-    await desktop.requestName(store, 0);
-    desktop.setMethodCallHandler('/org/freedesktop/impl/portal/PermissionStore', store, 'Lookup', [
-      () => {
-        const granted = calls.length > 0;
-        reply.path = granted ? file : first;
-        return [granted ? { anyshot: ['yes'] } : {}, new Variant('y', 0)];
-      },
-      'a{sas}v',
-    ]);
-    await expect(requestScreenshot(AbortSignal.timeout(2000))).resolves.toBe(file);
-    expect(register.mock.calls[0]?.[0]).toBe('anyshot');
-    expect(calls).toEqual([
-      ['x11:2a', false],
-      ['', false],
-    ]);
-    await expect(requestScreenshot(AbortSignal.timeout(1500))).resolves.toBe(file);
-    expect(calls).toHaveLength(3);
-    expect(show).toHaveBeenCalledOnce();
-    expect(destroy).toHaveBeenCalledOnce();
-  });
+  it.each(['registered', 'inferred'])(
+    'parents only the first GNOME prompt with %s desktop identity',
+    async (identity) => {
+      show.mockClear();
+      destroy.mockClear();
+      const { calls, reply, desktop, root, file } = await portalFixture();
+      const dir = await mkdtemp(join(tmpdir(), 'anyshot-grant-'));
+      onTestFinished(() => rm(dir, { recursive: true, force: true }));
+      const first = join(dir, 'dialog.png');
+      await writeFile(first, await readFile('resources/icon-256.png'));
+      const register = vi.fn();
+      if (identity === 'registered')
+        desktop.setMethodCallHandler(root, 'org.freedesktop.host.portal.Registry', 'Register', [
+          register,
+          '',
+        ]);
+      const store = 'org.freedesktop.impl.portal.PermissionStore';
+      await desktop.requestName(store, 0);
+      desktop.setMethodCallHandler(
+        '/org/freedesktop/impl/portal/PermissionStore',
+        store,
+        'Lookup',
+        [
+          () => {
+            const granted = calls.length > 0;
+            reply.path = granted ? file : first;
+            return [granted ? { anyshot: ['yes'] } : {}, new Variant('y', 0)];
+          },
+          'a{sas}v',
+        ],
+      );
+      await expect(requestScreenshot(AbortSignal.timeout(2000))).resolves.toBe(file);
+      if (identity === 'registered') expect(register.mock.calls[0]?.[0]).toBe('anyshot');
+      expect(calls).toEqual([
+        ['x11:2a', false],
+        ['', false],
+      ]);
+      await expect(requestScreenshot(AbortSignal.timeout(1500))).resolves.toBe(file);
+      expect(calls).toHaveLength(3);
+      expect(show).toHaveBeenCalledOnce();
+      expect(destroy).toHaveBeenCalledOnce();
+    },
+  );
 
   it('matches even a fast unicast response, respects cancellation, and closes a stalled request', async () => {
     const { calls, closed, reply, file } = await portalFixture();
     await expect(requestScreenshot(AbortSignal.timeout(1500))).resolves.toBe(file);
-    expect(calls).toEqual([['', false]]);
+    expect(calls).toEqual([['x11:2a', false]]);
     reply.status = 1;
     await expect(requestScreenshot(AbortSignal.timeout(1500))).rejects.toMatchObject({
       name: 'AbortError',

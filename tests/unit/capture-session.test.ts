@@ -126,6 +126,16 @@ describe('capture sessions', () => {
     expect(createWindow).toHaveBeenCalledOnce();
   });
 
+  it.each(['record', 'gif', 'scroll'] as const)(
+    'requests screen sharing for %s selection',
+    async (mode) => {
+      state.displayCount = 2;
+      await startCapture(mode);
+      expect(grabDisplay).toHaveBeenCalledOnce();
+      expect(grabDisplay.mock.calls[0]?.[3]?.screenShare).toBe(true);
+    },
+  );
+
   it('waits for XWayland to update a stale pointer before committing a single screen', async () => {
     state.displayCount = 2;
     state.xwayland = true;
@@ -165,7 +175,7 @@ describe('capture sessions', () => {
     grabDisplay.mockReturnValue(grab);
     const started = startCapture('area');
     expect(isCapturing()).toBe(true);
-    const signal = grabDisplay.mock.calls[0]?.[3];
+    const signal = grabDisplay.mock.calls[0]?.[3]?.signal;
     expect(signal?.aborted).toBe(false);
     endCapture();
     expect(signal?.aborted).toBe(true);

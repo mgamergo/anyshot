@@ -6,11 +6,13 @@ import {
   type HotkeyAction,
   type Settings,
 } from '../shared/settings';
-import { isWayland } from './linux-session';
+import { isGnome, isWayland } from './linux-session';
 
 export type { HotkeyFailure, HotkeyReport } from '../shared/ipc';
 
-let shortcutSession: AbortController | undefined;
+let shortcutSession:
+  | { controller: AbortController; approved: Partial<Settings['hotkeys']> }
+  | undefined;
 let latestReport: HotkeyReport = { registered: [], unconfirmed: [], failed: [] };
 
 const MODIFIER_ALIASES: Record<string, string> = {
@@ -47,6 +49,7 @@ export function registerHotkeys(
   run: (action: HotkeyAction) => void,
   options?: { portal?: boolean; xwayland?: (report: HotkeyReport) => void },
 ): HotkeyReport {
+  const approved = shortcutSession?.approved ?? {};
   unregisterHotkeys();
   const registered = new Map<string, HotkeyAction>();
   const portal = options?.portal ?? isWayland;
@@ -77,8 +80,9 @@ export function registerHotkeys(
   latestReport = report;
   if (options?.xwayland && report.unconfirmed.length > 0) {
     const publish = options.xwayland;
-    shortcutSession = new AbortController();
-    const { signal } = shortcutSession;
+    const session = { controller: new AbortController(), approved };
+    shortcutSession = session;
+    const { signal } = session.controller;
     const update = (bound: HotkeyAction[] | undefined) => {
       if (signal.aborted) return;
       if (!bound) {
@@ -86,6 +90,7 @@ export function registerHotkeys(
         publish(registerHotkeys(hotkeys, run, { portal: true }));
         return;
       }
+      session.approved = Object.fromEntries(bound.map((action) => [action, hotkeys[action]]));
       const failed = report.unconfirmed
         .filter((action) => !bound.includes(action))
         .map((action) => ({ action, accelerator: hotkeys[action] }));
@@ -93,9 +98,18 @@ export function registerHotkeys(
       publish(latestReport);
     };
     void import('./wayland-shortcuts')
-      .then(({ listenForShortcuts }) =>
-        listenForShortcuts(hotkeys, report.unconfirmed, run, update, signal),
-      )
+      .then(async ({ listenForShortcuts }) => {
+        try {
+          await listenForShortcuts(hotkeys, report.unconfirmed, run, update, signal);
+        } catch (error) {
+          // GNOME rejects the entire binding on cancel. Restore just the unchanged
+          // keys it already approved, in a fresh session with no new requests.
+          if (signal.aborted || !isGnome || latestReport !== report) throw error;
+          const unchanged = report.unconfirmed.filter((key) => approved[key] === hotkeys[key]);
+          if (!unchanged.length || unchanged.length === report.unconfirmed.length) throw error;
+          await listenForShortcuts(hotkeys, unchanged, run, update, signal);
+        }
+      })
       .catch((error) => {
         if (signal.aborted) return;
         if (!(error instanceof Error && error.name === 'AbortError'))
@@ -110,7 +124,7 @@ export function registerHotkeys(
 }
 
 export function unregisterHotkeys(): void {
-  shortcutSession?.abort();
+  shortcutSession?.controller.abort();
   shortcutSession = undefined;
   globalShortcut.unregisterAll();
   latestReport = { registered: [], unconfirmed: [], failed: [] };

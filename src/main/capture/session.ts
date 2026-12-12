@@ -155,11 +155,8 @@ export async function startCapture(
   const immediateScreen = mode === 'screen' && !getSettings().capture.instantPreview;
   // XWayland's pointer can still be over the last X11 client until our overlays map.
   current.chooseScreenOnShow = immediateScreen && isGnomeOrPlasma && displays.length > 1;
-  const single =
-    mode === 'record' ||
-    mode === 'gif' ||
-    mode === 'scroll' ||
-    (immediateScreen && !current.chooseScreenOnShow);
+  const screenShare = mode === 'record' || mode === 'gif' || mode === 'scroll';
+  const single = screenShare || (immediateScreen && !current.chooseScreenOnShow);
   const targets = single ? [cursor] : displays;
   const targetIds = new Set(targets.map((d) => d.id));
   const instantCapture = getSettings().capture.instantCapture;
@@ -180,13 +177,9 @@ export async function startCapture(
     return true;
   };
   let grabPromises: Promise<Frame>[];
+  const grabOptions = { signal: current.controller.signal, screenShare };
   if (targets.length > 1 && typeof grabDisplays === 'function') {
-    const allGrabs = grabDisplays(
-      targets,
-      grabPerfs,
-      beforeDesktopCapture,
-      current.controller.signal,
-    );
+    const allGrabs = grabDisplays(targets, grabPerfs, beforeDesktopCapture, grabOptions);
     grabPromises = targets.map((_, idx) =>
       allGrabs.then((frames) => {
         const frame = frames[idx];
@@ -196,7 +189,7 @@ export async function startCapture(
     );
   } else {
     grabPromises = targets.map((display, idx) =>
-      grabDisplay(display, grabPerfs[idx], beforeDesktopCapture, current.controller.signal),
+      grabDisplay(display, grabPerfs[idx], beforeDesktopCapture, grabOptions),
     );
   }
 

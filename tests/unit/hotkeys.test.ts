@@ -5,6 +5,7 @@ const registerMock = vi.fn<(accel: string, cb: () => void) => boolean>();
 const unregisterAllMock = vi.fn();
 const listen = vi.fn<typeof import('../../src/main/wayland-shortcuts').listenForShortcuts>();
 vi.mock('../../src/main/wayland-shortcuts', () => ({ listenForShortcuts: listen }));
+vi.mock('../../src/main/linux-session', () => ({ isGnome: true, isWayland: false }));
 const notificationShowMock = vi.fn();
 const notificationCtorMock = vi.fn(function (
   this: { show: typeof notificationShowMock },
@@ -168,6 +169,27 @@ describe('hotkeys', () => {
     await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
     expect(registerMock).toHaveBeenCalledTimes(5);
     expect(getHotkeyReport().unconfirmed).toContain('captureScreen');
+  });
+
+  it('restores only approved, unchanged GNOME shortcuts after a cancelled edit', async () => {
+    const opts = { xwayland: vi.fn() };
+    const run = vi.fn();
+    listen.mockImplementationOnce(async (_keys, _actions, _run, report) => {
+      report(['captureArea', 'captureScreen', 'history']);
+    });
+    registerHotkeys(DEFAULT_SETTINGS.hotkeys, run, opts);
+    await vi.waitFor(() => expect(opts.xwayland).toHaveBeenCalledOnce());
+    listen.mockRejectedValueOnce(new Error('BindShortcuts denied access or failed'));
+    listen.mockImplementationOnce(async (_keys, actions, _run, report) => report(actions));
+    registerHotkeys({ ...DEFAULT_SETTINGS.hotkeys, captureArea: 'Ctrl+N', history: '' }, run, opts);
+    await vi.waitFor(() => expect(opts.xwayland).toHaveBeenCalledTimes(2));
+    expect(listen.mock.calls[2]?.[1]).toEqual(['captureScreen']);
+    expect(getHotkeyReport().registered).toEqual(['captureScreen']);
+    expect(getHotkeyReport().failed.map((failure) => failure.action)).toEqual([
+      'captureArea',
+      'captureOcr',
+      'recordArea',
+    ]);
   });
 
   it('formats and shows notifications for failed or conflicting shortcuts', () => {

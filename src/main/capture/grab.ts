@@ -17,6 +17,11 @@ export const DESKTOP_CAPTURE_WAIT_MS = 5000;
 
 type BeforeDesktopCapture = (timeoutMs: number) => boolean;
 
+interface GrabOptions {
+  signal?: AbortSignal;
+  screenShare?: boolean;
+}
+
 let native: NodeScreenshots | null | undefined;
 
 /** Loads node-screenshots on first use; null when unavailable (Wayland, missing binary). */
@@ -105,13 +110,13 @@ export async function grabDisplay(
   display: Display,
   perf?: PerfMetrics,
   beforeDesktopCapture?: BeforeDesktopCapture,
-  signal?: AbortSignal,
+  options?: GrabOptions,
 ): Promise<Frame> {
   const [frame] = await grabDisplays(
     [display],
     perf ? [perf] : undefined,
     beforeDesktopCapture,
-    signal,
+    options,
   );
   if (!frame) throw new Error('Missing display frame');
   return frame;
@@ -122,7 +127,7 @@ export async function grabDisplays(
   displays: Display[],
   perfs?: PerfMetrics[],
   beforeDesktopCapture?: BeforeDesktopCapture,
-  signal?: AbortSignal,
+  { signal, screenShare }: GrabOptions = {},
 ): Promise<Frame[]> {
   if (displays.length === 0) return [];
   const grabT0 = performance.now();
@@ -143,7 +148,8 @@ export async function grabDisplays(
     );
     if (frames.every((frame) => frame !== undefined)) return frames;
   }
-  if (isWayland && forced !== 'desktop-capturer') {
+  // A screen-sharing selection must still work when still-image access is denied.
+  if (isWayland && !screenShare && forced !== 'desktop-capturer') {
     const { grabPortal } = await import('./portal');
     if (beforeDesktopCapture?.(DESKTOP_CAPTURE_TIMEOUT_MS) === false)
       throw new Error('Capture ended');

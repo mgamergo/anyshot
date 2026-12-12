@@ -30,7 +30,10 @@ export function connectPortal(): MessageBus {
   return bus;
 }
 
-export async function registerDesktop(bus: MessageBus, signal: AbortSignal): Promise<string> {
+export async function registerDesktop(
+  bus: MessageBus,
+  signal: AbortSignal,
+): Promise<string | undefined> {
   try {
     await bus.invoke<void>(
       {
@@ -45,11 +48,10 @@ export async function registerDesktop(bus: MessageBus, signal: AbortSignal): Pro
     );
     return 'anyshot';
   } catch (error) {
-    // Older portals and AppImages without a .desktop file use the host identity.
-    if (
-      unavailable(error) ||
-      (error instanceof DBusError && error.dbusName === 'org.freedesktop.portal.Error.Failed')
-    ) {
+    // Older portals infer the desktop ID from the launch context. An unregistered
+    // AppImage on a current portal instead uses the anonymous host identity.
+    if (unavailable(error)) return undefined;
+    if (error instanceof DBusError && error.dbusName === 'org.freedesktop.portal.Error.Failed') {
       return '';
     }
     throw error;

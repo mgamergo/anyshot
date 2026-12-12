@@ -15,7 +15,7 @@ it('translates settings accelerators to XKB trigger names', () => {
 describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  async function fixture(saved: string[] = [], disabled?: string) {
+  async function fixture(saved: string[] = [], disabled?: string, omitTrigger = false) {
     const { desktop, root } = await startTestPortal();
     const session = `${root}/session/test/anyshot`;
     const api = 'org.freedesktop.portal.GlobalShortcuts';
@@ -40,7 +40,12 @@ describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => 
       return path;
     };
     const rows = (ids: string[], empty?: string) =>
-      ids.map((id) => [id, { trigger_description: new Variant('s', id === empty ? '' : id) }]);
+      ids.map((id) => [
+        id,
+        omitTrigger && id === empty
+          ? {}
+          : { trigger_description: new Variant('s', id === empty ? '' : id) },
+      ]);
     desktop.setMethodCallHandler(root, api, 'CreateSession', [
       (_options: unknown, msg: Message) =>
         respond(msg, { session_handle: new Variant('s', session) }),
@@ -125,15 +130,18 @@ describe.skipIf(process.platform !== 'linux')('Wayland global shortcuts', () => 
     expect(report).toHaveBeenCalledWith(['captureArea', 'captureScreen']);
   });
 
-  it('respects a blank Plasma trigger until the desktop assigns a key', async () => {
-    const area = 'captureArea-ALT+SHIFT+x';
-    const full = 'captureScreen-ALT+SHIFT+f';
-    const { report, binds, change } = await fixture([area, full], area);
-    expect(binds).not.toHaveBeenCalled();
-    expect(report).toHaveBeenCalledWith(['captureScreen']);
-    change([area, full]);
-    await vi.waitFor(() =>
-      expect(report).toHaveBeenLastCalledWith(['captureArea', 'captureScreen']),
-    );
-  });
+  it.each(['GNOME', 'Plasma'])(
+    'respects a disabled %s trigger until the desktop assigns a key',
+    async (desktop) => {
+      const area = 'captureArea-ALT+SHIFT+x';
+      const full = 'captureScreen-ALT+SHIFT+f';
+      const { report, binds, change } = await fixture([area, full], area, desktop === 'GNOME');
+      expect(binds).not.toHaveBeenCalled();
+      expect(report).toHaveBeenCalledWith(['captureScreen']);
+      change([area, full]);
+      await vi.waitFor(() =>
+        expect(report).toHaveBeenLastCalledWith(['captureArea', 'captureScreen']),
+      );
+    },
+  );
 });
