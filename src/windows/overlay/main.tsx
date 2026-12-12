@@ -191,21 +191,20 @@ function onPointerDown(e: PointerEvent): void {
   e.preventDefault();
 }
 
+function draggedArea(start: Point, end: Point): Rect {
+  return resizeSelection({ ...start, width: 0, height: 0 }, 'se', end, screenSize());
+}
+
 function onPointerMove(e: PointerEvent): void {
-  if (!drag) return;
+  if (!drag || (e.pointerType === 'mouse' && !e.buttons)) return;
   const p = pointOf(e);
   switch (drag.type) {
     case 'engine':
       annotator?.view.pointerMove(e);
       return;
-    case 'new': {
-      const { start } = drag;
-      setSelection(
-        resizeSelection({ ...start, width: 0, height: 0 }, 'se', p, screenSize()),
-        false,
-      );
+    case 'new':
+      setSelection(draggedArea(drag.start, p), false);
       return;
-    }
     case 'resize': {
       if (!selection) return;
       const { handle } = drag;
@@ -230,13 +229,20 @@ function onPointerUp(e: PointerEvent): void {
     annotator?.view.pointerUp(e);
     return;
   }
-  // A click without a drag selects the whole display.
-  if (current.type !== 'new') setSelection(selection);
-  else if (selection && selection.width >= 4 && selection.height >= 4)
-    selectCapture(selection, 'area');
-  else selectCapture(fullScreen(), 'screen');
   ui.set({ dragging: false });
-  if (current.type === 'new') afterSelected();
+  if (current.type !== 'new') {
+    setSelection(selection);
+    return;
+  }
+  if (e.type === 'pointercancel') {
+    setSelection(null);
+    return;
+  }
+  // The final motion can be coalesced or replaced by a synthetic XWayland move.
+  const area = draggedArea(current.start, pointOf(e));
+  if (area.width >= 4 && area.height >= 4) selectCapture(area, 'area');
+  else selectCapture(fullScreen(), 'screen');
+  afterSelected();
 }
 
 /**

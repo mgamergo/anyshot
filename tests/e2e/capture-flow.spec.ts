@@ -97,6 +97,46 @@ test('full-screen capture is immediate too', async () => {
   expect(await windowKinds(ctx.app)).not.toContain('overlay');
 });
 
+test('a late hover from the desktop cannot change the released area', async () => {
+  await dispatch(ctx.app, 'captureArea');
+  const overlay = await pageOf(ctx.app, 'overlay');
+  await overlayShown();
+  const { x, y, width, height } = FIXTURE.card;
+  await overlay.mouse.move(x, y);
+  await overlay.mouse.down();
+  await overlay.mouse.move(x + width, y + height, { steps: 5 });
+  // Mutter can deliver the previous X11 pointer position while mapping the overlay.
+  await overlay.evaluate(() => {
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        pointerType: 'mouse',
+        buttons: 0,
+        clientX: 805,
+        clientY: 455,
+      }),
+    );
+  });
+  await overlay.mouse.up();
+  await expect.poll(clipboardWidth).toBe(width);
+});
+
+test('a cancelled drag leaves the overlay ready without copying the screen', async () => {
+  await dispatch(ctx.app, 'captureArea');
+  const overlay = await pageOf(ctx.app, 'overlay');
+  await overlayShown();
+  await overlay.mouse.move(50, 50);
+  await overlay.mouse.down();
+  await overlay.evaluate(() => window.dispatchEvent(new PointerEvent('pointercancel')));
+  await overlay.mouse.up();
+  const { x, y, width, height } = FIXTURE.card;
+  await overlay.mouse.move(x, y);
+  await overlay.mouse.down();
+  await overlay.mouse.move(x + width, y + height, { steps: 3 });
+  await overlay.mouse.up();
+  await expect.poll(historyWidths).toEqual([width]);
+  await expect.poll(clipboardWidth).toBe(width);
+});
+
 test('Linux keeps previews in the corner and excludes them from later captures', async () => {
   const desktop = await ctx.app.evaluate(({ app, screen }) => ({
     platform: app.commandLine.getSwitchValue('ozone-platform'),
