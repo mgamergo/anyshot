@@ -139,8 +139,11 @@ export async function startCapture(
     }
     // A rapid retry can capture the closing animation even after the overlay
     // has been destroyed. Wait only for the remainder of that transition.
-    const remaining = isGnomeOrPlasma ? lastOverlayClosed + WINDOW_FADE_MS - performance.now() : 0;
-    const settle = Math.max(previews.length ? 50 : 0, remaining);
+    const remaining =
+      isGnomeOrPlasma || isNiri ? lastOverlayClosed + WINDOW_FADE_MS - performance.now() : 0;
+    // niri animates a snapshot of the hidden preview, which grim also sees.
+    const previewDelay = isNiri ? WINDOW_FADE_MS : 50;
+    const settle = Math.max(previews.length ? previewDelay : 0, remaining);
     if (settle > 0) {
       await new Promise((resolve) => setTimeout(resolve, settle));
       if (session !== current) return;
@@ -473,7 +476,7 @@ function closeSession(current: Session, recycle: boolean): void {
   current.finishing?.settle();
   current.controller.abort();
   current.end();
-  if (isGnomeOrPlasma && current.shown) lastOverlayClosed = performance.now();
+  if ((isGnomeOrPlasma || isNiri) && current.shown) lastOverlayClosed = performance.now();
   const keepWarm = getSettings().capture.instantCapture && !quitting;
   for (const state of current.overlays.values()) {
     const { win, display, frameId } = state;

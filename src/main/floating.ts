@@ -54,11 +54,13 @@ function targetDisplay(): Display {
   return current ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
 }
 
-/** niri ignores client positions, so the corner is applied through its IPC. */
-async function placeOnNiri(target: BrowserWindow, display: Display): Promise<void> {
+/** niri can give the preview focus as soon as it maps. Read the current
+ * window first, then return focus after positioning the preview. */
+async function showOnNiri(target: BrowserWindow): Promise<void> {
   const previousFocus = await focusedWindowId();
-  if (target.isDestroyed()) return;
-  await placeInCorner(TITLE, display, getSettings().capture.thumbnailCorner, previousFocus);
+  if (target.isDestroyed() || target !== win || getLoadedCaptureSession()?.isCapturing()) return;
+  target.showInactive();
+  await placeInCorner(TITLE, targetDisplay(), getSettings().capture.thumbnailCorner, previousFocus);
 }
 
 function bounds(display = targetDisplay()) {
@@ -75,9 +77,12 @@ export function revealFloating(): void {
   if (!win || win.isDestroyed() || !ready) return;
   // A capture can begin before the previous clipboard write or preview load completes.
   if (process.platform === 'linux' && getLoadedCaptureSession()?.isCapturing()) return;
+  if (isNiri) {
+    void showOnNiri(win);
+    return;
+  }
   if (isPlasma) win.setOpacity(1);
   win.showInactive();
-  if (isNiri) void placeOnNiri(win, targetDisplay());
 }
 
 function sync(): void {

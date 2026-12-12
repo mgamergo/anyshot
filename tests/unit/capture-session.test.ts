@@ -20,7 +20,14 @@ const { createWindow, send, grabDisplay, state, handlers, GRIM_TIMEOUT_MS } = vi
   createWindow: vi.fn(),
   send: vi.fn(),
   grabDisplay: vi.fn<typeof import('../../src/main/capture/grab').grabDisplay>(),
-  state: { instantCapture: false, nextId: 1, displayCount: 1, xwayland: false, cursorX: 0 },
+  state: {
+    instantCapture: false,
+    nextId: 1,
+    displayCount: 1,
+    xwayland: false,
+    cursorX: 0,
+    niri: false,
+  },
   handlers: new Map<string, (req: unknown, ctx: { win: Overlay; kind?: 'overlay' }) => unknown>(),
   GRIM_TIMEOUT_MS: 10_000,
 }));
@@ -45,11 +52,12 @@ vi.mock('electron', () => {
   };
 });
 vi.mock('../../src/main/linux-session', () => ({
+  isPlasma: false,
   get isGnomeOrPlasma() {
     return state.xwayland;
   },
   get isWayland() {
-    return state.xwayland;
+    return state.xwayland || state.niri;
   },
 }));
 vi.mock('../../src/main/capture/grab', () => ({
@@ -57,8 +65,14 @@ vi.mock('../../src/main/capture/grab', () => ({
   grabDisplays: undefined,
   GRIM_TIMEOUT_MS,
 }));
-vi.mock('../../src/main/capture/niri', () => ({ isNiri: false }));
-vi.mock('../../src/main/windows', () => ({ createWindow, send, windowsOf: () => [] }));
+vi.mock('../../src/main/capture/niri', () => ({
+  get isNiri() {
+    return state.niri;
+  },
+  focusedDisplay: async () => undefined,
+}));
+const windowsOf = vi.hoisted(() => vi.fn<() => Overlay[]>(() => []));
+vi.mock('../../src/main/windows', () => ({ createWindow, send, windowsOf }));
 vi.mock('../../src/main/ipc', () => ({
   handle: (channel: string, fn: (req: unknown, ctx: { win: Overlay }) => unknown) => {
     handlers.set(channel, fn);
@@ -112,6 +126,7 @@ beforeEach(() => {
   state.nextId = 1;
   state.displayCount = 1;
   state.xwayland = false;
+  state.niri = false;
   state.cursorX = 0;
   createWindow.mockReset().mockImplementation(() => new Overlay());
   send.mockReset();
@@ -127,6 +142,23 @@ afterEach(() => {
 });
 
 describe('capture sessions', () => {
+  it.skipIf(process.platform !== 'linux')(
+    'waits for a hidden niri preview to fade before calling grim',
+    async () => {
+      state.niri = true;
+      const preview = new Overlay();
+      preview.show();
+      windowsOf.mockReturnValueOnce([preview]);
+      const capture = startCapture('screen');
+      expect(preview.hide).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(grabDisplay).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(50);
+      await capture;
+      expect(grabDisplay).toHaveBeenCalledOnce();
+    },
+  );
+
   it('only grabs the monitor under the pointer for an immediate full-screen capture', async () => {
     state.displayCount = 2;
     state.cursorX = 1;

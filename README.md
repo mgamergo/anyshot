@@ -55,6 +55,8 @@ Your desktop may also ask you to approve global shortcuts. GNOME needs a desktop
 
 On niri and other compositors with the screen-copy protocol, install `grim` for direct capture. Install `wl-clipboard` for reliable copying on Plasma and native Wayland.
 
+On niri, recording controls appear beside the selection without a border around the recording. If the selection fills the screen, use the tray menu to pause or stop recording.
+
 ## Updates
 
 Settings → About and the tray menu can check for new releases. Windows installers, AppImages, and Debian packages with `pkexec` can install updates in the app. RPM builds link to the release page for manual updates. GitHub Releases publishes Linux installers as Debian packages and AppImages.

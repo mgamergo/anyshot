@@ -14,6 +14,7 @@ import type { RecorderInit, RecorderStatus } from '../shared/ipc';
 import { recordingAudio } from '../shared/recording-audio';
 import { appState, setAppState } from './app-state';
 import { createUniqueFile } from './atomic-file';
+import { isNiri, showNiriControls } from './capture/niri';
 import { nudgeCapture } from './capture-nudge';
 import { copyText } from './clipboard';
 import { setCaptureDisplay } from './display-media';
@@ -221,7 +222,19 @@ function current(win: BrowserWindow): Recording {
   return active;
 }
 
-handle('recorder:init', (_req, { win }) => current(win).init);
+handle('recorder:init', async (_req, { win }) => {
+  const { init, display, area } = current(win);
+  if (isNiri && getSettings().recording.showControls && !win.isVisible()) {
+    try {
+      await showNiriControls(win, display, area, HUD.gap);
+    } catch (error) {
+      // If the screen is full, keep the controls in the tray and out of the video.
+      if (!win.isDestroyed()) win.hide();
+      console.warn('[recorder] could not place controls outside the recording', error);
+    }
+  }
+  return init;
+});
 
 handle('recorder:open-file', async ({ ext }, { win }) => {
   const recording = current(win);
@@ -263,7 +276,9 @@ handle('recorder:status', (status, { win }) => {
     recordTiming('recordingStarted', status.elapsedMs);
     // Capture has started: make sure Windows sends a first frame of a still screen.
     nudgeCapture(recording.display.bounds);
-    if (getSettings().recording.showControls) {
+    // On niri the controls already mapped before capture. Its focus ring can
+    // fill the entire transparent border window and obscure the recording.
+    if (!isNiri && getSettings().recording.showControls) {
       recording.win.showInactive();
       recording.border = showBorder(recording.area, recording.display);
     }
