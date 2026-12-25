@@ -1,0 +1,19 @@
+name: lab
+on: { push: { branches: ['ci-lab/**'] } }
+permissions: { contents: read }
+jobs:
+  suites:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+      - run: bun run build
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update && sudo apt-get install -y xdotool
+      - if: always()
+        run: xvfb-run -a -s '-screen 0 1280x800x24' bun run test:e2e
