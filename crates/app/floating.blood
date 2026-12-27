@@ -21,11 +21,9 @@ pub enum FloatingMsg {
 }
 
 pub enum FloatingOutcome {
+    /// Nothing left to do for the caller.
     Dismissed
     Edit
-    Pin
-    Ocr
-    Upload
     IncomingCli(str)
 }
 
@@ -312,29 +310,30 @@ pub fn step_preview_panel(
         p.st.asked = .None
         match act {
             .Dismiss => { drop_preview(mut app, ix); return .Stale }
-            .Copy | .Save => {
-                select_preview(mut app, ix)
-                if act == .Copy {
-                    let _ = copy_rendered_now(mut app)
-                } else {
-                    app.previews[ix].waiting = save_rendered_to_disk(mut app, mut hist) is .None
-                }
-                app.previews[ix].status = app.status_message.clone()
-            }
-            .Upload => {
-                select_preview(mut app, ix)
-                app.previews[ix].waiting = true
-                app.previews[ix].status = "Uploading..."
-                return .Done(.Upload)
-            }
-            .Edit | .Pin | .Ocr => {
+            .Edit => {
+                keep_open_edit(mut app, mut hist)
                 select_preview(mut app, ix)
                 drop_preview(mut app, ix)
-                return .Done(match act {
-                    .Edit => .Edit
-                    .Pin => .Pin
-                    _ => .Ocr
-                })
+                return .Done(.Edit)
+            }
+            .Copy | .Save | .Upload | .Pin | .Ocr => {
+                // An open editor keeps its own picture.
+                let kept = app.park_picture()
+                select_preview(mut app, ix)
+                match act {
+                    .Copy => { let _ = copy_rendered_now(mut app) }
+                    .Save => app.previews[ix].waiting = save_rendered_to_disk(mut app, mut hist) is .None
+                    .Upload => { app.previews[ix].waiting = true; upload_rendered(mut app) }
+                    .Pin => pin_current(mut app)
+                    _ => run_ocr_on_rendered(mut app)
+                }
+                app.unpark_picture(move kept)
+                if act is .Pin | .Ocr {
+                    drop_preview(mut app, ix)
+                    return .Done(.Dismissed)
+                }
+                app.previews[ix].status = if act == .Upload { "Uploading..." } else { app.status_message.clone() }
+                if act == .Upload { return .Done(.Dismissed) }
             }
         }
     }

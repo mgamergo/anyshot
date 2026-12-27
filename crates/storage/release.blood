@@ -5,6 +5,8 @@ priv fn release_file(dir: str) -> str { std.path.join(dir, "release.json") }
 
 priv fn curl(args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("curl")
+    // First, so that a .curlrc can't change what follows.
+    cmd.args.push("-q")
     cmd.args.push("-fsSL")
     // Only HTTPS, also after GitHub redirects to its file server.
     cmd.args.push("--proto")
@@ -18,6 +20,12 @@ priv fn curl(args: Vec<str>) -> bool needs { std.sys.Process } {
 priv fn ran(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     out is .Some(_)
+}
+
+pub fn has_curl() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args.push("--version")
+    ran(cmd)
 }
 
 /// Asks GitHub for the latest release and keeps the answer in `dir`.

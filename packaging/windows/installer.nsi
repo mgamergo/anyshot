@@ -168,8 +168,9 @@ Function moveAutostart
     nsExec::ExecToStack 'cmd /c reg query "HKCU\${APPROVED_KEY}" /v "${OLD_RUN_VALUE}" | find "REG_BINARY    03"'
     Pop $1
     Pop $2
-    ${If} $1 != 0
-      WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --tray'
+    WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --tray'
+    ${If} $1 == 0
+      WriteRegBin HKCU "${APPROVED_KEY}" "${APP_NAME}" 030000000000000000000000
     ${EndIf}
     DeleteRegValue HKCU "${RUN_KEY}" "${OLD_RUN_VALUE}"
     DeleteRegValue HKCU "${APPROVED_KEY}" "${OLD_RUN_VALUE}"
@@ -261,6 +262,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP_NAME}.lnk"
 
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
+  DeleteRegValue HKCU "${APPROVED_KEY}" "${APP_NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"
 
   !insertmacro anyshotRemoveOpenWith "png"

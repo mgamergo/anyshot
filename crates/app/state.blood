@@ -266,6 +266,8 @@ pub struct AppState {
     pub floating_image_dirty: bool = false
     pub pin_image: ui.ImageId = ui.ImageId.none()
     pub pin_image_dirty: bool = false
+    /// The pinned picture. It stays the same when another capture is taken.
+    pub pin_frame: Option<anyshot.engine.RgbaFrame> = .None
     pub beautify_preset_images: Vec<ui.ImageId> = []
     pub beautify_presets_uploaded: bool = false
     pub custom_grad_image: ui.ImageId = ui.ImageId.none()
@@ -340,7 +342,6 @@ pub struct AppState {
     pub text_anchor_img: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
     pub text_draft: str = ""
     pub pending_capture: Option<OverlayMode> = .None
-    pub pending_floating: bool = false
     pub last_selection: Option<anyshot.core.Rect> = .None
     pub recording_kind: RecordingKind = .None
     pub recording_paused: bool = false
@@ -405,7 +406,33 @@ pub fn AppState.current_color_hex(s: AppState) -> str { s.color.clone() }
 pub fn AppState.mark_images_dirty(mut s: AppState) {
     s.editor_image_dirty = true
     s.floating_image_dirty = true
-    s.pin_image_dirty = true
+    if s.pin_frame is .None { s.pin_image_dirty = true }
+}
+
+/// The picture the app works on, put aside while something is done with another one.
+pub struct ParkedPicture {
+    active: Option<anyshot.engine.RgbaFrame>
+    rendered: Option<anyshot.engine.RgbaFrame>
+    store: anyshot.engine.DocStore
+    capture_rect: Option<anyshot.core.Rect>
+}
+
+pub fn AppState.park_picture(mut s: AppState) -> ParkedPicture {
+    ParkedPicture {
+        active: std.mem.replace(mut s.active_frame, .None)
+        rendered: std.mem.replace(mut s.rendered_frame, .None)
+        store: std.mem.replace(mut s.store, anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0)))
+        capture_rect: s.capture_rect
+    }
+}
+
+pub fn AppState.unpark_picture(mut s: AppState, move p: ParkedPicture) {
+    let ParkedPicture { active, rendered, store, capture_rect } = move p
+    s.active_frame = move active
+    s.rendered_frame = move rendered
+    s.store = move store
+    s.capture_rect = capture_rect
+    s.mark_images_dirty()
 }
 
 pub fn AppState.recompute_render(mut s: AppState) needs { anyshot.engine.TextOs } {

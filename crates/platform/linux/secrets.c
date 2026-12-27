@@ -223,7 +223,10 @@ int32_t anyshot_os_secret_set(const char *key, const char *value, const char *we
     int weak = weak_path(path, sizeof(path), weak_dir, key);
     Ring r;
     if (ring_open(&r)) {
-        int ok = value[0] ? create_item(&r, key, value) : remove_item(&r, key);
+        int ok = value[0] ? create_item(&r, key, value) : remove_item(&r, key), locked;
+        char item[256];
+        // An older key in the keyring would still be read instead of the file.
+        if (!ok && weak && find_item(&r, key, item, sizeof(item), &locked)) weak = 0;
         ring_close(&r);
         if (ok && weak) unlink(path);
         if (ok || !weak || !value[0]) return ok;

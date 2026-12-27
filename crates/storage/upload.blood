@@ -61,7 +61,7 @@ pub fn UploadError.text(e: UploadError) -> str {
 /// answer and its HTTP status.
 priv fn curl_send(args: Vec<str>, headers: str) -> (str, u64) needs { std.sys.Process } fails { UploadError } {
     let cmd = std.sys.command("curl")
-    for a in ["-sS", "-g", "--proto", "=https,http", "--max-time", "120", "-w", "\n%{http_code}", "-H", "@-"] { cmd.args.push(a.clone()) }
+    for a in ["-q", "-sS", "-g", "--proto", "=https,http", "--max-time", "120", "-w", "\n%{http_code}", "-H", "@-"] { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => fail .Io { message: "Uploads need curl, which was not found." } }
     let _ = try child.write_all(std.bytes.of_str(headers).view_of())

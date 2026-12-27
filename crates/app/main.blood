@@ -163,6 +163,13 @@ priv fn record_current_to_history(mut s: AppState, mut hist: anyshot.storage.His
     }
 }
 
+/// Puts edits that nobody saved in the history before another picture takes their place in the editor.
+priv fn keep_open_edit(mut s: AppState, mut hist: anyshot.storage.HistoryStore) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock } {
+    if !s.show_editor || !s.store.can_undo() { return }
+    let (_, secs) = now_date_parts()
+    record_current_to_history(mut s, mut hist, "area", secs * 1000)
+}
+
 priv fn run_ocr_on_rendered(mut s: AppState)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
 {
@@ -234,7 +241,7 @@ priv fn finish_capture(mut state: AppState, mut hist: anyshot.storage.HistorySto
     if cap.open_editor_after_quick {
         state.show_editor = true
     } else if cap.show_thumbnail {
-        state.pending_floating = true
+        add_preview(mut state)
     }
 }
 
@@ -287,9 +294,6 @@ priv fn act_on_preview(mut state: AppState, asked: FloatingOutcome)
             state.show_editor = true
             state.editor_image_dirty = true
         }
-        .Pin => pin_current(mut state)
-        .Ocr => run_ocr_on_rendered(mut state)
-        .Upload => upload_rendered(mut state)
         .IncomingCli(_) | .Dismissed => {}
     }
 }
@@ -305,12 +309,17 @@ priv fn apply_overlay_outcome(
         }
         .Image { finish, frame, doc, monitor, selection_local } => {
             state.last_selection = .Some(selection_local)
+            let replaces_edit = finish == .Edit || (state.settings.capture.open_editor_after_quick && !(finish is .Ocr | .Pin | .Upload))
+            if replaces_edit { keep_open_edit(mut state, mut hist) }
+            let kept: Vec<ParkedPicture> = []
+            if state.show_editor && !replaces_edit { kept.push(state.park_picture()) }
             let corner = monitor.origin()
             state.capture_rect = .Some(anyshot.core.Rect.new(corner.x + selection_local.x, corner.y + selection_local.y, selection_local.width, selection_local.height))
             state.active_frame = .Some(move frame)
             state.store = anyshot.engine.DocStore.new(move doc)
             state.recompute_render()
             finish_capture(mut state, mut hist, finish)
+            if (try kept.pop()) is .Ok(p) { state.unpark_picture(move p) }
         }
         .RecordMp4 { monitor, selection_local } => {
             state.last_selection = .Some(selection_local)
@@ -422,6 +431,9 @@ priv fn hand_over_recording(mut st: AppState, title: str, path: str) needs { std
         let _ = anyshot.platform.open_path(path, st.settings.recording.when_done != "open")
     }
 }
+
+/// 24 seconds. They are all kept in memory until the recording ends.
+priv const MAX_GIF_FRAMES: u64 = 240
 
 priv fn finalize_recording(mut st: AppState)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
@@ -593,7 +605,7 @@ priv fn sync_window_images(mut state: AppState, mut runner: ui.app.Runner<WinId,
 
     // Pin window
     if state.pin_image_dirty && runner.is_open(.Pin) {
-        if state.rendered_frame is .Some(rf) {
+        if (if state.pin_frame.is_some() { state.pin_frame } else { state.rendered_frame }) is .Some(rf) {
             let _ = runner.with_window(.Pin, { mut w => state.pin_image = put_image(mut w, state.pin_image, rf) })
             state.pin_image_dirty = false
             runner.invalidate(.Pin)
@@ -765,7 +777,13 @@ priv fn run_update_helper(what: str) -> u8
     let dir = update_dir(paths)
     let kind = anyshot.platform.install_kind()
     let report = if what == CHECK_RELEASE {
-        if anyshot.storage.fetch_release(dir) { "update:checked" } else { "update:failed\nCould not reach GitHub to check for updates." }
+        if anyshot.storage.fetch_release(dir) {
+            "update:checked"
+        } else if !anyshot.storage.has_curl() {
+            "update:failed\nUpdates need curl, which is not installed. You can also get the new version from the Releases page."
+        } else {
+            "update:failed\nCould not reach GitHub to check for updates."
+        }
     } else if anyshot.storage.read_release(dir, kind) is .Some(r) {
         match anyshot.storage.install_release(dir, r, kind) {
             .Some(e) => "update:failed\n$e"
@@ -879,11 +897,15 @@ priv fn apply_cli_commands(
             }
             .History => state.show_history = true
             .OpenImage => {
-                if c.file is .Some(p) { load_file_into_state(mut state, p) }
+                if c.file is .Some(p) {
+                    keep_open_edit(mut state, mut hist)
+                    load_file_into_state(mut state, p)
+                }
             }
             .OpenClipboard => {
                 if anyshot.platform.read_png_from_clipboard() is .Some(bytes) {
                     if (try anyshot.engine.decode_image_bytes(bytes.view_of())) is .Ok(frame) {
+                        keep_open_edit(mut state, mut hist)
                         state.active_frame = .Some(move frame)
                         state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
                         state.recompute_render()
@@ -895,11 +917,7 @@ priv fn apply_cli_commands(
             .PinClipboard => {
                 if anyshot.platform.read_png_from_clipboard() is .Some(bytes) {
                     if (try anyshot.engine.decode_image_bytes(bytes.view_of())) is .Ok(frame) {
-                        state.active_frame = .Some(move frame)
-                        state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
-                        state.recompute_render()
-                        state.capture_rect = .None
-                        pin_current(mut state)
+                        pin_picture(mut state, move frame, .None)
                     }
                 }
             }
@@ -960,6 +978,21 @@ pub fn main() -> u8 {
             return 0
         }
 
+        // Before anything in the profile is read or changed: two copies started together would both write it.
+        let sock = paths.ipc_socket.clone()
+        let ipc_fd = anyshot.platform.ipc_open_listener(sock)
+        for _ in 0..30u64 {
+            if ipc_fd != anyshot.platform.IPC_TAKEN { break }
+            if anyshot.platform.ipc_try_send(sock, fwd_payload) { return 0 }
+            std.time.sleep(std.time.millis(100))
+            ipc_fd = anyshot.platform.ipc_open_listener(sock)
+        }
+        if ipc_fd == anyshot.platform.IPC_TAKEN {
+            std.sys.Stdio.eprintln("anyshot: another copy is running but does not answer")
+            return 1
+        }
+        defer anyshot.platform.ipc_close_listener(ipc_fd, sock)
+
         let from_electron = !(std.sys.Fs.exists("${paths.settings_file}.electron") ?? false)
         let settings = anyshot.storage.load_settings(paths.settings_file)
         // The updater of the Electron version, and its autostart entry, start the app without
@@ -973,9 +1006,7 @@ pub fn main() -> u8 {
         let hist = anyshot.storage.HistoryStore.open(state.paths.history_dir)
         sync_history_list(mut state, hist)
 
-        let ipc_fd = anyshot.platform.ipc_open_listener(state.paths.ipc_socket)
         state.ipc_fd = ipc_fd
-        defer anyshot.platform.ipc_close_listener(ipc_fd, state.paths.ipc_socket)
 
         // Start native top-bar tray icon (StatusNotifierItem + DBusMenu on Linux/Omarchy).
         let icon_dir = std.sys.Env.var("ANYSHOT_HOME") ?? ""
@@ -1031,11 +1062,6 @@ pub fn main() -> u8 {
 
             if state.quit_app { break }
 
-            // Show corner-anchored Floating Preview right after quick capture; Edit opens floating Editor!
-            if state.pending_floating {
-                state.pending_floating = false
-                add_preview(mut state)
-            }
             if !state.previews.is_empty() && state.recording_kind == .None && !state.has_any_window_open() {
                 match run_floating_preview(mut state, mut hist) {
                     .IncomingCli(raw) => {
@@ -1070,6 +1096,7 @@ pub fn main() -> u8 {
             state.editor_image = ui.ImageId.none()
             state.floating_image = ui.ImageId.none()
             state.pin_image = ui.ImageId.none()
+            state.pin_image_dirty = true
             state.beautify_preset_images = []
             state.beautify_presets_uploaded = false
             state.custom_grad_image = ui.ImageId.none()
@@ -1207,6 +1234,7 @@ pub fn main() -> u8 {
                                 } else {
                                     anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
                                 }
+                                keep_open_edit(mut st, mut hist)
                                 load_file_into_state(mut st, p)
                                 st.show_history = false
                             }
@@ -1230,11 +1258,7 @@ pub fn main() -> u8 {
                                 let p = anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
                                 if (try std.sys.Fs.read(p)) is .Ok(raw) {
                                     if (try anyshot.engine.decode_image_bytes(raw.view_of())) is .Ok(frame) {
-                                        st.active_frame = .Some(move frame)
-                                        st.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
-                                        st.recompute_render()
-                                        st.capture_rect = .None
-                                        pin_current(mut st)
+                                        pin_picture(mut st, move frame, .None)
                                         st.show_history = false
                                         st.status_message = "Pinned capture from history"
                                     }
@@ -1341,8 +1365,9 @@ pub fn main() -> u8 {
                         runner.invalidate(.RecorderHud)
                     }
                 } else if state.recording_kind == .Gif {
-                    if !state.recording_paused && state.recording_gif_frames.len() < 240 && now_ns - last_gif_ns >= 100_000_000u64 {
-                        last_gif_ns = now_ns
+                    if !state.recording_paused && now_ns - last_gif_ns >= 100_000_000u64 {
+                        // Counted from when the last frame was due, or a late frame would shorten the GIF.
+                        last_gif_ns = if now_ns - last_gif_ns < 300_000_000u64 { last_gif_ns + 100_000_000u64 } else { now_ns }
                         if state.recording_area is .Some(area) {
                             if (try anyshot.platform.grab_live(area)) is .Ok(frame) { state.recording_gif_frames.push(move frame) }
                         }
@@ -1352,6 +1377,11 @@ pub fn main() -> u8 {
                             state.recording_elapsed_secs = secs
                         }
                         runner.invalidate(.RecorderHud)
+                        if state.recording_gif_frames.len() >= MAX_GIF_FRAMES {
+                            finalize_recording(mut state)
+                            anyshot.platform.send_notification("anyshot", "The GIF reached its limit of 24 seconds, so the recording stopped.")
+                            if !state.has_any_window_open() { runner.request_quit() }
+                        }
                     }
                 }
                 if state.show_floating && !state.show_editor {

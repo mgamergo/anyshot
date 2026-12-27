@@ -227,6 +227,7 @@ pub fn HistoryStore.record_capture(
 /// Prunes unheld entries beyond `limit`.
 pub fn HistoryStore.prune(mut s: HistoryStore, limit: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let keep: Vec<HistoryEntry> = []
+    let gone: Vec<str> = []
     for i in 0..s.entries.len() {
         let e = s.entries[i]
         if i < limit || is_held(s, e.id) {
@@ -241,11 +242,19 @@ pub fn HistoryStore.prune(mut s: HistoryStore, limit: u64) needs { std.sys.Fs } 
                 uploaded_url: e.uploaded_url.clone()
             })
         } else {
-            remove_entry_files(s.dir, e.id)
+            gone.push(e.id.clone())
         }
     }
-    s.entries = keep
-    persist_index(s)?
+    replace_entries(mut s, move keep)?
+    for id in gone { remove_entry_files(s.dir, id) }
+}
+
+/// The files of dropped entries go after this, so the saved list never names a missing picture.
+priv fn replace_entries(mut s: HistoryStore, move next: Vec<HistoryEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.mem.replace(mut s.entries, move next)
+    persist_index(s) catch {
+        e => { s.entries = move before; fail e }
+    }
 }
 
 /// Deletes an entry by id (and its image/thumbnail/project files).
@@ -256,7 +265,6 @@ pub fn HistoryStore.remove(mut s: HistoryStore, id: str) -> bool needs { std.sys
         let e = s.entries[i]
         if e.id == id {
             removed = true
-            remove_entry_files(s.dir, id)
         } else {
             keep.push(HistoryEntry {
                 id: e.id.clone()
@@ -271,8 +279,8 @@ pub fn HistoryStore.remove(mut s: HistoryStore, id: str) -> bool needs { std.sys
         }
     }
     if removed {
-        s.entries = keep
-        persist_index(s)?
+        replace_entries(mut s, move keep)?
+        remove_entry_files(s.dir, id)
     }
     removed
 }

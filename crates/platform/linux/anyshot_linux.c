@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -179,12 +180,28 @@ int32_t anyshot_os_ipc_send(const char *sock_path, const uint8_t *data, uint64_t
     return sent == len ? 1 : 0;
 }
 
-// Creates a non-blocking listening Unix socket at sock_path. Returns fd >= 0 or -1.
+// Held for as long as the process lives. The socket alone can't tell a running copy from one that crashed.
+static int g_ipc_lock = -1;
+
+// Creates a non-blocking listening Unix socket at sock_path. Returns fd >= 0, -2 when another copy
+// of the app is running, or -1.
 int32_t anyshot_os_ipc_listen(const char *sock_path) {
     if (!sock_path) return -1;
     struct sockaddr_un addr;
     char resolved[108];
     anyshot_fill_sun_path(&addr, sock_path, resolved, sizeof(resolved));
+    if (g_ipc_lock < 0) {
+        char lock[128];
+        snprintf(lock, sizeof(lock), "%s.lock", resolved);
+        int held = open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (held >= 0 && flock(held, LOCK_EX | LOCK_NB) != 0) {
+            int busy = errno == EWOULDBLOCK;
+            close(held);
+            held = -1;
+            if (busy) return -2;
+        }
+        g_ipc_lock = held;
+    }
     unlink(resolved);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;

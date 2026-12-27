@@ -397,7 +397,7 @@ int32_t anyshot_os_ipc_listen(const char *sock_path) {
         0,
         NULL
     );
-    if (first == INVALID_HANDLE_VALUE) return -1;
+    if (first == INVALID_HANDLE_VALUE) return -2;
     g_ipc_stop = 0;
     g_ipc_thread = CreateThread(NULL, 0, ipc_server_thread, (LPVOID)first, 0, NULL);
     if (!g_ipc_thread) {
@@ -808,6 +808,8 @@ int32_t anyshot_os_set_autostart(int32_t enabled) {
             DWORD bytes = (DWORD)((wcslen(val) + 1) * sizeof(wchar_t));
             if (RegSetValueExW(hKey, L"anyshot", 0, REG_SZ, (const BYTE *)val, bytes) == ERROR_SUCCESS) {
                 ok = 1;
+                // Task Manager's "disabled" mark would keep the entry from working.
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", L"anyshot");
             }
         }
     } else {

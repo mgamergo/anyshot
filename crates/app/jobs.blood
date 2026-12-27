@@ -282,11 +282,15 @@ priv fn byte_of_char(s: str, count: u64) -> u64 {
     at
 }
 
-/// Opens the pin window: over the place the capture came from, or in the middle of the screen.
 priv fn pin_current(mut s: AppState) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
-    s.show_pin = true
-    s.pin_image_dirty = true
     let .Some(rf) = s.rendered_frame else { return }
+    let picture = rf.clone_frame()
+    let from = s.capture_rect
+    pin_picture(mut s, move picture, from)
+}
+
+/// Opens the pin window: over the place the picture came from, or in the middle of the screen.
+priv fn pin_picture(mut s: AppState, move rf: anyshot.engine.RgbaFrame, from: Option<anyshot.core.Rect>) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
     let mon = anyshot.platform.focused_monitor()
     let vw = mon.logical_width()
     let vh = mon.logical_height()
@@ -299,12 +303,15 @@ priv fn pin_current(mut s: AppState) needs { std.sys.Env, std.sys.Process, anysh
     let corner = mon.origin()
     let x = corner.x + (vw - w) * 0.5
     let y = corner.y + (vh - h) * 0.5
-    if s.settings.capture.pin_placement == "original" && s.capture_rect is .Some(r) {
+    if s.settings.capture.pin_placement == "original" && from is .Some(r) {
         // A framed picture is larger than what it was taken of, so the middles are put together.
         x = r.x + (r.width - w) * 0.5
         y = r.y + (r.height - h) * 0.5
     }
     s.pin_rect = anyshot.core.Rect.new(x.round(), y.round(), w.round(), h.round())
+    s.pin_frame = .Some(move rf)
+    s.show_pin = true
+    s.pin_image_dirty = true
 }
 
 pub const PIN_MIN_W: f64 = 120.0

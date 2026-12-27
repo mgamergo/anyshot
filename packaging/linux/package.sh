@@ -58,7 +58,7 @@ Installed-Size: $(du -sk --exclude=DEBIAN "$deb" | cut -f1)
 Maintainer: anyshot contributors <mgamergo@users.noreply.github.com>
 Homepage: https://github.com/mgamergo/anyshot
 Depends: libc6 (>= $glibc), libwayland-client0, libxcb1, libxkbcommon0, libfreetype6, libharfbuzz0b, libfontconfig1, libdbus-1-3
-Recommends: mesa-vulkan-drivers, libpulse0, xdg-desktop-portal, tesseract-ocr, grim, wl-clipboard
+Recommends: mesa-vulkan-drivers, libpulse0, xdg-desktop-portal, curl, pkexec | policykit-1, tesseract-ocr, grim, wl-clipboard
 Description: Lean screenshots, annotation and screen recording
  Capture, annotate, pin, record and upload screenshots.
 CTRL

@@ -852,7 +852,10 @@ pub fn ipc_try_send(sock_path: str, payload: str) -> bool needs { NativeOs } {
     }
 }
 
-/// Opens a non-blocking single-instance Unix socket listener (returns fd >= 0 or -1).
+/// Another copy of the app holds the socket.
+pub const IPC_TAKEN: i32 = -2
+
+/// Opens a non-blocking single-instance Unix socket listener (returns fd >= 0, `IPC_TAKEN` or -1).
 pub fn ipc_open_listener(sock_path: str) -> i32 needs { NativeOs } {
     provide { std.mem.Arena } {
         let .Ok(cp) = try std.ffi.CStr.from_str(sock_path) else { return -1 }
