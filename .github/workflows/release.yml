@@ -85,6 +85,7 @@ jobs:
           command -v docker >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq docker.io; }
           sudo docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 bash -euc '
             packaging/linux/setup.sh
+            apt-get install -y -qq mesa-vulkan-drivers libvulkan1 >/dev/null
             blood pkg fetch
             BLOOD_CC=$PWD/packaging/linux/blood-cc.sh blood test --frozen
             packaging/linux/package.sh "$0"' "${{ needs.version.outputs.version }}"
