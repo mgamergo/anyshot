@@ -1,0 +1,331 @@
+/// Uploads and "ask where to save". Both wait on somebody else, so a second process of the app does
+/// them and reports to the running one.
+namespace anyshot
+
+priv const UPLOAD_JOB: str = "--upload-job="
+priv const SAVE_JOB: str = "--save-job="
+priv const TEST_UPLOAD: str = "test"
+
+/// Names of the upload keys in the system's keyring, in the order of `AppState.upload_keys`.
+pub const UPLOAD_KEYS: [str; 3] = ["httpAuthorization", "s3AccessKeyId", "s3SecretAccessKey"]
+
+priv fn jobs_dir(paths: anyshot.storage.AppPaths) -> str { std.path.join(paths.user_data, "jobs") }
+
+priv fn new_job_id() -> str needs { std.sys.Clock } { "${std.sys.Clock.wall().ns / 1_000_000}" }
+
+/// Removes what helpers left behind when they were stopped half-way.
+priv fn clear_jobs(paths: anyshot.storage.AppPaths) needs { std.sys.Fs } {
+    let dir = jobs_dir(paths)
+    let .Ok(left) = try std.sys.Fs.list(dir) else { return }
+    for i in 0..left.len() { let _ = try std.sys.Fs.remove(std.path.join(dir, left[i].name)) }
+}
+
+/// Where keys may be kept without a keyring, or empty when the user did not allow that.
+priv fn weak_secret_dir(s: anyshot.core.Settings, paths: anyshot.storage.AppPaths) -> str {
+    if s.uploads.allow_weak_secret_storage { paths.user_data.clone() } else { "" }
+}
+
+pub fn can_upload(s: anyshot.core.Settings) -> bool { s.uploads.provider == "http" || s.uploads.provider == "s3" }
+
+priv fn upload_file(s: anyshot.core.Settings, paths: anyshot.storage.AppPaths, file: str, name: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let weak = weak_secret_dir(s, paths)
+    if s.uploads.provider == "http" {
+        let auth = anyshot.platform.read_secret(UPLOAD_KEYS[0], weak) ?? ""
+        return match try anyshot.storage.upload_http_file(s.uploads.http, file, name, "image/png", auth) {
+            .Ok(url) => .Ok(url)
+            .Err(e) => .Err(e.text())
+        }
+    }
+    if s.uploads.provider != "s3" { return .Err("Choose where to upload in Settings, Uploads.") }
+    let id = anyshot.platform.read_secret(UPLOAD_KEYS[1], weak) ?? ""
+    let secret = anyshot.platform.read_secret(UPLOAD_KEYS[2], weak) ?? ""
+    if id.is_empty() || secret.is_empty() { return .Err("Add your S3 keys in Settings, Uploads.") }
+    let .Ok(bytes) = try std.sys.Fs.read(file) else { return .Err("The picture could not be read.") }
+    let (dt, _) = now_date_parts()
+    let utc = std.time.at_offset(std.sys.Clock.wall(), 0)
+    let stamp = "${utc.date.year}${two(utc.date.month.to_u64())}${two(utc.date.day.to_u64())}T${two(utc.time.hour.to_u64())}${two(utc.time.minute.to_u64())}${two(utc.time.second.to_u64())}Z"
+    match try anyshot.storage.upload_s3_file(s.uploads.s3, file, bytes.view_of(), name, "image/png", id, secret, stamp, dt) {
+        .Ok(url) => .Ok(url)
+        .Err(e) => .Err(e.text())
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The second process. Returns nothing when `arg` is not a job.
+pub fn run_job_helper(arg: str) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let upload = arg.starts_with(UPLOAD_JOB)
+    if !upload && !arg.starts_with(SAVE_JOB) { return .None }
+    let id: str = if upload { arg[UPLOAD_JOB.len()..].clone() } else { arg[SAVE_JOB.len()..].clone() }
+    if id.contains("/") || id.contains("\\") { return .Some(2) }
+    let paths = anyshot.storage.resolve_paths()
+    let settings = anyshot.storage.load_settings(paths.settings_file)
+    let report = if upload { do_upload(settings, paths, id) } else { do_save(paths, id) }
+    if report.is_empty() || anyshot.platform.ipc_try_send(paths.ipc_socket, report) { return .Some(0) }
+    // Nothing runs in the tray here, so nobody else can tell the user.
+    anyshot.platform.prepare_display()
+    if report.starts_with("uploaded:") { announce_upload(report[9..].clone()) }
+    if report.starts_with("saved:") { announce_save(settings, report[6..].clone()) }
+    if report.starts_with("job-failed:") { anyshot.platform.send_notification("anyshot", report[11..].clone()) }
+    .Some(0)
+}
+
+priv fn do_upload(s: anyshot.core.Settings, paths: anyshot.storage.AppPaths, id: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let file = std.path.join(jobs_dir(paths), "$id.png")
+    let trial = id == TEST_UPLOAD
+    let name = if trial { "anyshot-test-${new_job_id()}.png" } else { "anyshot-$id.png" }
+    let got = upload_file(s, paths, file, name)
+    let _ = try std.sys.Fs.remove(file)
+    match got {
+        .Ok(url) => if trial { "upload-test:Works: $url" } else { "uploaded:$url" }
+        .Err(why) => if trial { "upload-test:Failed: $why" } else { "job-failed:Upload failed. $why" }
+    }
+}
+
+/// Asks where to put the picture in the job's file and puts it there.
+priv fn do_save(paths: anyshot.storage.AppPaths, job: str) -> str needs { std.sys.Fs, anyshot.platform.NativeOs } {
+    let file = std.path.join(jobs_dir(paths), job)
+    let kept: Option<str> = try std.sys.Fs.read_text("$file.txt")
+    let .Some(note) = kept else { return "job-failed:The picture could not be saved." }
+    let _ = try std.sys.Fs.remove("$file.txt")
+    let lines = note.lines()
+    let dir = lines[0].clone()
+    let base = if lines.len() > 1 { lines[1].clone() } else { "anyshot" }
+    let ext = if lines.len() > 2 { lines[2].clone() } else { "png" }
+    let target: Option<str> = match anyshot.platform.ask_save_path(dir, "$base.$ext") {
+        .Path(p) => .Some(p)
+        .Cancelled => .None
+        .NoDialog => .Some(anyshot.storage.unique_output_path(dir, base, ext))
+    }
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read(file)
+    let _ = try std.sys.Fs.remove(file)
+    let .Some(path) = target else { return "" }
+    let .Some(data) = raw else { return "job-failed:The picture could not be saved." }
+    match try anyshot.storage.write_bytes_atomic(path, data.view_of()) {
+        .Ok(_) => "saved:$path"
+        .Err(_) => "job-failed:$path could not be written."
+    }
+}
+
+priv fn announce_upload(url: str) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    let copied = (try anyshot.platform.copy_text_to_clipboard(url)) is .Ok(_)
+    anyshot.platform.send_notification("Uploaded", if copied { "The link is on your clipboard." } else { url })
+}
+
+priv fn announce_save(s: anyshot.core.Settings, path: str) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    if s.output.copy_path_after_save || s.capture.quick_action == "save+copyPath" { let _ = try anyshot.platform.copy_text_to_clipboard(path) }
+    anyshot.platform.send_notification("anyshot", "Saved screenshot: $path")
+}
+
+/// Handles what `run_job_helper` reports. False when `raw` is something else.
+priv fn apply_job_report(mut s: AppState, raw: str) -> bool needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    let text = if raw.starts_with("uploaded:") {
+        announce_upload(raw[9..].clone())
+        "Link copied"
+    } else if raw.starts_with("saved:") {
+        announce_save(s.settings, raw[6..].clone())
+        "Saved: ${raw[6..].clone()}"
+    } else if raw.starts_with("job-failed:") {
+        let why: str = raw[11..].clone()
+        anyshot.platform.send_notification("anyshot", why)
+        why
+    } else if raw.starts_with("upload-test:") {
+        s.upload_note = raw[12..].clone()
+        return true
+    } else {
+        return false
+    }
+    s.status_message = text.clone()
+    for i in 0..s.previews.len() {
+        if s.previews[i].waiting {
+            s.previews[i].waiting = false
+            s.previews[i].status = if raw.starts_with("job-failed:") { "Failed" } else { text.clone() }
+        }
+    }
+    true
+}
+
+/// Uploads a PNG, after asking when the user wants to be asked.
+priv fn begin_upload(mut s: AppState, png: [u8]) needs { std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    let id = new_job_id()
+    if (try anyshot.storage.write_bytes_atomic(std.path.join(jobs_dir(s.paths), "$id.png"), png)) is .Err(_) {
+        s.status_message = "The upload could not start."
+        return
+    }
+    s.upload_job = id
+    if s.settings.uploads.confirm_before_upload { s.show_upload = true } else { start_upload(mut s) }
+}
+
+priv fn start_upload(mut s: AppState) needs { anyshot.platform.NativeOs } {
+    s.show_upload = false
+    let arg = "$UPLOAD_JOB${s.upload_job}"
+    s.status_message = if anyshot.platform.start_self(arg) { "Uploading..." } else { "The upload could not start." }
+}
+
+priv fn drop_upload(mut s: AppState) needs { std.sys.Fs } {
+    s.show_upload = false
+    let _ = try std.sys.Fs.remove(std.path.join(jobs_dir(s.paths), "${s.upload_job}.png"))
+}
+
+priv fn upload_rendered(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    let .Some(rf) = s.rendered_frame else { return }
+    let .Ok(png) = try anyshot.engine.encode_image_bytes(rf, .Png, 90) else { s.status_message = "The upload could not start."; return }
+    begin_upload(mut s, png.view_of())
+}
+
+priv fn upload_history_item(mut s: AppState, idx: u64) needs { std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    if idx >= s.history_entries.len() { return }
+    let .Ok(png) = try std.sys.Fs.read(anyshot.storage.entry_image_path(s.paths.history_dir, s.history_entries[idx].id)) else { return }
+    begin_upload(mut s, png.view_of())
+}
+
+/// Uploads one transparent pixel with the settings as they are now.
+priv fn test_upload(mut s: AppState) needs { std.sys.Fs, std.sys.Stdio, anyshot.platform.NativeOs } {
+    save_settings_if_dirty(mut s)
+    s.upload_note = ""
+    store_typed_keys(mut s)
+    if !s.upload_note.is_empty() { return }
+    let file = std.path.join(jobs_dir(s.paths), "$TEST_UPLOAD.png")
+    let ready = if (try anyshot.engine.encode_image_bytes(anyshot.engine.RgbaFrame.new(1, 1), .Png, 90)) is .Ok(png) {
+        (try anyshot.storage.write_bytes_atomic(file, png.view_of())) is .Ok(_)
+    } else {
+        false
+    }
+    s.upload_note = if ready && anyshot.platform.start_self("$UPLOAD_JOB$TEST_UPLOAD") { "Uploading a test image..." } else { "The test could not start." }
+}
+
+/// Hands an encoded picture to the save dialog.
+priv fn ask_where_to_save(mut s: AppState, data: [u8], dir: str, base: str, ext: str) needs { std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    let job = "${new_job_id()}.$ext"
+    let file = std.path.join(jobs_dir(s.paths), job)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let ready = (try anyshot.storage.write_bytes_atomic(file, data)) is .Ok(_) && (try anyshot.storage.write_text_atomic("$file.txt", "$dir\n$base\n$ext")) is .Ok(_)
+    s.status_message = if ready && anyshot.platform.start_self("$SAVE_JOB$job") { "Choose where to save" } else { "The save dialog could not open." }
+}
+
+/// Looks up which upload keys are stored.
+priv fn refresh_upload_keys(mut s: AppState) needs { anyshot.platform.NativeOs } {
+    let weak = weak_secret_dir(s.settings, s.paths)
+    let now: Vec<anyshot.platform.SecretState> = []
+    for i in 0..UPLOAD_KEYS.len() { now.push(anyshot.platform.secret_state(UPLOAD_KEYS[i], weak)) }
+    s.upload_keys = now
+}
+
+priv fn store_upload_key(mut s: AppState, ix: u64, value: str) needs { anyshot.platform.NativeOs } {
+    s.upload_note = anyshot.platform.store_secret(UPLOAD_KEYS[ix], value.trim(), weak_secret_dir(s.settings, s.paths)) ?? ""
+    if s.upload_note.is_empty() { s.upload_drafts[ix] = "" }
+    refresh_upload_keys(mut s)
+}
+
+priv fn store_typed_keys(mut s: AppState) needs { anyshot.platform.NativeOs } {
+    for i in 0..s.upload_drafts.len() {
+        if s.upload_drafts[i].is_empty() { continue }
+        let key = s.upload_drafts[i].clone()
+        store_upload_key(mut s, i, key)
+        if !s.upload_note.is_empty() { return }
+    }
+}
+
+/// Turns storage without a keyring on or off. Turning it off also removes the files.
+priv fn toggle_weak_secrets(mut s: AppState) needs { anyshot.platform.NativeOs } {
+    if s.settings.uploads.allow_weak_secret_storage {
+        for i in 0..UPLOAD_KEYS.len() {
+            if i < s.upload_keys.len() && s.upload_keys[i] == .File { let _ = anyshot.platform.store_secret(UPLOAD_KEYS[i], "", s.paths.user_data) }
+        }
+    }
+    s.settings.uploads.allow_weak_secret_storage = !s.settings.uploads.allow_weak_secret_storage
+    s.settings_dirty = true
+    refresh_upload_keys(mut s)
+}
+
+const BULLET: str = "•"
+
+/// What a key box shows instead of the key.
+pub fn masked(key: str) -> str {
+    let out = ""
+    for _c in key.chars() { out.push(BULLET) }
+    out
+}
+
+/// The key after an edit of its masked text. Which characters a deletion hit can't be seen behind
+/// the mask, so deleting starts over.
+pub fn unmask(old: str, typed: str) -> str {
+    let n: u64 = 0
+    for _c in old.chars() { n += 1 }
+    let rest = typed.clone()
+    let head: u64 = 0
+    while rest.starts_with(BULLET) { rest = rest[BULLET.len()..].clone(); head += 1 }
+    if rest.is_empty() { return if head >= n { old.clone() } else { "" } }
+    let tail: u64 = 0
+    while rest.ends_with(BULLET) { rest = rest[0..rest.len() - BULLET.len()].clone(); tail += 1 }
+    head = std.num.min(head, n)
+    tail = std.num.min(tail, n - head)
+    let from = byte_of_char(old, head)
+    let to = byte_of_char(old, n - tail)
+    "${old[0..from].clone()}$rest${old[to..].clone()}"
+}
+
+priv fn byte_of_char(s: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while seen < count && at < s.len() {
+        at += 1
+        while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+        seen += 1
+    }
+    at
+}
+
+/// Opens the pin window: over the place the capture came from, or in the middle of the screen.
+priv fn pin_current(mut s: AppState) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    s.show_pin = true
+    s.pin_image_dirty = true
+    let .Some(rf) = s.rendered_frame else { return }
+    let mon = anyshot.platform.focused_monitor()
+    let vw = mon.logical_width()
+    let vh = mon.logical_height()
+    let scale = if mon.scale > 0.0 { mon.scale } else { 1.0 }
+    let w = rf.width.to_f64() / scale
+    let h = rf.height.to_f64() / scale
+    let fit = (vw * 0.9 / w).min(vh * 0.9 / h).min(1.0)
+    w = (w * fit).max(PIN_MIN_W)
+    h = (h * fit).max(PIN_MIN_H)
+    let corner = mon.origin()
+    let x = corner.x + (vw - w) * 0.5
+    let y = corner.y + (vh - h) * 0.5
+    if s.settings.capture.pin_placement == "original" && s.capture_rect is .Some(r) {
+        // A framed picture is larger than what it was taken of, so the middles are put together.
+        x = r.x + (r.width - w) * 0.5
+        y = r.y + (r.height - h) * 0.5
+    }
+    s.pin_rect = anyshot.core.Rect.new(x.round(), y.round(), w.round(), h.round())
+}
+
+pub const PIN_MIN_W: f64 = 120.0
+pub const PIN_MIN_H: f64 = 80.0
+
+/// Asks before a capture goes to the user's server.
+priv fn draw_upload_question(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let root = v.style(ui.Style { bg: .Some(lk.window), color: .Some(lk.fg), pad: ui.Insets.all(18.0) })
+    v.col("up_root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseWindow(.Upload))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .StartUpload)
+        let ts = text_style(mut v, 15.0, FACE_TEXT_SEMIBOLD, lk.fg)
+        let ms = text_style(mut v, 13.0, FACE_TEXT, lk.muted)
+        v.text_box("up_t", "Upload this capture?", .Fill, .Hug, ts)
+        v.text_box("up_m", "Anyone with the link may be able to see it.", .Fill, .Hug, ms)
+        v.space()
+        v.row("up_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.space()
+            text_btn(mut v, "up_no", "Cancel", .Plain, lk, .CloseWindow(.Upload))
+            text_btn(mut v, "up_yes", "Upload", .Accent, lk, .StartUpload)
+        }
+    }
+}

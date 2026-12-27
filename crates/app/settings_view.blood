@@ -13,7 +13,6 @@ pub enum SettingsBool {
     AutoBeautifyLast
     AutoBeautifyScreen
     AutoBeautifyScroll
-    InstantCapture
     DoubleClickToCopy
     DimOutside
     HideInstructions
@@ -327,6 +326,25 @@ priv fn line_field(mut v: ui.View<Msg>, key: str, label: str, hint: str, value: 
     }
 }
 
+/// A key that goes to the system's keyring. The window never shows a stored one.
+priv fn line_secret(s: AppState, mut v: ui.View<Msg>, key: str, label: str, hint: str, ix: u64, lk: Look) {
+    let stored = ix < s.upload_keys.len() && s.upload_keys[ix] is .Keyring | .File
+    let draft = s.upload_drafts[ix]
+    if !draft.is_empty() { v.key(ui.KeyIn.Enter, ui.Mods {}, .SaveUploadKeys) }
+    line(mut v, key, label, hint, lk) { mut v =>
+        v.row("sec", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let st = field_style(mut v, lk, draft.is_empty())
+            let w: f32 = if !draft.is_empty() || stored { 176.0 } else { 260.0 }
+            v.field("fld", if stored { "Stored" } else { "Not set" }, masked(draft), ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, font: .Some(ui.Font.sized(13.0, FACE_TEXT)), style: st }, { move txt => .EditUploadKey(ix, move txt) })
+            if !draft.is_empty() {
+                text_btn(mut v, "keep", "Store", .Accent, lk, .SaveUploadKey(ix))
+            } else if stored {
+                text_btn(mut v, "drop", "Remove", .Plain, lk, .ForgetUploadKey(ix))
+            }
+        }
+    }
+}
+
 /// Number with − and + buttons, for settings without a natural slider range.
 priv fn line_number(mut v: ui.View<Msg>, key: str, label: str, hint: str, shown: str, value: u64, which: SettingsNum, lk: Look) {
     let (lo, hi, step) = num_range(which)
@@ -574,7 +592,6 @@ priv fn page_capture(s: AppState, mut v: ui.View<Msg>, lk: Look) {
             }
         }
     }
-    line_check(mut v, "c_inst", "Instant capture", "Freeze the screen as soon as capture starts", c.instant_capture, .InstantCapture, lk)
     line_check(mut v, "c_dbl", "Double-click the selection to copy", "", c.double_click_to_copy, .DoubleClickToCopy, lk)
     line_check(mut v, "c_dim", "Dim outside the selection", "", c.dim_outside, .DimOutside, lk)
     line_check(mut v, "c_hide", "Hide capture instructions", "", c.hide_instructions, .HideInstructions, lk)
@@ -678,19 +695,33 @@ priv fn page_uploads(s: AppState, mut v: ui.View<Msg>, lk: Look) {
     let u = s.settings.uploads
     line_select(s, mut v, "u_prov", "Upload to", "", .UploadProvider, lk)
     line_check(mut v, "u_cfm", "Confirm before uploading", "", u.confirm_before_upload, .UploadsConfirmBefore, lk)
-    line_check(mut v, "u_wk", "Allow fallback secret storage", "For Linux sessions without a keyring", u.allow_weak_secret_storage, .UploadsAllowWeakSecrets, lk)
+    let no_ring = u.allow_weak_secret_storage || s.upload_note.starts_with("The system keyring refused")
+    for i in 0..s.upload_keys.len() { if s.upload_keys[i] is .NoKeyring | .File { no_ring = true } }
+    if u.provider != "none" && no_ring {
+        line_check(mut v, "u_wk", "Store keys without a keyring", "For systems without a working keyring. The keys go to a file that only you can read, without encryption", u.allow_weak_secret_storage, .UploadsAllowWeakSecrets, lk)
+    }
     if u.provider == "http" {
         line_field(mut v, "uh_url", "Endpoint URL", "Receives a multipart POST", u.http.url, .HttpUrl, lk)
         line_field(mut v, "uh_fld", "File field name", "Usually file", u.http.file_field, .HttpFileField, lk)
         line_field(mut v, "uh_pth", "Link in the response", "Dotted JSON path, such as data.url", u.http.response_url_path, .HttpResponseUrlPath, lk)
+        line_secret(s, mut v, "uh_key", "Authorization header", "Optional, such as Bearer and your token", 0, lk)
     }
     if u.provider == "s3" {
         line_field(mut v, "us_ep", "Endpoint", "S3-compatible endpoint URL", u.s3.endpoint, .S3Endpoint, lk)
         line_field(mut v, "us_rg", "Region", "Such as auto or us-east-1", u.s3.r#region, .S3Region, lk)
         line_field(mut v, "us_bk", "Bucket", "", u.s3.bucket, .S3Bucket, lk)
+        line_secret(s, mut v, "us_id", "Access key ID", "", 1, lk)
+        line_secret(s, mut v, "us_key", "Secret access key", "", 2, lk)
         line_field(mut v, "us_pu", "Public URL base", "Start of the copied link. Empty uses the endpoint", u.s3.public_url_base, .S3PublicUrlBase, lk)
         line_field(mut v, "us_px", "Path prefix", "Supports {yyyy} and {MM}", u.s3.path_prefix, .S3PathPrefix, lk)
         line_check(mut v, "us_acl", "Public-read ACL", "Needed for AWS S3, Spaces, MinIO and B2, not for R2", u.s3.public_read, .S3PublicRead, lk)
+    }
+    if u.provider != "none" {
+        line(mut v, "u_test", "Test", "Uploads one transparent pixel", lk) { mut v => text_btn(mut v, "go", "Test upload", .Plain, lk, .TestUpload) }
+    }
+    if !s.upload_note.is_empty() {
+        let ns = v.style(ui.Style { font: ui.Font.sized(12.5, FACE_TEXT), color: .Some(lk.fg), pad: ui.Insets.xy(0.0, 10.0) })
+        v.text_box("u_note", s.upload_note, .Fill, .Hug, ns)
     }
 }
 

@@ -10,6 +10,7 @@ pub enum WinId {
     Ocr
     RecorderHud
     Pin
+    Upload
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -175,6 +176,16 @@ pub enum Msg {
     FloatingAutoDismiss
     CopyRendered
     SaveRendered
+    UploadRendered
+    UploadHistoryItem(u64)
+    /// The user answered yes to `show_upload`.
+    StartUpload
+    TestUpload
+    /// Text of the key box with this index in `UPLOAD_KEYS`, with the old part masked.
+    EditUploadKey(u64, str)
+    SaveUploadKey(u64)
+    SaveUploadKeys
+    ForgetUploadKey(u64)
     SetHistoryFilter(u64)
     SelectHistoryItem(u64)
     CopyHistoryItem(u64)
@@ -311,6 +322,17 @@ pub struct AppState {
     pub show_ocr: bool = false
     pub show_recorder_hud: bool = false
     pub show_pin: bool = false
+    /// Where the pin window opens, in desktop points.
+    pub pin_rect: anyshot.core.Rect = anyshot.core.Rect.new(0.0, 0.0, 480.0, 360.0)
+    /// Where on the desktop the current picture was taken, if it was.
+    pub capture_rect: Option<anyshot.core.Rect> = .None
+    pub show_upload: bool = false
+    pub upload_job: str = ""
+    pub upload_note: str = ""
+    pub upload_keys: Vec<anyshot.platform.SecretState> = []
+    pub upload_drafts: Vec<str> = ["", "", ""]
+    /// Captures whose preview is on screen, newest first.
+    pub previews: Vec<PreviewCard> = []
     pub editor_drag: EditorDrag = .None
     pub drag_cur: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
     pub drag_path: Vec<anyshot.core.Point> = []
@@ -343,7 +365,7 @@ pub struct AppState {
 }
 
 pub fn AppState.new(move settings: anyshot.core.Settings, move paths: anyshot.storage.AppPaths, move session_label: str) -> AppState {
-    let tool = anyshot.core.ToolId.parse(settings.tools.last_tool) ?? .Arrow
+    let tool: anyshot.core.ToolId = if settings.capture.remember_last_tool { anyshot.core.ToolId.parse(settings.tools.last_tool) ?? .Arrow } else { .Arrow }
     let ls = anyshot.core.LineStyle.parse(settings.tools.line_style) ?? .Solid
     let fm = anyshot.core.FillMode.parse(settings.tools.fill) ?? .Stroke
     let cm = anyshot.core.CensorMode.parse(settings.tools.censor_mode) ?? .Pixelate
@@ -364,7 +386,7 @@ pub fn AppState.new(move settings: anyshot.core.Settings, move paths: anyshot.st
 }
 
 pub fn AppState.has_any_window_open(s: AppState) -> bool {
-    s.show_editor || s.show_floating || s.show_history || s.show_settings || s.show_ocr || s.show_recorder_hud || s.show_pin
+    s.show_editor || s.show_floating || s.show_history || s.show_settings || s.show_ocr || s.show_recorder_hud || s.show_pin || s.show_upload
 }
 
 /// "system" follows the dark look: the port has no desktop colour-scheme signal yet.
@@ -725,6 +747,7 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
                 .Ocr => s.show_ocr = false
                 .RecorderHud => s.show_recorder_hud = false
                 .Pin => s.show_pin = false
+                .Upload => s.show_upload = false
             }
             if !s.has_any_window_open() && s.pending_capture is .None {
                 cmds.quit()
@@ -738,6 +761,7 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
             .Ocr => s.show_ocr = true
             .RecorderHud => s.show_recorder_hud = true
             .Pin => { s.show_pin = true; s.pin_image_dirty = true }
+            .Upload => s.show_upload = true
         }
         .FloatingAutoDismiss => {
             s.show_floating = false
@@ -1203,7 +1227,6 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
                 .AutoBeautifyLast => s.settings.capture.auto_beautify_last = !s.settings.capture.auto_beautify_last
                 .AutoBeautifyScreen => s.settings.capture.auto_beautify_screen = !s.settings.capture.auto_beautify_screen
                 .AutoBeautifyScroll => s.settings.capture.auto_beautify_scroll = !s.settings.capture.auto_beautify_scroll
-                .InstantCapture => s.settings.capture.instant_capture = !s.settings.capture.instant_capture
                 .DoubleClickToCopy => s.settings.capture.double_click_to_copy = !s.settings.capture.double_click_to_copy
                 .DimOutside => s.settings.capture.dim_outside = !s.settings.capture.dim_outside
                 .HideInstructions => s.settings.capture.hide_instructions = !s.settings.capture.hide_instructions
@@ -1329,6 +1352,7 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
             s.settings.tools.reset_enabled_tools()
             s.settings_dirty = true
         }
+        .EditUploadKey(ix, typed) => s.upload_drafts[ix] = unmask(s.upload_drafts[ix], typed)
         .RequestNewCapture(mode) => {
             s.pending_capture = .Some(mode)
             cmds.quit()

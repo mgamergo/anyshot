@@ -134,6 +134,11 @@ priv fn save_rendered_to_disk(mut s: AppState, mut hist: anyshot.storage.History
     let out_dir = if s.settings.output.save_dir.is_empty() { s.paths.default_save_dir.clone() } else { s.settings.output.save_dir.clone() }
     let (dt, secs) = now_date_parts()
     let base = anyshot.core.expand_template(s.settings.output.filename_template, dt, secs)
+    if s.settings.output.save_action == "ask" {
+        record_current_to_history(mut s, mut hist, "save", secs * 1000)
+        ask_where_to_save(mut s, encoded.view_of(), out_dir, base, fmt.ext())
+        return .None
+    }
     let target = anyshot.storage.unique_output_path(out_dir, base, fmt.ext())
     anyshot.storage.write_bytes_atomic(target, encoded.view_of()) catch {
         e => { s.status_message = "Save failed: $e"; return .None }
@@ -174,13 +179,98 @@ priv fn run_ocr_on_rendered(mut s: AppState)
     }
     match try anyshot.platform.recognize_ocr_file(tmp_png) {
         .Ok(txt) => {
+            let action = s.settings.capture.ocr_action.clone()
             s.ocr_text = txt
-            s.show_ocr = true
-            let _ = try anyshot.platform.copy_text_to_clipboard(s.ocr_text)
-            anyshot.platform.send_notification("anyshot OCR", "Recognized text copied to clipboard")
-            s.status_message = "OCR complete (copied to clipboard)"
+            s.show_ocr = action != "copy"
+            s.status_message = if s.ocr_text.is_empty() { "No text found" } else { "Text read" }
+            if action != "window" && !s.ocr_text.is_empty() {
+                s.status_message = match try anyshot.platform.copy_text_to_clipboard(s.ocr_text) {
+                    .Ok(_) => "Text copied"
+                    .Err(e) => "Copy failed: ${e.text()}"
+                }
+            }
+            if action == "copy" { anyshot.platform.send_notification("anyshot", s.status_message) }
         }
-        .Err(e) => s.status_message = "OCR: $e"
+        .Err(e) => {
+            s.status_message = "Text recognition failed. ${e.text()}"
+            anyshot.platform.send_notification("anyshot", s.status_message)
+        }
+    }
+}
+
+/// Does with the current picture what the user chose, or what the quick action says.
+priv fn finish_capture(mut state: AppState, mut hist: anyshot.storage.HistoryStore, finish: OverlayFinish)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    if finish == .Edit {
+        state.show_editor = true
+        state.show_floating = false
+        state.status_message = "Editing capture — drag on image to annotate"
+        return
+    }
+    let copied = true
+    if finish is .Copy | .CopySave { copied = copy_rendered_now(mut state) }
+    let copy_note = state.status_message.clone()
+    if finish is .Save | .CopySave {
+        // It also adds the capture to the history.
+        let saved = save_rendered_to_disk(mut state, mut hist)
+        if finish == .Save && saved is .Some(path) && (state.settings.capture.quick_action == "save+copyPath" || state.settings.output.copy_path_after_save) {
+            let _ = try anyshot.platform.copy_text_to_clipboard(path)
+        }
+    } else {
+        let (_, secs) = now_date_parts()
+        record_current_to_history(mut state, mut hist, "area", secs * 1000)
+    }
+    match finish {
+        .Ocr => { run_ocr_on_rendered(mut state); return }
+        .Pin => { pin_current(mut state); state.status_message = "Pinned capture"; return }
+        .Upload => { upload_rendered(mut state); return }
+        .Keep => state.status_message = ""
+        _ => {}
+    }
+    let cap = state.settings.capture
+    // The preview says it too, and a Windows notification would cover the preview.
+    if !copied || (finish == .Copy && !(cap.show_thumbnail && !cap.open_editor_after_quick)) { anyshot.platform.send_notification("anyshot", copy_note) }
+    if cap.open_editor_after_quick {
+        state.show_editor = true
+    } else if cap.show_thumbnail {
+        state.pending_floating = true
+    }
+}
+
+/// Takes the whole screen and runs the quick action on it.
+priv fn capture_screen(mut state: AppState, mut hist: anyshot.storage.HistoryStore)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let grabbed = match try anyshot.platform.grab_focused_monitor() {
+        .Ok(g) => g
+        .Err(e) => {
+            if !e.text().is_empty() { anyshot.platform.send_notification("Could not take a screenshot", e.text()) }
+            return
+        }
+    }
+    let (monitor, frame) = move grabbed
+    let cap = state.settings.capture
+    let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_screen, state.settings)
+    let all = anyshot.core.Rect.new(0.0, 0.0, monitor.logical_width(), monitor.logical_height())
+    // "Capture last area" means the last area that was selected.
+    let area = state.last_selection
+    apply_overlay_outcome(mut state, mut hist, .Image { finish: default_finish_for_mode(.Screen, cap.quick_action), frame, doc, monitor, selection_local: all })
+    state.last_selection = area
+}
+
+priv fn act_on_preview(mut state: AppState, asked: FloatingOutcome)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, anyshot.platform.NativeOs, anyshot.engine.TextOs }
+{
+    match asked {
+        .Edit => {
+            state.show_editor = true
+            state.editor_image_dirty = true
+        }
+        .Pin => pin_current(mut state)
+        .Ocr => run_ocr_on_rendered(mut state)
+        .Upload => upload_rendered(mut state)
+        .IncomingCli(_) | .Dismissed => {}
     }
 }
 
@@ -193,68 +283,14 @@ priv fn apply_overlay_outcome(
         .Cancelled => {
             state.status_message = "Capture cancelled"
         }
-        .Copy { frame, doc, selection_local, .. } => {
+        .Image { finish, frame, doc, monitor, selection_local } => {
             state.last_selection = .Some(selection_local)
+            let corner = monitor.origin()
+            state.capture_rect = .Some(anyshot.core.Rect.new(corner.x + selection_local.x, corner.y + selection_local.y, selection_local.width, selection_local.height))
             state.active_frame = .Some(move frame)
             state.store = anyshot.engine.DocStore.new(move doc)
             state.recompute_render()
-            let qa = state.settings.capture.quick_action.clone()
-            let copied = copy_rendered_now(mut state)
-            if qa == "copy+save" {
-                let _ = save_rendered_to_disk(mut state, mut hist)
-            } else {
-                let (_, secs) = now_date_parts()
-                record_current_to_history(mut state, mut hist, "area", secs * 1000)
-                // The preview says it too, and a Windows notification would cover the preview.
-                let preview = state.settings.capture.show_thumbnail && !state.settings.capture.open_editor_after_quick
-                if !copied || !preview { anyshot.platform.send_notification("anyshot", state.status_message) }
-            }
-            if state.settings.capture.open_editor_after_quick {
-                state.show_editor = true
-            } else if state.settings.capture.show_thumbnail {
-                state.pending_floating = true
-            }
-        }
-        .Save { frame, doc, selection_local, .. } => {
-            state.last_selection = .Some(selection_local)
-            state.active_frame = .Some(move frame)
-            state.store = anyshot.engine.DocStore.new(move doc)
-            state.recompute_render()
-            let saved_opt = save_rendered_to_disk(mut state, mut hist)
-            if state.settings.capture.quick_action == "save+copyPath" || state.settings.output.copy_path_after_save {
-                if saved_opt is .Some(path) {
-                    let _ = try anyshot.platform.copy_text_to_clipboard(path)
-                }
-            }
-            if state.settings.capture.open_editor_after_quick {
-                state.show_editor = true
-            } else if state.settings.capture.show_thumbnail {
-                state.pending_floating = true
-            }
-        }
-        .Edit { frame, doc, selection_local, .. } => {
-            state.last_selection = .Some(selection_local)
-            state.active_frame = .Some(move frame)
-            state.store = anyshot.engine.DocStore.new(move doc)
-            state.recompute_render()
-            state.show_editor = true
-            state.show_floating = false
-            state.status_message = "Editing capture — drag on image to annotate"
-        }
-        .Ocr { frame, doc, selection_local, .. } => {
-            state.last_selection = .Some(selection_local)
-            state.active_frame = .Some(move frame)
-            state.store = anyshot.engine.DocStore.new(move doc)
-            state.recompute_render()
-            run_ocr_on_rendered(mut state)
-        }
-        .Pin { frame, doc, selection_local, .. } => {
-            state.last_selection = .Some(selection_local)
-            state.active_frame = .Some(move frame)
-            state.store = anyshot.engine.DocStore.new(move doc)
-            state.recompute_render()
-            state.show_pin = true
-            state.status_message = "Pinned capture"
+            finish_capture(mut state, mut hist, finish)
         }
         .RecordMp4 { monitor, selection_local } => {
             state.last_selection = .Some(selection_local)
@@ -350,11 +386,7 @@ priv fn scroll_and_deliver(
         .Image(frame) => {
             let cap = state.settings.capture
             let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_scroll, state.settings)
-            let outcome: OverlayOutcome = if default_finish_for_mode(.Area, cap.quick_action) == .Save {
-                .Save { frame, doc, monitor, selection_local: sel }
-            } else {
-                .Copy { frame, doc, monitor, selection_local: sel }
-            }
+            let outcome: OverlayOutcome = .Image { finish: default_finish_for_mode(.Area, cap.quick_action), frame, doc, monitor, selection_local: sel }
             apply_overlay_outcome(mut state, mut hist, move outcome)
         }
     }
@@ -696,11 +728,7 @@ priv fn capture_last_area(mut state: AppState, mut hist: anyshot.storage.History
     let cropped = anyshot.engine.crop_frame(frame, map.rect_to_image(sel))
     let cap = state.settings.capture
     let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_last, state.settings)
-    let outcome: OverlayOutcome = if default_finish_for_mode(.Area, cap.quick_action) == .Save {
-        .Save { frame: cropped, doc, monitor, selection_local: sel }
-    } else {
-        .Copy { frame: cropped, doc, monitor, selection_local: sel }
-    }
+    let outcome: OverlayOutcome = .Image { finish: default_finish_for_mode(.Area, cap.quick_action), frame: cropped, doc, monitor, selection_local: sel }
     apply_overlay_outcome(mut state, mut hist, move outcome)
 }
 
@@ -777,6 +805,7 @@ priv fn run_command_text(mut state: AppState, mut hist: anyshot.storage.HistoryS
         apply_update_report(mut state, raw[7..].clone())
         return
     }
+    if apply_job_report(mut state, raw) { return }
     let parts = raw.lines()
     let incoming = anyshot.core.parse_cli(parts.view_of(), .None)
     apply_cli_commands(mut state, mut hist, incoming.view_of())
@@ -821,22 +850,7 @@ priv fn apply_cli_commands(
             .RecordArea => state.pending_capture = .Some(.RecordMp4)
             .RecordGif => state.pending_capture = .Some(.RecordGif)
             .ScrollCapture => state.pending_capture = .Some(.Scroll)
-            .CaptureScreen => {
-                if (try anyshot.platform.grab_focused_monitor()) is .Ok((_, frame)) {
-                    state.active_frame = .Some(move frame)
-                    state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
-                    state.recompute_render()
-                    let _ = copy_rendered_now(mut state)
-                    let (_, secs) = now_date_parts()
-                    record_current_to_history(mut state, mut hist, "screen", secs * 1000)
-                    anyshot.platform.send_notification("anyshot", state.status_message)
-                    if state.settings.capture.show_thumbnail {
-                        state.pending_floating = true
-                    } else if state.settings.capture.open_editor_after_quick {
-                        state.show_editor = true
-                    }
-                }
-            }
+            .CaptureScreen => state.pending_capture = .Some(.Screen)
             .Settings => state.show_settings = true
             .CheckForUpdates => {
                 state.settings_tab = .About
@@ -864,7 +878,8 @@ priv fn apply_cli_commands(
                         state.active_frame = .Some(move frame)
                         state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
                         state.recompute_render()
-                        state.show_pin = true
+                        state.capture_rect = .None
+                        pin_current(mut state)
                     }
                 }
             }
@@ -882,6 +897,7 @@ pub fn main() -> u8 {
         if args.len() == 1 && (args[0] == CHECK_RELEASE || args[0] == INSTALL_RELEASE) {
             return run_update_helper(args[0])
         }
+        if args.len() == 1 && run_job_helper(args[0]) is .Some(code) { return code }
         let cmds = anyshot.core.parse_cli(args.view_of(), .None)
         for i in 0..cmds.len() {
             let c = cmds[i]
@@ -933,6 +949,7 @@ pub fn main() -> u8 {
         let sess = anyshot.platform.detect_session()
         let sess_lbl = session_name(sess)
         let state = AppState.new(move settings, move paths, move sess_lbl)
+        clear_jobs(state.paths)
         let hist = anyshot.storage.HistoryStore.open(state.paths.history_dir)
         sync_history_list(mut state, hist)
 
@@ -979,8 +996,15 @@ pub fn main() -> u8 {
 
             if state.pending_capture is .Some(ov_mode) {
                 state.pending_capture = .None
-                let outcome = run_capture_overlay(ov_mode, state.settings, state.last_selection)
-                apply_overlay_outcome(mut state, mut hist, move outcome)
+                if state.settings.capture.delay_seconds > 0 {
+                    std.time.sleep(std.time.seconds(state.settings.capture.delay_seconds.to_i64()))
+                }
+                if ov_mode == .Screen {
+                    capture_screen(mut state, mut hist)
+                } else {
+                    let outcome = run_capture_overlay(ov_mode, state.settings, state.last_selection)
+                    apply_overlay_outcome(mut state, mut hist, move outcome)
+                }
                 // Shortcuts pressed while the overlay was up would start a second capture now.
                 while anyshot.platform.tray_poll_actions() is .Some(_) {}
             }
@@ -988,24 +1012,19 @@ pub fn main() -> u8 {
             if state.quit_app { break }
 
             // Show corner-anchored Floating Preview right after quick capture; Edit opens floating Editor!
-            if state.pending_floating && !state.has_any_window_open() {
+            if state.pending_floating {
                 state.pending_floating = false
+                add_preview(mut state)
+            }
+            if !state.previews.is_empty() && state.recording_kind == .None && !state.has_any_window_open() {
                 match run_floating_preview(mut state, mut hist) {
-                    .Edit => {
-                        state.show_editor = true
-                        state.editor_image_dirty = true
-                    }
-                    .Pin => {
-                        state.show_pin = true
-                        state.pin_image_dirty = true
-                    }
-                    .Ocr => run_ocr_on_rendered(mut state)
                     .IncomingCli(raw) => {
                         run_command_text(mut state, mut hist, raw)
                         continue
                     }
-                    .Dismissed => {}
+                    other => act_on_preview(mut state, other)
                 }
+                if !state.has_any_window_open() && !state.previews.is_empty() { continue }
             }
 
             if state.quit_app { break }
@@ -1047,6 +1066,9 @@ pub fn main() -> u8 {
             state.history_thumbs_dirty = true
             state.mark_images_dirty()
 
+            if state.show_editor && !state.settings.capture.remember_last_tool { state.active_tool = .Arrow }
+            if state.show_settings && state.settings_tab == .Uploads { refresh_upload_keys(mut state) }
+
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
             bind_runner_fonts(mut runner)
@@ -1072,6 +1094,10 @@ pub fn main() -> u8 {
             let float_start_ns = std.sys.Clock.now()
 
             let opened = false
+            let pin_placed = false
+            // Holds the preview window while it is open.
+            let panels: Vec<PreviewPanel> = []
+            defer { for i in 0..panels.len() { panels[i].sh.close() } }
             let turns: u64 = 0
             while runner.next(
                 mut state,
@@ -1092,6 +1118,27 @@ pub fn main() -> u8 {
                             }
                         }
                         .TriggerOcr => run_ocr_on_rendered(mut st)
+                        .OpenWindow(.Pin) => pin_current(mut st)
+                        .UploadRendered => upload_rendered(mut st)
+                        .UploadHistoryItem(idx) => upload_history_item(mut st, idx)
+                        .StartUpload => {
+                            start_upload(mut st)
+                            if !st.has_any_window_open() { ui_cmds.quit() }
+                        }
+                        .CloseWindow(.Upload) => {
+                            drop_upload(mut st)
+                            for i in 0..st.previews.len() { if st.previews[i].waiting { st.previews[i].waiting = false; st.previews[i].status = "" } }
+                            if !st.has_any_window_open() { ui_cmds.quit() }
+                        }
+                        .TestUpload => test_upload(mut st)
+                        .SaveUploadKey(ix) => { let key = st.upload_drafts[ix].clone(); store_upload_key(mut st, ix, key) }
+                        .SaveUploadKeys => store_typed_keys(mut st)
+                        .ForgetUploadKey(ix) => store_upload_key(mut st, ix, "")
+                        .SetBool(.UploadsAllowWeakSecrets) => toggle_weak_secrets(mut st)
+                        .SelectSettingsTab(.Uploads) => {
+                            st.settings_tab = .Uploads
+                            refresh_upload_keys(mut st)
+                        }
                         .CopyRendered => { let _ = copy_rendered_now(mut st) }
                         .CopyOcrText => {
                             match try anyshot.platform.copy_text_to_clipboard(st.ocr_text) {
@@ -1165,8 +1212,8 @@ pub fn main() -> u8 {
                                         st.active_frame = .Some(move frame)
                                         st.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
                                         st.recompute_render()
-                                        st.show_pin = true
-                                        st.pin_image_dirty = true
+                                        st.capture_rect = .None
+                                        pin_current(mut st)
                                         st.show_history = false
                                         st.status_message = "Pinned capture from history"
                                     }
@@ -1213,6 +1260,29 @@ pub fn main() -> u8 {
                     if turns > 20 && !opened { break }
                 }
                 sync_window_images(mut state, mut runner)
+                if opened && state.recording_kind == .None && (!state.previews.is_empty() || !panels.is_empty()) {
+                    runner.set_idle_wait_ms(40u64)
+                    if panels.is_empty() && open_preview_panel(state) is .Some(p) { panels.push(p) }
+                    if panels.is_empty() { state.previews = [] }
+                    let step: PreviewStep = if panels.is_empty() { .Stale } else { step_preview_panel(mut state, mut hist, mut panels[0], 0u64) }
+                    if !(step is .Waiting) {
+                        for i in 0..panels.len() { panels[i].sh.close() }
+                        panels.clear()
+                        runner.set_idle_wait_ms(if std.os.target() is .Windows { 120u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+                    }
+                    if step is .Done(out) { act_on_preview(mut state, out) }
+                }
+                if !state.show_pin {
+                    pin_placed = false
+                } else if !pin_placed && runner.is_open(.Pin) {
+                    pin_placed = true
+                    let r = state.pin_rect
+                    if anyshot.platform.places_panels() {
+                        let _ = runner.with_window(.Pin, { mut w => let _ = w.set_panel_origin(r.x.to_f32(), r.y.to_f32()) })
+                    } else {
+                        anyshot.platform.place_floating("anyshot-pin", "Anyshot Pin", r.x.to_i64(), r.y.to_i64(), r.width.to_u64(), r.height.to_u64())
+                    }
+                }
                 if state.settings_dirty {
                     let _ = anyshot.platform.set_autostart(state.settings.general.launch_at_login)
                 }

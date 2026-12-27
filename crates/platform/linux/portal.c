@@ -344,7 +344,7 @@ static char screenshot_permission(Portal *p) {
     return answer;
 }
 
-static int decode_file_uri(const char *uri, char *out, size_t cap) {
+int portal_decode_uri(const char *uri, char *out, size_t cap) {
     if (strncmp(uri, "file:///", 8) != 0) return 0;
     size_t n = 0;
     for (const char *p = uri + 7; *p; p++) {
@@ -376,7 +376,7 @@ static int take_screenshot(Portal *p, const char *parent, char *path, size_t cap
     if (!r) return status;
     const char *uri = NULL;
     if (portal_result(r, "uri", &v) && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_STRING) dbus_message_iter_get_basic(&v, &uri);
-    status = uri && decode_file_uri(uri, path, cap) ? PORTAL_OK : PORTAL_FAILED;
+    status = uri && portal_decode_uri(uri, path, cap) ? PORTAL_OK : PORTAL_FAILED;
     dbus_message_unref(r);
     return status;
 }

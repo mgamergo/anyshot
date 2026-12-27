@@ -6,6 +6,8 @@ namespace anyshot
 @derive(Copy, Eq, Show)
 pub enum OverlayMode {
     Area
+    /// The whole screen at once, without the overlay.
+    Screen
     Ocr
     RecordMp4
     RecordGif
@@ -18,9 +20,13 @@ pub enum OverlayFinish {
     Cancelled
     Copy
     Save
+    CopySave
+    /// Only the preview and history.
+    Keep
     Edit
     Ocr
     Pin
+    Upload
     RecordMp4
     RecordGif
     Scroll
@@ -62,31 +68,9 @@ pub enum OverlayMsg {
 
 pub enum OverlayOutcome {
     Cancelled
-    Copy {
-        pub frame: anyshot.engine.RgbaFrame
-        pub doc: anyshot.engine.Doc
-        pub monitor: anyshot.platform.MonitorInfo
-        pub selection_local: anyshot.core.Rect
-    }
-    Save {
-        pub frame: anyshot.engine.RgbaFrame
-        pub doc: anyshot.engine.Doc
-        pub monitor: anyshot.platform.MonitorInfo
-        pub selection_local: anyshot.core.Rect
-    }
-    Edit {
-        pub frame: anyshot.engine.RgbaFrame
-        pub doc: anyshot.engine.Doc
-        pub monitor: anyshot.platform.MonitorInfo
-        pub selection_local: anyshot.core.Rect
-    }
-    Ocr {
-        pub frame: anyshot.engine.RgbaFrame
-        pub doc: anyshot.engine.Doc
-        pub monitor: anyshot.platform.MonitorInfo
-        pub selection_local: anyshot.core.Rect
-    }
-    Pin {
+    Image {
+        /// What to do with the picture.
+        pub finish: OverlayFinish
         pub frame: anyshot.engine.RgbaFrame
         pub doc: anyshot.engine.Doc
         pub monitor: anyshot.platform.MonitorInfo
@@ -131,6 +115,7 @@ pub struct OverlayState {
     pub dim_outside: bool = true
     pub double_click_to_copy: bool = true
     pub instant_preview: bool = false
+    pub can_upload: bool = false
     pub hide_instructions: bool = false
     pub look: Look
     pub enabled_tools: anyshot.core.ToolSettings
@@ -178,6 +163,7 @@ pub fn OverlayState.new(
         dim_outside: settings.capture.dim_outside
         double_click_to_copy: settings.capture.double_click_to_copy
         instant_preview: settings.capture.instant_preview
+        can_upload: can_upload(settings)
         hide_instructions: settings.capture.hide_instructions
         look: Look.of(theme_of(settings), settings.general.accent)
         enabled_tools: tools
@@ -235,12 +221,11 @@ pub fn default_finish_for_mode(mode: OverlayMode, quick_action: str) -> OverlayF
         .RecordMp4 => .RecordMp4
         .RecordGif => .RecordGif
         .Scroll => .Scroll
-        .Area => {
-            if quick_action == "save" || quick_action == "save+copyPath" {
-                .Save
-            } else {
-                .Copy
-            }
+        .Area | .Screen => match quick_action {
+            "save" | "save+copyPath" => .Save
+            "copy+save" => .CopySave
+            "none" => .Keep
+            _ => .Copy
         }
     }
 }
@@ -596,6 +581,7 @@ pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_act
             } else {
                 v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .Finish(.Edit))
                 v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .Finish(.Pin))
+                if s.can_upload { v.key(ui.KeyIn.Char { ch: 'u' }, ui.Mods {}, .Finish(.Upload)) }
                 v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .SelectTool(.Select))
                 v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .SelectTool(.Arrow))
                 v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .SelectTool(.Rect))
@@ -689,7 +675,7 @@ pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_act
                 })
                 v.row("ov_hint_pill", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pill }) { mut v =>
                     let hint = match s.mode {
-                        .Area => "Drag to select, or click a window"
+                        .Area | .Screen => "Drag to select, or click a window"
                         .Ocr => "Drag over the text to copy"
                         .RecordMp4 => "Drag over the area to record"
                         .RecordGif => "Drag over the area to record as a GIF"
@@ -779,7 +765,7 @@ pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_act
                             if options { draw_overlay_options(s, mut v, lk) }
                         }
                     }
-                    draw_overlay_actions(mut v, mut tip, sel, x, y, bar_w.to_f32(), bar_h.to_f32(), vw, vh, lk)
+                    draw_overlay_actions(mut v, mut tip, sel, x, y, bar_w.to_f32(), bar_h.to_f32(), vw, vh, s.can_upload, lk)
                 }
             }
         }
@@ -804,9 +790,10 @@ priv fn bar_spot(sel: anyshot.core.Rect, w: f64, h: f64, vw: f64, vh: f64) -> (f
 /// Vertical bar of what to do with the capture, on whichever side of the selection has room.
 priv fn draw_overlay_actions(
     mut v: ui.View<OverlayMsg>, mut tip: Option<OvTip>, sel: anyshot.core.Rect,
-    tools_x: f32, tools_y: f32, tools_w: f32, tools_h: f32, vw: f32, vh: f32, lk: Look,
+    tools_x: f32, tools_y: f32, tools_w: f32, tools_h: f32, vw: f32, vh: f32, uploads: bool, lk: Look,
 ) {
-    let h: f32 = 11.0 * 34.0 + 2.0 * 11.0 + 8.0
+    let extra: f32 = if uploads { 34.0 } else { 0.0 }
+    let h: f32 = 11.0 * 34.0 + 2.0 * 11.0 + 8.0 + extra
     let right = (sel.x + sel.width).to_f32() + 10.0
     let left = sel.x.to_f32() - 52.0
     let x = if right + 42.0 <= vw - 8.0 { right } else if left >= 8.0 { left } else { vw - 56.0 }
@@ -832,6 +819,8 @@ priv fn draw_overlay_actions(
             ov_btn(mut v, mut tip, "oa_edit", "Open in the editor (E)", .Edit, false, x, by + 68.0, true, lk, .Finish(.Edit))
             ov_btn(mut v, mut tip, "oa_ocr", "Copy text", .Ocr, false, x, by + 102.0, true, lk, .Finish(.Ocr))
             ov_btn(mut v, mut tip, "oa_pin", "Pin to the screen (F)", .Pin, false, x, by + 136.0, true, lk, .Finish(.Pin))
+            if uploads { ov_btn(mut v, mut tip, "oa_up", "Upload (U)", .Upload, false, x, by + 170.0, true, lk, .Finish(.Upload)) }
+            by += extra
             v_sep(mut v, "ov_sep2", lk)
             ov_btn(mut v, mut tip, "oa_mp4", "Record video", .Record, false, x, by + 181.0, true, lk, .Finish(.RecordMp4))
             ov_btn(mut v, mut tip, "oa_gif", "Record GIF", .Gif, false, x, by + 215.0, true, lk, .Finish(.RecordGif))
@@ -964,14 +953,9 @@ pub fn run_capture_overlay(
     let mon_out = state.monitor.clone_info()
 
     match state.finished {
-        .Copy => .Copy { frame: cropped, doc, monitor: mon_out, selection_local: sel }
-        .Save => .Save { frame: cropped, doc, monitor: mon_out, selection_local: sel }
-        .Edit => .Edit { frame: cropped, doc, monitor: mon_out, selection_local: sel }
-        .Ocr => .Ocr { frame: cropped, doc, monitor: mon_out, selection_local: sel }
-        .Pin => .Pin { frame: cropped, doc, monitor: mon_out, selection_local: sel }
         .RecordMp4 => .RecordMp4 { monitor: mon_out, selection_local: sel }
         .RecordGif => .RecordGif { monitor: mon_out, selection_local: sel }
         .Scroll => .Scroll { monitor: mon_out, selection_local: sel, crop: crop_px, frame: cropped }
-        _ => .Cancelled
+        _ => .Image { finish: state.finished, frame: cropped, doc, monitor: mon_out, selection_local: sel }
     }
 }

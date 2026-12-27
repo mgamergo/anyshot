@@ -124,7 +124,7 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, win_
         if s.rendered_frame is .Some(rf) { v.text("dim_txt", "${rf.width} × ${rf.height}", ms) }
         if !s.status_message.is_empty() && s.status_message != "Ready" { v.text_box("status_txt", "  ·  ${s.status_message}", .Fill, .Hug, ms) } else { v.space() }
         // Right group: 8 buttons, the zoom value and two separators, measured back from the edge.
-        let rx = win_w - 10.0 - (9.0 * 34.0 + 52.0 + 2.0 * 11.0 - 2.0)
+        let rx = win_w - 10.0 - ((if can_upload(s.settings) { 10.0 } else { 9.0 }) * 34.0 + 52.0 + 2.0 * 11.0 - 2.0)
         x = tip_btn(mut v, mut tip, "zoom_out", "Zoom out", .ZoomOut, false, rx, y, lk, .ZoomTo(zoom * 0.8))
         let zs = v.style(ui.Style {
             font: ui.Font { size_pt: 12.5, face: FACE_TEXT, tabular_digits: true }, radius: 7.0, text_align: .Some(.Center), pad: ui.Insets.xy(2.0, 7.0)
@@ -139,6 +139,7 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, win_
         x = tip_btn(mut v, mut tip, "copy_btn", "Copy (Ctrl+C)", .Copy, false, x + 11.0, y, lk, .CopyRendered)
         x = tip_btn(mut v, mut tip, "save_btn", "Save (Ctrl+S)", .Save, false, x, y, lk, .SaveRendered)
         x = tip_btn(mut v, mut tip, "pin_btn", "Pin to the screen", .Pin, false, x, y, lk, .OpenWindow(.Pin))
+        if can_upload(s.settings) { x = tip_btn(mut v, mut tip, "up_btn", "Upload", .Upload, false, x, y, lk, .UploadRendered) }
         bar_sep(mut v, "s2", lk)
         x = tip_btn(mut v, mut tip, "hist_btn", "History", .History, false, x + 11.0, y, lk, .OpenWindow(.History))
         let _ = tip_btn(mut v, mut tip, "set_btn", "Settings", .Settings, false, x, y, lk, .OpenWindow(.Settings))
@@ -523,11 +524,13 @@ priv fn draw_history_card(s: AppState, mut v: ui.View<Msg>, idx: u64, w: f32, h:
             }
         }
         if hot {
-            placed(mut v, "hacts", w - 4.0 * 30.0 - 4.0, 8.0) { mut v =>
+            let n: f32 = if can_upload(s.settings) { 5.0 } else { 4.0 }
+            placed(mut v, "hacts", w - n * 30.0 - 4.0, 8.0) { mut v =>
                 v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                     image_btn(mut v, "h_edit", "Edit", .Edit, lk, .SelectHistoryItem(idx))
                     image_btn(mut v, "h_copy", "Copy", .Copy, lk, .CopyHistoryItem(idx))
                     image_btn(mut v, "h_pin", "Pin", .Pin, lk, .PinHistoryItem(idx))
+                    if can_upload(s.settings) { image_btn(mut v, "h_up", "Upload", .Upload, lk, .UploadHistoryItem(idx)) }
                     image_btn(mut v, "h_del", "Delete", .Trash, lk, .DeleteHistoryItem(idx))
                 }
             }
@@ -674,8 +677,8 @@ priv fn draw_recorder_hud(s: AppState, mut v: ui.View<Msg>) {
 priv fn draw_pin(s: AppState, mut v: ui.View<Msg>) {
     let lk = s.look()
     let vp = v.vp()
-    let win_w = if vp.w > 120.0 { vp.w } else { 470.0 }
-    let win_h = if vp.h > 120.0 { vp.h } else { 360.0 }
+    let win_w = if vp.w > 1.0 { vp.w } else { s.pin_rect.width.to_f32() }
+    let win_h = if vp.h > 1.0 { vp.h } else { s.pin_rect.height.to_f32() }
     let bg = v.style(ui.Style { bg: .Some(lk.well) })
     let root = ui.key("pin_outer")
     let hot = v.hover_within(root)
@@ -716,6 +719,7 @@ pub fn draw_window(win: WinId, s: AppState, mut v: ui.View<Msg>) {
         .Ocr => draw_ocr(s, mut v)
         .RecorderHud => draw_recorder_hud(s, mut v)
         .Pin => draw_pin(s, mut v)
+        .Upload => draw_upload_question(s, mut v)
     }
 }
 
@@ -774,17 +778,17 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.on_close(.StopRecording)
     }
     if s.show_pin {
-        let pin_w: f32 = 480.0
-        let pin_h: f32 = 360.0
-        if s.rendered_frame is .Some(rf) {
-            let map = CanvasMapper.fit_centered(rf.width.to_f64(), rf.height.to_f64(), 680.0, 480.0)
-            pin_w = map.draw_w.clamp(260.0, 700.0).to_f32()
-            pin_h = map.draw_h.clamp(200.0, 540.0).to_f32()
-        }
         sh.window_with(.Pin, "Anyshot Pin", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(pin_w, pin_h), min: .Some(ui.app.Size.new(220.0, 160.0)) }
+            kind: .Standard { initial_size: ui.app.Size.new(s.pin_rect.width.to_f32(), s.pin_rect.height.to_f32()), min: .Some(ui.app.Size.new(PIN_MIN_W.to_f32(), PIN_MIN_H.to_f32())) }
             theme
         })
         sh.on_close(.CloseWindow(.Pin))
+    }
+    if s.show_upload {
+        sh.window_with(.Upload, "Anyshot Upload", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(380.0, 150.0), min: .Some(ui.app.Size.new(380.0, 150.0)) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Upload))
     }
 }

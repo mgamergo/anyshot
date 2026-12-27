@@ -9,7 +9,7 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["anyshot_os_*"]
         linux: Link {
-            c_sources: ["linux/anyshot_linux.c", "linux/x11_desktop.c", "linux/portal.c", "linux/cast.c"]
+            c_sources: ["linux/anyshot_linux.c", "linux/x11_desktop.c", "linux/portal.c", "linux/cast.c", "linux/secrets.c"]
             c_flags: [
                 "-std=c23",
                 "-Wall",
@@ -31,7 +31,7 @@ Package {
         windows: Link {
             c_sources: ["win/anyshot_win.c", "win/anyshot_record.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["user32", "gdi32", "shell32", "advapi32", "ole32", "mfuuid"]
+            libs: ["user32", "gdi32", "shell32", "advapi32", "ole32", "mfuuid", "comdlg32"]
         }
     } }
 }

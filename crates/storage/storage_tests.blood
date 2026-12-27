@@ -95,3 +95,12 @@ test "Electron history is read, and an unreadable index is kept" {
         assert std.sys.Fs.read_text("$index.unreadable")? == "{\"entries\": [tru"
     }
 }
+
+test "Upload keys only go to encrypted addresses or this computer" {
+    assert (try anyshot.storage.validate_upload_url("https://example.com/up")).is_ok()
+    assert (try anyshot.storage.validate_upload_url("http://127.0.0.1:8080/up")).is_ok()
+    assert (try anyshot.storage.validate_upload_url("http://[::1]/up")).is_ok()
+    for bad in ["", "http://example.com", "http://127.0.0.1.example.com/", "http://127.0.0.1:x@example.com/", "http://127.0.0.1@example.com/", "ftp://127.0.0.1/"] {
+        assert (try anyshot.storage.validate_upload_url(bad)).is_err()
+    }
+}

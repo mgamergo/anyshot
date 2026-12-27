@@ -21,3 +21,5 @@ void portal_options(DBusMessageIter *args, DBusMessageIter *d);
 DBusMessage *portal_request(Portal *p, DBusMessage *call, int timeout_ms, int stop_fd, int *status);
 int portal_result(DBusMessage *m, const char *key, DBusMessageIter *value);
 int portal_find(DBusMessageIter *dict, const char *key, DBusMessageIter *value);
+// The path of a file:// address. Returns 0 when it is not one.
+int portal_decode_uri(const char *uri, char *out, size_t cap);

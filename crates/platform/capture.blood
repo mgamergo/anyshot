@@ -89,6 +89,10 @@ extern service NativeOs {
     fn install_kind() -> i32 = "anyshot_os_install_kind"
     fn start_self(arg: std.ffi.CStr) -> i32 = "anyshot_os_start_self"
     fn finish_update(file: std.ffi.CStr) -> i32 = "anyshot_os_finish_update"
+    fn secret_state(key: std.ffi.CStr, weak_dir: std.ffi.CStr) -> i32 = "anyshot_os_secret_state"
+    fn secret_set(key: std.ffi.CStr, value: std.ffi.CStr, weak_dir: std.ffi.CStr) -> i32 = "anyshot_os_secret_set"
+    fn secret_get(key: std.ffi.CStr, weak_dir: std.ffi.CStr) -> u64 = "anyshot_os_secret_get"
+    fn ask_save(folder: std.ffi.CStr, name: std.ffi.CStr) -> u64 = "anyshot_os_ask_save"
 }
 
 /// Settles which display server the windows use. Call once, before anything opens a window.

@@ -1,0 +1,107 @@
+/// Upload keys in the system's keyring, the system's save dialog, and where pinned captures go.
+namespace anyshot.platform
+
+/// Where a secret is kept: in the system's keyring, in a file only this user can read, or nowhere.
+@derive(Copy, Eq, Show)
+pub enum SecretState {
+    Missing
+    Keyring
+    File
+    /// This desktop has no keyring.
+    NoKeyring
+}
+
+priv fn secret_state_of(code: i32) -> SecretState {
+    match code {
+        1 => .Keyring
+        2 => .File
+        0 => .Missing
+        _ => .NoKeyring
+    }
+}
+
+/// `weak_dir` is where secrets may go without a keyring, or empty when they may not.
+pub fn secret_state(key: str, weak_dir: str) -> SecretState needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(k) = try std.ffi.CStr.from_str(key) else { return .Missing }
+        let .Ok(d) = try std.ffi.CStr.from_str(weak_dir) else { return .Missing }
+        secret_state_of(NativeOs.secret_state(k, d))
+    }
+}
+
+/// Stores a secret, or forgets it when `value` is empty. Returns what went wrong, or nothing.
+pub fn store_secret(key: str, value: str, weak_dir: str) -> Option<str> needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(k) = try std.ffi.CStr.from_str(key) else { return .Some("The key could not be stored.") }
+        let .Ok(v) = try std.ffi.CStr.from_str(value) else { return .Some("The key could not be stored.") }
+        let .Ok(d) = try std.ffi.CStr.from_str(weak_dir) else { return .Some("The key could not be stored.") }
+        match secret_state_of(NativeOs.secret_set(k, v, d)) {
+            .Keyring | .File => .None
+            .Missing => .Some("The system keyring refused the key.")
+            .NoKeyring => .Some("No keyring was found, so the key was not stored.")
+        }
+    }
+}
+
+pub fn read_secret(key: str, weak_dir: str) -> Option<str> needs { NativeOs } {
+    let len: u64 = provide { std.mem.Arena } {
+        let .Ok(k) = try std.ffi.CStr.from_str(key) else { return .None }
+        let .Ok(d) = try std.ffi.CStr.from_str(weak_dir) else { return .None }
+        NativeOs.secret_get(k, d)
+    }
+    let .Some(raw) = held_bytes(len) else { return .None }
+    try std.text.from_utf8(raw)
+}
+
+pub enum SaveAnswer {
+    Path(str)
+    Cancelled
+    /// This desktop has no save dialog.
+    NoDialog
+}
+
+/// Shows the system's save dialog and waits for it.
+pub fn ask_save_path(folder: str, name: str) -> SaveAnswer needs { NativeOs } {
+    let len: u64 = provide { std.mem.Arena } {
+        let .Ok(f) = try std.ffi.CStr.from_str(folder) else { return .NoDialog }
+        let .Ok(n) = try std.ffi.CStr.from_str(name) else { return .NoDialog }
+        NativeOs.ask_save(f, n)
+    }
+    if len == 0 { return .Cancelled }
+    if len == std.u64.MAX { return .NoDialog }
+    let .Some(raw) = held_bytes(len) else { return .NoDialog }
+    let path: Option<str> = try std.text.from_utf8(raw)
+    match path {
+        .Some(p) => .Path(p)
+        .None => .NoDialog
+    }
+}
+
+// Hyprland takes these commands in Lua since 0.55. Older versions only know the plain ones.
+const HYPR_PLACE: str = """
+(i=0; while [ $$i -lt 40 ] && ! hyprctl clients -j | grep -q "\\"$$1\\""; do i=$$((i+1)); sleep 0.05; done
+w="window = \\"class:^$$1\\$$\\""
+hyprctl dispatch "hl.dsp.window.float({ action = \\"on\\", $$w })"
+hyprctl dispatch "hl.dsp.window.resize({ x = $$5, y = $$6, $$w })"
+hyprctl dispatch "hl.dsp.window.move({ x = $$3, y = $$4, $$w })"
+hyprctl dispatch setfloating "class:^$$1\\$$"
+hyprctl dispatch resizewindowpixel "exact $$5 $$6,class:^$$1\\$$"
+hyprctl dispatch movewindowpixel "exact $$3 $$4,class:^$$1\\$$") >/dev/null 2>&1 &
+"""
+
+const SWAY_PLACE: str = """
+(i=0; while [ $$i -lt 40 ] && ! swaymsg "[title=\\"^$$2\\$$\\"] floating enable, resize set $$5 $$6, move absolute position $$3 $$4"; do i=$$((i+1)); sleep 0.05; done) >/dev/null 2>&1 &
+"""
+
+/// Floats a window at a place on the Wayland desktops that let us ask. Elsewhere the window has to
+/// move itself.
+pub fn place_floating(class: str, title: str, x: i64, y: i64, w: u64, h: u64) needs { std.sys.Env, std.sys.Process } {
+    let script = match detect_session() {
+        .WaylandHyprland => HYPR_PLACE
+        .WaylandSway => SWAY_PLACE
+        _ => return
+    }
+    let cmd = std.sys.command("sh")
+    for a in ["-c", script, "anyshot", class.clone(), title.clone(), "$x", "$y", "$w", "$h"] { cmd.args.push(a.clone()) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}

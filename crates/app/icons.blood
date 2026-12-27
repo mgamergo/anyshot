@@ -58,6 +58,7 @@ pub enum IconId {
     Dotted
     RectBoth
     RectFill
+    Upload
 }
 
 priv fn ipt(sc: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * sc, y * sc) }
@@ -207,6 +208,14 @@ pub fn paint_icon(mut c: ui.canvas.Ctx, icon: IconId, size: f32, ink: ui.Color) 
             c.line(ipt(sc, 3.5, 16.5), ipt(sc, 3.5, 13.0), st)
             c.line(ipt(sc, 6.8, 8.2), ipt(sc, 13.2, 8.2), st)
             c.line(ipt(sc, 6.8, 11.8), ipt(sc, 11.5, 11.8), st)
+        }
+        .Upload => {
+            c.line(ipt(sc, 10.0, 12.5), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 6.5, 7.0), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 13.5, 7.0), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 3.5, 12.5), ipt(sc, 3.5, 16.5), st)
+            c.line(ipt(sc, 3.5, 16.5), ipt(sc, 16.5, 16.5), st)
+            c.line(ipt(sc, 16.5, 16.5), ipt(sc, 16.5, 12.5), st)
         }
         .Pin => {
             c.line(ipt(sc, 7.5, 3.5), ipt(sc, 12.5, 3.5), st)

@@ -272,3 +272,16 @@ test "beautify visual swatches, custom gradient designer, pin standard window, a
         r.request_quit()
     }
 }
+
+test "Editing a masked upload key keeps what was typed" {
+    assert unmask("", "abc") == "abc"
+    assert unmask("abc", "•••d") == "abcd"
+    assert unmask("abc", "x•••") == "xabc"
+    assert unmask("abc", "•x••") == "axbc"
+    assert unmask("abc", "•x•") == "axc"
+    assert unmask("abc", "new") == "new"
+    assert unmask("abc", "•••") == "abc"
+    assert unmask("abc", "••") == ""
+    assert unmask("é€", "•z•") == "éz€"
+    assert masked("é€z") == "•••"
+}

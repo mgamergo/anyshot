@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
+#include <wincred.h>
 
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -884,7 +886,6 @@ int32_t anyshot_os_cover_monitor(const char *title, int32_t x, int32_t y, uint32
 int32_t anyshot_os_bare_panel(const char *title) { (void)title; return 0; }
 uint64_t anyshot_os_portal_shot(void) { return 0; }
 int32_t anyshot_os_portal_status(void) { return 0; }
-uint64_t anyshot_os_take_bytes(uint8_t *buf, uint64_t len) { (void)buf; (void)len; return 0; }
 int32_t anyshot_os_clip_own(int32_t png, const uint8_t *data, uint64_t len) { (void)png; (void)data; (void)len; return 0; }
 uint64_t anyshot_os_clip_read_png(void) { return 0; }
 int32_t anyshot_os_cast_open(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
@@ -944,4 +945,96 @@ int32_t anyshot_os_finish_update(const char *file) {
     for (wchar_t *p = path; *p; p++) if (*p == L'/') *p = L'\\';
     _snwprintf(line, MAX_PATH + 64, L"\"%ls\" --updated /S --force-run", path);
     return start_detached(line);
+}
+
+static uint8_t *g_held = NULL;
+static uint64_t g_held_len = 0;
+
+static uint64_t hold_bytes(const void *data, uint64_t len) {
+    free(g_held);
+    g_held_len = 0;
+    g_held = malloc((size_t)len);
+    if (!g_held) return 0;
+    memcpy(g_held, data, (size_t)len);
+    return g_held_len = len;
+}
+
+uint64_t anyshot_os_take_bytes(uint8_t *buf, uint64_t len) {
+    uint64_t n = g_held && len >= g_held_len ? g_held_len : 0;
+    if (n) memcpy(buf, g_held, (size_t)n);
+    free(g_held);
+    g_held = NULL;
+    g_held_len = 0;
+    return n;
+}
+
+// Upload keys live in the Windows Credential Manager, which encrypts them for this user.
+static void credential_name(const char *key, wchar_t *out, size_t cap) {
+    _snwprintf(out, cap, L"anyshot/%hs", key);
+    out[cap - 1] = 0;
+}
+
+int32_t anyshot_os_secret_state(const char *key, const char *weak_dir) {
+    (void)weak_dir;
+    wchar_t name[128];
+    PCREDENTIALW c = NULL;
+    credential_name(key, name, 128);
+    if (!CredReadW(name, CRED_TYPE_GENERIC, 0, &c)) return 0;
+    CredFree(c);
+    return 1;
+}
+
+int32_t anyshot_os_secret_set(const char *key, const char *value, const char *weak_dir) {
+    (void)weak_dir;
+    wchar_t name[128];
+    credential_name(key, name, 128);
+    if (!value[0]) return CredDeleteW(name, CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND;
+    CREDENTIALW c = {
+        .Type = CRED_TYPE_GENERIC, .TargetName = name, .UserName = L"anyshot", .Persist = CRED_PERSIST_LOCAL_MACHINE,
+        .CredentialBlobSize = (DWORD)strlen(value), .CredentialBlob = (LPBYTE)value,
+    };
+    return CredWriteW(&c, 0) ? 1 : 0;
+}
+
+uint64_t anyshot_os_secret_get(const char *key, const char *weak_dir) {
+    (void)weak_dir;
+    wchar_t name[128];
+    PCREDENTIALW c = NULL;
+    credential_name(key, name, 128);
+    if (!CredReadW(name, CRED_TYPE_GENERIC, 0, &c)) return 0;
+    uint64_t n = c->CredentialBlobSize ? hold_bytes(c->CredentialBlob, c->CredentialBlobSize) : 0;
+    SecureZeroMemory(c->CredentialBlob, c->CredentialBlobSize);
+    CredFree(c);
+    return n;
+}
+
+// Asks where to save. Returns the length of the path held for anyshot_os_take_bytes, 0 when the
+// user cancelled, or all ones when the dialog failed.
+uint64_t anyshot_os_ask_save(const char *folder, const char *name) {
+    wchar_t dir[MAX_PATH], file[4096], filter[96];
+    char utf8[8192];
+    if (!MultiByteToWideChar(CP_UTF8, 0, folder, -1, dir, MAX_PATH) || !MultiByteToWideChar(CP_UTF8, 0, name, -1, file, 4096)) return UINT64_MAX;
+    for (wchar_t *p = dir; *p; p++) if (*p == L'/') *p = L'\\';
+    const wchar_t *dot = wcsrchr(file, L'.');
+    dot = dot ? dot + 1 : L"png";
+    int n = _snwprintf(filter, 94, L"Image (*.%ls)|*.%ls|", dot, dot);
+    if (n < 0) return UINT64_MAX;
+    filter[n + 1] = 0;
+    for (int i = 0; i < n; i++) if (filter[i] == L'|') filter[i] = 0;
+    wchar_t ext[16];
+    _snwprintf(ext, 16, L"%ls", dot);
+    ext[15] = 0;
+    // The dialog belongs to a program without a window, so without this it can open behind others.
+    HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"anyshot", WS_POPUP, GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2, 0, 0, NULL, NULL, NULL, NULL);
+    if (owner) { ShowWindow(owner, SW_SHOWNORMAL); SetForegroundWindow(owner); }
+    OPENFILENAMEW o = {
+        .lStructSize = sizeof(o), .hwndOwner = owner, .lpstrFilter = filter, .lpstrFile = file, .nMaxFile = 4096, .lpstrInitialDir = dir,
+        .lpstrTitle = L"Save screenshot", .lpstrDefExt = ext, .Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+    };
+    BOOL ok = GetSaveFileNameW(&o);
+    DWORD err = ok ? 0 : CommDlgExtendedError();
+    if (owner) DestroyWindow(owner);
+    if (!ok) return err ? UINT64_MAX : 0;
+    int len = WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), NULL, NULL);
+    return len > 1 ? hold_bytes(utf8, (uint64_t)len - 1) : UINT64_MAX;
 }
