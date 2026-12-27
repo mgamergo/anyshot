@@ -24,6 +24,7 @@ priv fn ran(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
 
 pub fn has_curl() -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("curl")
+    cmd.args.push("-q")
     cmd.args.push("--version")
     ran(cmd)
 }

@@ -387,6 +387,18 @@ int32_t anyshot_os_ipc_listen(const char *sock_path) {
     ensure_sync();
     if (g_ipc_thread) return 1;
     anyshot_win_pipe_name(sock_path, g_ipc_pipe_name, sizeof(g_ipc_pipe_name));
+    // Held for as long as the process lives. The pipe is closed for a moment after each message.
+    static HANDLE only = NULL;
+    if (!only) {
+        char name[64];
+        snprintf(name, sizeof(name), "Global\\%s", strrchr(g_ipc_pipe_name, '\\') + 1);
+        only = CreateMutexA(NULL, FALSE, name);
+        if (!only || GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (only) CloseHandle(only);
+            only = NULL;
+            return -2;
+        }
+    }
     HANDLE first = CreateNamedPipeA(
         g_ipc_pipe_name,
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,

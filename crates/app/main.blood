@@ -62,10 +62,12 @@ priv fn sync_history_list(mut s: AppState, hist: anyshot.storage.HistoryStore) {
     s.history_thumbs_dirty = true
 }
 
-priv fn load_file_into_state(mut s: AppState, path: str) needs { anyshot.engine.TextOs, std.sys.Fs } {
+priv fn load_file_into_state(mut s: AppState, mut hist: anyshot.storage.HistoryStore, path: str) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
     let raw = std.sys.Fs.read(path) catch {
         e => { s.status_message = "Could not open $path: $e"; return }
     }
+    // After reading: in a full history this can push out the very picture that is being opened.
+    if !keep_open_edit(mut s, mut hist) { return }
     if anyshot.core.is_project_bytes(raw.view_of()) {
         let proj = anyshot.core.unpack_project(raw.view_of()) catch {
             e => { s.status_message = "Invalid .anyshot project: $e"; return }
@@ -149,25 +151,33 @@ priv fn save_rendered_to_disk(mut s: AppState, mut hist: anyshot.storage.History
     .Some(target)
 }
 
-priv fn record_current_to_history(mut s: AppState, mut hist: anyshot.storage.HistoryStore, mode: str, ts_ms: u64)
+/// False when the picture is not in the history afterwards.
+priv fn record_current_to_history(mut s: AppState, mut hist: anyshot.storage.HistoryStore, mode: str, ts_ms: u64) -> bool
     needs { anyshot.engine.TextOs, std.sys.Fs }
 {
+    let kept = false
     if s.active_frame is .Some(orig) {
         let doc_opt: Option<anyshot.engine.Doc> = if anyshot.engine.is_blank_doc(s.store.doc) {
             .None
         } else {
             .Some(anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(s.store.doc)))
         }
-        let _: Option<anyshot.storage.HistoryEntry> = try hist.record_capture(orig, doc_opt, mode, ts_ms, s.settings.output.history_size)
+        let entry: Option<anyshot.storage.HistoryEntry> = try hist.record_capture(orig, doc_opt, mode, ts_ms, s.settings.output.history_size)
+        kept = entry.is_some() && s.settings.output.history_size > 0
         sync_history_list(mut s, hist)
     }
+    kept
 }
 
 /// Puts edits that nobody saved in the history before another picture takes their place in the editor.
-priv fn keep_open_edit(mut s: AppState, mut hist: anyshot.storage.HistoryStore) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock } {
-    if !s.show_editor || !s.store.can_undo() { return }
+/// False when that did not work, so the editor has to keep its picture.
+priv fn keep_open_edit(mut s: AppState, mut hist: anyshot.storage.HistoryStore) -> bool needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    if !s.show_editor || !s.store.can_undo() { return true }
     let (_, secs) = now_date_parts()
-    record_current_to_history(mut s, mut hist, "area", secs * 1000)
+    if record_current_to_history(mut s, mut hist, "area", secs * 1000) { return true }
+    s.status_message = "Save or close this picture first. Its edits could not be kept in the history."
+    anyshot.platform.send_notification("anyshot", s.status_message)
+    false
 }
 
 priv fn run_ocr_on_rendered(mut s: AppState)
@@ -310,15 +320,17 @@ priv fn apply_overlay_outcome(
         .Image { finish, frame, doc, monitor, selection_local } => {
             state.last_selection = .Some(selection_local)
             let replaces_edit = finish == .Edit || (state.settings.capture.open_editor_after_quick && !(finish is .Ocr | .Pin | .Upload))
-            if replaces_edit { keep_open_edit(mut state, mut hist) }
+            let refused = replaces_edit && !keep_open_edit(mut state, mut hist)
             let kept: Vec<ParkedPicture> = []
-            if state.show_editor && !replaces_edit { kept.push(state.park_picture()) }
+            if state.show_editor && (!replaces_edit || refused) { kept.push(state.park_picture()) }
             let corner = monitor.origin()
             state.capture_rect = .Some(anyshot.core.Rect.new(corner.x + selection_local.x, corner.y + selection_local.y, selection_local.width, selection_local.height))
             state.active_frame = .Some(move frame)
             state.store = anyshot.engine.DocStore.new(move doc)
             state.recompute_render()
-            finish_capture(mut state, mut hist, finish)
+            finish_capture(mut state, mut hist, if refused && finish == .Edit { .Keep } else { finish })
+            // The new picture gets a card then, whatever the settings say.
+            if refused && (state.settings.capture.open_editor_after_quick || !state.settings.capture.show_thumbnail) { add_preview(mut state) }
             if (try kept.pop()) is .Ok(p) { state.unpark_picture(move p) }
         }
         .RecordMp4 { monitor, selection_local } => {
@@ -898,14 +910,13 @@ priv fn apply_cli_commands(
             .History => state.show_history = true
             .OpenImage => {
                 if c.file is .Some(p) {
-                    keep_open_edit(mut state, mut hist)
-                    load_file_into_state(mut state, p)
+                    load_file_into_state(mut state, mut hist, p)
                 }
             }
             .OpenClipboard => {
                 if anyshot.platform.read_png_from_clipboard() is .Some(bytes) {
                     if (try anyshot.engine.decode_image_bytes(bytes.view_of())) is .Ok(frame) {
-                        keep_open_edit(mut state, mut hist)
+                        if !keep_open_edit(mut state, mut hist) { return }
                         state.active_frame = .Some(move frame)
                         state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
                         state.recompute_render()
@@ -980,6 +991,7 @@ pub fn main() -> u8 {
 
         // Before anything in the profile is read or changed: two copies started together would both write it.
         let sock = paths.ipc_socket.clone()
+        if (try std.path.parent(sock)) is .Ok(dir) { let _ = try std.sys.Fs.make_dir_all(dir) }
         let ipc_fd = anyshot.platform.ipc_open_listener(sock)
         for _ in 0..30u64 {
             if ipc_fd != anyshot.platform.IPC_TAKEN { break }
@@ -999,6 +1011,7 @@ pub fn main() -> u8 {
         // arguments. That first start must not open a capture.
         from_electron = from_electron && (std.sys.Fs.exists("${paths.settings_file}.electron") ?? false)
         if settings.general.launch_at_login && !(std.os.target() is .Windows) { let _ = anyshot.platform.set_autostart(true) }
+        let autostart = settings.general.launch_at_login
         let sess = anyshot.platform.detect_session()
         let sess_lbl = session_name(sess)
         let state = AppState.new(move settings, move paths, move sess_lbl)
@@ -1234,8 +1247,7 @@ pub fn main() -> u8 {
                                 } else {
                                     anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
                                 }
-                                keep_open_edit(mut st, mut hist)
-                                load_file_into_state(mut st, p)
+                                load_file_into_state(mut st, mut hist, p)
                                 st.show_history = false
                             }
                         }
@@ -1340,8 +1352,10 @@ pub fn main() -> u8 {
                         floated = floated.filter { x => x != id }
                     }
                 }
-                if state.settings_dirty {
-                    let _ = anyshot.platform.set_autostart(state.settings.general.launch_at_login)
+                // Only on a change: turning it on also undoes Task Manager's "disabled".
+                if state.settings.general.launch_at_login != autostart {
+                    autostart = state.settings.general.launch_at_login
+                    let _ = anyshot.platform.set_autostart(autostart)
                 }
                 save_settings_if_dirty(mut state)
                 sync_hotkeys(mut state)

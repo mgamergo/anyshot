@@ -335,6 +335,7 @@ pub struct AppState {
     pub upload_drafts: Vec<str> = ["", "", ""]
     /// Captures whose preview is on screen, newest first.
     pub previews: Vec<PreviewCard> = []
+    pub next_card: u64 = 0
     pub editor_drag: EditorDrag = .None
     pub drag_cur: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
     pub drag_path: Vec<anyshot.core.Point> = []

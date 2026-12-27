@@ -29,6 +29,7 @@ pub enum FloatingOutcome {
 
 /// A capture whose preview is on screen.
 pub struct PreviewCard {
+    pub id: u64
     pub active: Option<anyshot.engine.RgbaFrame> = .None
     pub doc: anyshot.engine.Doc
     pub rendered: anyshot.engine.RgbaFrame
@@ -40,6 +41,7 @@ pub struct PreviewCard {
 }
 
 struct CardFace {
+    id: u64 = 0
     thumb: ui.ImageId = ui.ImageId.none()
     img_w: f64 = 320.0
     img_h: f64 = 180.0
@@ -178,7 +180,9 @@ priv fn add_preview(mut s: AppState) {
         .None => .None
     }
     if s.settings.capture.thumbnail_stacking == "replace" { s.previews = [] }
+    s.next_card += 1
     let card = PreviewCard {
+        id: s.next_card
         active
         doc: anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(s.store.doc))
         rendered: rf.clone_frame()
@@ -215,7 +219,7 @@ pub struct PreviewPanel {
 
 pub enum PreviewStep {
     Waiting
-    /// The number of cards changed. The window can't change its size, so it has to open again.
+    /// Other cards than before. The window can't change its size, so it has to open again.
     Stale
     Done(FloatingOutcome)
 }
@@ -285,6 +289,7 @@ pub fn open_preview_panel(app: AppState) -> Option<PreviewPanel>
     for i in 0..count {
         let c = app.previews[i]
         st.cards.push(CardFace {
+            id: c.id
             thumb: put_image(mut sh, ui.ImageId.none(), c.rendered)
             img_w: c.rendered.width.to_f64()
             img_h: c.rendered.height.to_f64()
@@ -306,12 +311,17 @@ pub fn step_preview_panel(
 ) -> PreviewStep
     needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
 {
+    // First, or a click would go to another card than the one it was on.
+    if app.previews.len() != p.st.cards.len() { return .Stale }
+    for i in 0..p.st.cards.len() {
+        if p.st.cards[i].id != app.previews[i].id { return .Stale }
+    }
     if p.st.asked is .Some((ix, act)) {
         p.st.asked = .None
         match act {
             .Dismiss => { drop_preview(mut app, ix); return .Stale }
             .Edit => {
-                keep_open_edit(mut app, mut hist)
+                if !keep_open_edit(mut app, mut hist) { return .Done(.Dismissed) }
                 select_preview(mut app, ix)
                 drop_preview(mut app, ix)
                 return .Done(.Edit)
@@ -337,7 +347,6 @@ pub fn step_preview_panel(
             }
         }
     }
-    if app.previews.len() != p.st.cards.len() { return .Stale }
     for i in 0..p.st.cards.len() {
         if p.st.cards[i].status != app.previews[i].status {
             p.st.cards[i].status = app.previews[i].status.clone()

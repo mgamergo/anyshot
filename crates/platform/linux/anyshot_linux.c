@@ -194,7 +194,8 @@ int32_t anyshot_os_ipc_listen(const char *sock_path) {
         char lock[128];
         snprintf(lock, sizeof(lock), "%s.lock", resolved);
         int held = open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (held >= 0 && flock(held, LOCK_EX | LOCK_NB) != 0) {
+        if (held < 0) return -1;
+        if (flock(held, LOCK_EX | LOCK_NB) != 0) {
             int busy = errno == EWOULDBLOCK;
             close(held);
             held = -1;

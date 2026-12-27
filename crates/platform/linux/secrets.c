@@ -115,14 +115,14 @@ static int unlock(Ring *r, const char *object) {
     return answer_prompt(r, prompt);
 }
 
-// The stored item for `key`. `locked` tells whether the keyring has to be unlocked to read it.
+// The stored item for `key`: 1 found, 0 not there, -1 no answer from the keyring. `locked` tells whether the keyring has to be unlocked to read it.
 static int find_item(Ring *r, const char *key, char *path, size_t cap, int *locked) {
     DBusMessage *m = dbus_message_new_method_call(SECRETS, SECRETS_PATH, SERVICE_IFACE, "SearchItems");
     DBusMessageIter it, a;
     dbus_message_iter_init_append(m, &it);
     append_attributes(&it, key);
     DBusMessage *reply = call(r, m, 8000);
-    int found = 0;
+    int found = reply ? 0 : -1;
     if (reply && dbus_message_iter_init(reply, &it)) {
         for (int list = 0; list < 2 && !found; list++) {
             if (dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY) break;
@@ -160,13 +160,14 @@ int32_t anyshot_os_secret_state(const char *key, const char *weak_dir) {
     if (!ring_open(&r)) return is_stored_weakly(weak_dir, key) ? 2 : -1;
     int found = find_item(&r, key, item, sizeof(item), &locked);
     ring_close(&r);
-    return found ? 1 : is_stored_weakly(weak_dir, key) ? 2 : 0;
+    return found > 0 ? 1 : is_stored_weakly(weak_dir, key) ? 2 : 0;
 }
 
 static int remove_item(Ring *r, const char *key) {
     char item[256];
     int locked;
-    if (!find_item(r, key, item, sizeof(item), &locked)) return 1;
+    int found = find_item(r, key, item, sizeof(item), &locked);
+    if (found <= 0) return found == 0;
     if (locked && !unlock(r, item)) return 0;
     DBusMessage *reply = call(r, dbus_message_new_method_call(SECRETS, item, "org.freedesktop.Secret.Item", "Delete"), 10000);
     if (!reply) return 0;
@@ -226,7 +227,7 @@ int32_t anyshot_os_secret_set(const char *key, const char *value, const char *we
         int ok = value[0] ? create_item(&r, key, value) : remove_item(&r, key), locked;
         char item[256];
         // An older key in the keyring would still be read instead of the file.
-        if (!ok && weak && find_item(&r, key, item, sizeof(item), &locked)) weak = 0;
+        if (!ok && weak && find_item(&r, key, item, sizeof(item), &locked) != 0) weak = 0;
         ring_close(&r);
         if (ok && weak) unlink(path);
         if (ok || !weak || !value[0]) return ok;
@@ -250,7 +251,7 @@ uint64_t anyshot_os_secret_get(const char *key, const char *weak_dir) {
     uint8_t *out = NULL;
     size_t len = 0;
     if (ring_open(&r)) {
-        if (find_item(&r, key, item, sizeof(item), &locked) && (!locked || unlock(&r, item))) {
+        if (find_item(&r, key, item, sizeof(item), &locked) > 0 && (!locked || unlock(&r, item))) {
             DBusMessage *m = dbus_message_new_method_call(SECRETS, item, "org.freedesktop.Secret.Item", "GetSecret");
             const char *session = r.session;
             dbus_message_append_args(m, DBUS_TYPE_OBJECT_PATH, &session, DBUS_TYPE_INVALID);
