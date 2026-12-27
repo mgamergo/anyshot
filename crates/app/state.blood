@@ -105,6 +105,7 @@ pub enum Dial {
     PatternAngle
     Stroke
     TextSize
+    StampSize
     SpotlightDim
     MagnifyZoom
 }
@@ -121,6 +122,7 @@ pub enum Msg {
     SetLineStyle(anyshot.core.LineStyle)
     SetFillMode(anyshot.core.FillMode)
     SetCensorMode(anyshot.core.CensorMode)
+    SetStamp(str)
     TurnDial(Dial, i64, bool)
     TogglePanel(EditorPanel)
     ClosePanel
@@ -269,6 +271,9 @@ pub struct AppState {
     /// The pinned picture. It stays the same when another capture is taken.
     pub pin_frame: Option<anyshot.engine.RgbaFrame> = .None
     pub beautify_preset_images: Vec<ui.ImageId> = []
+    pub stamp_images: Vec<ui.ImageId> = []
+    /// Whether the desktop is set to light, for the "System" appearance.
+    pub system_light: bool = false
     pub beautify_presets_uploaded: bool = false
     pub custom_grad_image: ui.ImageId = ui.ImageId.none()
     pub custom_grad_dirty: bool = true
@@ -391,12 +396,20 @@ pub fn AppState.has_any_window_open(s: AppState) -> bool {
     s.show_editor || s.show_floating || s.show_history || s.show_settings || s.show_ocr || s.show_recorder_hud || s.show_pin || s.show_upload
 }
 
-/// "system" follows the dark look: the port has no desktop colour-scheme signal yet.
-pub fn theme_of(settings: anyshot.core.Settings) -> ui.tokens.Theme {
-    if settings.general.toolbar_theme == "light" { .Light } else { .Dark }
+/// `system_light` says whether the desktop itself is set to light.
+pub fn theme_of(settings: anyshot.core.Settings, system_light: bool) -> ui.tokens.Theme {
+    let choice = settings.general.toolbar_theme
+    if choice == "light" || (choice == "system" && system_light) { .Light } else { .Dark }
 }
 
-pub fn AppState.current_theme(s: AppState) -> ui.tokens.Theme { theme_of(s.settings) }
+/// Takes over the tool settings a capture changed.
+pub fn AppState.adopt_tool_settings(mut s: AppState) {
+    s.color = s.settings.tools.color.clone()
+    s.stroke_width = s.settings.tools.stroke_width
+    s.censor_mode = anyshot.core.CensorMode.parse(s.settings.tools.censor_mode) ?? s.censor_mode
+}
+
+pub fn AppState.current_theme(s: AppState) -> ui.tokens.Theme { theme_of(s.settings, s.system_light) }
 
 pub fn AppState.look(s: AppState) -> Look {
     Look.of(s.current_theme(), s.settings.general.accent)
@@ -609,6 +622,7 @@ pub fn dial_range(d: Dial) -> (i64, i64, i64) {
         .PatternScale => (8, 100, 1)
         .Stroke => (1, 30, 1)
         .TextSize => (8, 120, 1)
+        .StampSize => (16, 256, 1)
         .SpotlightDim => (10, 95, 1)
         .MagnifyZoom => (11, 60, 1)
         _ => (0, 100, 1)
@@ -640,6 +654,7 @@ pub fn dial_value(s: AppState, d: Dial) -> i64 {
         .PatternAngle => g.pattern.angle.to_i64()
         .Stroke => s.stroke_width.to_i64()
         .TextSize => s.settings.tools.text_size.to_i64()
+        .StampSize => s.settings.tools.stamp_size.to_i64()
         .SpotlightDim => s.settings.tools.spotlight_dim.to_i64()
         .MagnifyZoom => s.settings.tools.magnify_zoom_tenths.to_i64()
     }
@@ -669,6 +684,7 @@ priv fn turn_dial(mut s: AppState, d: Dial, raw: i64, done: bool) needs { anysho
             s.settings_dirty = s.settings_dirty || done
         }
         .TextSize => { s.settings.tools.text_size = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
+        .StampSize => { s.settings.tools.stamp_size = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
         .SpotlightDim => { s.settings.tools.spotlight_dim = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
         .MagnifyZoom => { s.settings.tools.magnify_zoom_tenths = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
         _ => {
@@ -820,6 +836,10 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
         .SetFillMode(x) => {
             s.fill_mode = x
             s.settings.tools.fill = x.as_str()
+            s.settings_dirty = true
+        }
+        .SetStamp(x) => {
+            s.settings.tools.stamp = x
             s.settings_dirty = true
         }
         .SetCensorMode(x) => {
@@ -1102,7 +1122,7 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
                     s.line_style, s.fill_mode, s.censor_mode,
                     s.settings.tools.spotlight_dim.to_f64() / 100.0,
                     s.settings.tools.magnify_zoom_tenths.to_f64() / 10.0,
-                    num,
+                    num, s.settings.tools.stamp, s.settings.tools.stamp_size.to_f64() * s.store.doc.unit,
                 )
                 if ann_opt is .Some(ann) {
                     s.store.add(move ann)
@@ -1157,7 +1177,7 @@ pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs
                     s.line_style, s.fill_mode, s.censor_mode,
                     s.settings.tools.spotlight_dim.to_f64() / 100.0,
                     s.settings.tools.magnify_zoom_tenths.to_f64() / 10.0,
-                    num,
+                    num, s.settings.tools.stamp, s.settings.tools.stamp_size.to_f64() * s.store.doc.unit,
                 )
                 if ann_opt is .Some(ann) {
                     s.store.add(move ann)

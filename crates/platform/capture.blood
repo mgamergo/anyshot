@@ -42,6 +42,7 @@ extern service NativeOs {
         out_h: u32,
         fps: u32,
         bitrate: u32,
+        audio: u32,
     ) -> i32 = "anyshot_os_record_start"
     fn record_stop() -> i32 = "anyshot_os_record_stop"
     fn wait_fds(fd1: i32, fd2: i32, timeout_ms: i32) -> i32 = "anyshot_os_wait_fds"
@@ -86,6 +87,7 @@ extern service NativeOs {
     ) -> i32 = "anyshot_os_cast_record"
     fn cast_record_stop() -> i32 = "anyshot_os_cast_record_stop"
     fn open_path(path: std.ffi.CStr, reveal: i32) -> i32 = "anyshot_os_open_path"
+    fn prefers_light() -> i32 = "anyshot_os_prefers_light"
     fn install_kind() -> i32 = "anyshot_os_install_kind"
     fn start_self(arg: std.ffi.CStr) -> i32 = "anyshot_os_start_self"
     fn finish_update(file: std.ffi.CStr) -> i32 = "anyshot_os_finish_update"
@@ -107,6 +109,9 @@ pub fn open_path(path: str, reveal: bool) -> bool needs { NativeOs } {
         NativeOs.open_path(cp, if reveal { 1 } else { 0 }) == 1
     }
 }
+
+/// Whether the desktop is set to a light appearance.
+pub fn prefers_light() -> bool needs { NativeOs } { NativeOs.prefers_light() == 1 }
 
 pub fn install_kind() -> anyshot.core.InstallKind needs { NativeOs } {
     match NativeOs.install_kind() {
@@ -661,8 +666,9 @@ pub struct RecordingSound {
     pub microphone: bool = false
 }
 
-/// Whether recordings can have sound here.
-pub fn records_sound() -> bool { !(std.os.target() is .Windows) }
+priv fn RecordingSound.bits(s: RecordingSound) -> u32 {
+    (if s.computer { 1 } else { 0 }) + (if s.microphone { 2 } else { 0 })
+}
 
 /// Starts an MP4 recording of `area` (on Linux with an outside recorder, whose PID goes to
 /// `pid_file`). Windows uses its built-in Media Foundation encoder.
@@ -681,18 +687,17 @@ pub fn start_mp4_recording(
     let y = even.y.to_i64()
     let sess = detect_session()
     if sess is .Windows {
-        start_windows_recording(x, y, w, h, fps, quality, output_path)?
+        start_windows_recording(x, y, w, h, fps, quality, sound, output_path)?
         return
     }
     let crf: u64 = match quality.preset().bitrate { .Low => 28, .Medium => 25, .High => 21 }
     if uses_portal(sess) {
         begin_live(area.monitor)?
-        let audio: u32 = (if sound.computer { 1 } else { 0 }) + (if sound.microphone { 2 } else { 0 })
         let code: i32 = provide { std.mem.Arena } {
             let .Ok(path) = try std.ffi.CStr.from_str(output_path) else {
                 fail .RecorderFailed { message: "The recording folder's name can't be used." }
             }
-            NativeOs.cast_record(path, area.part.x, area.part.y, area.part.width, area.part.height, fps.to_u32(), crf.to_u32(), audio)
+            NativeOs.cast_record(path, area.part.x, area.part.y, area.part.width, area.part.height, fps.to_u32(), crf.to_u32(), sound.bits())
         }
         if code == 0 { return }
         end_live()
@@ -760,8 +765,11 @@ echo $$! > "$$pid"
     }
 }
 
+/// `record_start` adds the sounds it had to leave out to this.
+priv const RECORDING_LACKS_SOUND: i32 = 16
+
 priv fn start_windows_recording(
-    x: i64, y: i64, w: u64, h: u64, fps: u64, quality: anyshot.core.RecordingQuality, output_path: str,
+    x: i64, y: i64, w: u64, h: u64, fps: u64, quality: anyshot.core.RecordingQuality, sound: RecordingSound, output_path: str,
 ) needs { NativeOs } fails { PlatformError } {
     // The H.264 encoder Windows ships refuses anything smaller.
     if w < 48 || h < 48 { fail .RecorderFailed { message: "Select an area of at least 48 × 48 pixels." } }
@@ -772,10 +780,23 @@ priv fn start_windows_recording(
             fail .RecorderFailed { message: "The recording folder's name can't be used." }
         }
         NativeOs.record_start(
-            path, x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32(), out_w.to_u32(), out_h.to_u32(), fps.to_u32(), bitrate.to_u32(),
+            path, x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32(), out_w.to_u32(), out_h.to_u32(), fps.to_u32(), bitrate.to_u32(), sound.bits(),
         )
     }
     if code == 0 { return }
+    if code >= RECORDING_LACKS_SOUND {
+        let missing = match code - RECORDING_LACKS_SOUND {
+            1 => "the computer's sound"
+            2 => "the microphone"
+            _ => "sound"
+        }
+        send_notification("Recording without $missing", if missing == "the computer's sound" {
+            "Windows has no speakers or headphones to record."
+        } else {
+            "Connect a microphone, or allow it for desktop apps in Windows Settings under Privacy & security, Microphone."
+        })
+        return
+    }
     if code == 1 {
         fail .RecorderUnavailable { message: "This edition of Windows has no video encoder. Install the Media Feature Pack under Optional features in Windows Settings." }
     }

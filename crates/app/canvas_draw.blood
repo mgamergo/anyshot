@@ -334,6 +334,8 @@ pub fn build_annotation_from_drag(
     spotlight_dim: f64,
     magnify_zoom: f64,
     badge_num: u64,
+    stamp: str,
+    stamp_size: f64,
 ) -> Option<anyshot.engine.Annotation> {
     let stroke = anyshot.engine.Stroke { color: color_hex.clone(), width: stroke_w_img.max(1.0), style: line_style }
     let r = anyshot.core.rect_from_points(start_img, end_img)
@@ -375,7 +377,7 @@ pub fn build_annotation_from_drag(
             .Some(.Number(anyshot.engine.NumberAnnotation { id: id.clone(), at: end_img, value: badge_num, size: (stroke_w_img * 8.0).clamp(24.0, 56.0), color: color_hex.clone() }))
         }
         .Stamp => {
-            .Some(.Stamp(anyshot.engine.StampAnnotation { id: id.clone(), at: end_img, label: "OK", size: 32.0 }))
+            .Some(.Stamp(anyshot.engine.StampAnnotation { id: id.clone(), at: end_img, label: stamp.clone(), size: stamp_size }))
         }
         .Pencil => {
             let pts: Vec<anyshot.core.Point> = []

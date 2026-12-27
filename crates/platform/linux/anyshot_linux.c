@@ -1123,8 +1123,8 @@ int32_t anyshot_os_hotkeys_managed(void) { return g_hk_managed; }
 
 // Recording runs an installed Wayland or X11 recorder here (see start_mp4_recording_async).
 int32_t anyshot_os_record_start(const char *path, int32_t x, int32_t y, uint32_t w, uint32_t h,
-                                uint32_t out_w, uint32_t out_h, uint32_t fps, uint32_t bitrate) {
-    (void)path; (void)x; (void)y; (void)w; (void)h; (void)out_w; (void)out_h; (void)fps; (void)bitrate;
+                                uint32_t out_w, uint32_t out_h, uint32_t fps, uint32_t bitrate, uint32_t audio) {
+    (void)audio; (void)path; (void)x; (void)y; (void)w; (void)h; (void)out_w; (void)out_h; (void)fps; (void)bitrate;
     return -1;
 }
 

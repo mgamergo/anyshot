@@ -14,6 +14,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include "record_sound.h"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -21,6 +22,7 @@
 
 #define RECORD_NO_MEDIA_FOUNDATION 1
 #define RECORD_BUSY 2
+#define RECORD_LACKS_SOUND 16 // plus the sounds that could not be opened
 #define SECOND_100NS 10000000LL
 
 typedef struct {
@@ -39,6 +41,7 @@ typedef struct {
     int x, y, w, h;   // recorded area in physical screen pixels
     int out_w, out_h; // video size, both even
     uint32_t fps, bitrate;
+    uint32_t audio;   // SOUND_* wanted, then the ones that opened
     HANDLE ready, stop, thread;
     HRESULT hr;
 } Recorder;
@@ -92,7 +95,37 @@ static HRESULT video_type(const Recorder *r, const GUID *format, IMFMediaType **
     return S_OK;
 }
 
-static HRESULT open_writer(const Recorder *r, bool hardware, IMFSinkWriter **out, DWORD *stream) {
+static HRESULT sound_type(const Recorder *r, const GUID *format, UINT32 bytes_per_second, IMFMediaType **out) {
+    IMFMediaType *t = NULL;
+    HRESULT hr = r->mf.CreateMediaType(&t);
+    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, format);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, SOUND_RATE);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second);
+    if (SUCCEEDED(hr) && format == &MFAudioFormat_PCM) hr = IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    if (FAILED(hr)) {
+        IMFMediaType_Release(t);
+        return hr;
+    }
+    *out = t;
+    return S_OK;
+}
+
+static HRESULT add_sound(const Recorder *r, IMFSinkWriter *writer, DWORD *stream) {
+    IMFMediaType *aac = NULL, *pcm = NULL;
+    HRESULT hr = sound_type(r, &MFAudioFormat_AAC, 20000, &aac); // 160 kbit/s
+    if (SUCCEEDED(hr)) hr = IMFSinkWriter_AddStream(writer, aac, stream);
+    if (SUCCEEDED(hr)) hr = sound_type(r, &MFAudioFormat_PCM, SOUND_RATE * 4, &pcm);
+    if (SUCCEEDED(hr)) hr = IMFSinkWriter_SetInputMediaType(writer, *stream, pcm, NULL);
+    if (pcm) IMFMediaType_Release(pcm);
+    if (aac) IMFMediaType_Release(aac);
+    return hr;
+}
+
+static HRESULT open_writer(const Recorder *r, bool hardware, IMFSinkWriter **out, DWORD *stream, DWORD *sound_stream) {
     IMFAttributes *attrs = NULL;
     IMFSinkWriter *writer = NULL;
     IMFMediaType *h264 = NULL, *nv12 = NULL;
@@ -105,6 +138,7 @@ static HRESULT open_writer(const Recorder *r, bool hardware, IMFSinkWriter **out
     if (SUCCEEDED(hr)) hr = IMFSinkWriter_AddStream(writer, h264, stream);
     if (SUCCEEDED(hr)) hr = video_type(r, &MFVideoFormat_NV12, &nv12);
     if (SUCCEEDED(hr)) hr = IMFSinkWriter_SetInputMediaType(writer, *stream, nv12, NULL);
+    if (SUCCEEDED(hr) && r->audio) hr = add_sound(r, writer, sound_stream);
     if (SUCCEEDED(hr)) hr = IMFSinkWriter_BeginWriting(writer);
     if (nv12) IMFMediaType_Release(nv12);
     if (h264) IMFMediaType_Release(h264);
@@ -231,15 +265,43 @@ static HRESULT write_frame(const Recorder *r, IMFSinkWriter *writer, DWORD strea
     return hr;
 }
 
+// Writes the sound up to `end`, counted in sound frames from the start of the video.
+static HRESULT write_sound(const Recorder *r, IMFSinkWriter *writer, DWORD stream, Sound *sound, int64_t end) {
+    HRESULT hr = S_OK;
+    while (SUCCEEDED(hr) && sound_position(sound) < end) {
+        int64_t from = sound_position(sound), n = end - from < SOUND_RATE / 10 ? end - from : SOUND_RATE / 10;
+        IMFMediaBuffer *buffer = NULL;
+        IMFSample *sample = NULL;
+        BYTE *data = NULL;
+        hr = r->mf.CreateMemoryBuffer((DWORD)n * 4, &buffer);
+        if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(buffer, &data, NULL, NULL);
+        if (SUCCEEDED(hr)) {
+            sound_take(sound, (int16_t *)data, (uint32_t)n);
+            IMFMediaBuffer_Unlock(buffer);
+            hr = IMFMediaBuffer_SetCurrentLength(buffer, (DWORD)n * 4);
+        }
+        int64_t at = from * SECOND_100NS / SOUND_RATE;
+        if (SUCCEEDED(hr)) hr = r->mf.CreateSample(&sample);
+        if (SUCCEEDED(hr)) hr = IMFSample_AddBuffer(sample, buffer);
+        if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(sample, at);
+        if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(sample, (from + n) * SECOND_100NS / SOUND_RATE - at);
+        if (SUCCEEDED(hr)) hr = IMFSinkWriter_WriteSample(writer, stream, sample);
+        if (sample) IMFSample_Release(sample);
+        if (buffer) IMFMediaBuffer_Release(buffer);
+    }
+    return hr;
+}
+
 // Writes frames at the wanted rate until asked to stop. A frame that takes too long skips the ones
 // it ran over, so the video keeps real time.
-static HRESULT record_frames(const Recorder *r, IMFSinkWriter *writer, DWORD stream, const Canvas *c) {
+static HRESULT record_frames(const Recorder *r, IMFSinkWriter *writer, DWORD stream, const Canvas *c, Sound *sound, DWORD sound_stream) {
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
     if (!timer) return HRESULT_FROM_WIN32(GetLastError());
     LARGE_INTEGER freq, start, now;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
+    sound_start(sound, start.QuadPart, freq.QuadPart);
     HRESULT hr = S_OK;
     int64_t slot = 0;
     for (;;) {
@@ -249,6 +311,12 @@ static HRESULT record_frames(const Recorder *r, IMFSinkWriter *writer, DWORD str
         if (FAILED(hr)) break;
         QueryPerformanceCounter(&now);
         int64_t ticks = now.QuadPart - start.QuadPart;
+        if (sound) {
+            sound_read(sound);
+            // Devices hand their sound over a little late.
+            hr = write_sound(r, writer, sound_stream, sound, ticks * SOUND_RATE / freq.QuadPart - SOUND_RATE / 5);
+            if (FAILED(hr)) break;
+        }
         int64_t current = ticks * r->fps / freq.QuadPart;
         slot = (current > slot ? current : slot) + 1;
         LARGE_INTEGER due;
@@ -257,6 +325,12 @@ static HRESULT record_frames(const Recorder *r, IMFSinkWriter *writer, DWORD str
         SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
         HANDLE waits[2] = { r->stop, timer };
         if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+    }
+    if (sound && SUCCEEDED(hr)) {
+        QueryPerformanceCounter(&now);
+        Sleep(60);
+        sound_read(sound);
+        hr = write_sound(r, writer, sound_stream, sound, (now.QuadPart - start.QuadPart) * SOUND_RATE / freq.QuadPart);
     }
     CloseHandle(timer);
     return hr;
@@ -268,24 +342,26 @@ static DWORD WINAPI record_thread(LPVOID param) {
     HRESULT hr = r->mf.Startup(MF_VERSION, MFSTARTUP_FULL);
     bool started = SUCCEEDED(hr);
     IMFSinkWriter *writer = NULL;
-    DWORD stream = 0;
+    DWORD stream = 0, sound_stream = 0;
     Canvas canvas = { 0 };
     if (SUCCEEDED(hr) && !canvas_open(&canvas, r->out_w, r->out_h)) hr = E_OUTOFMEMORY;
+    Sound *sound = SUCCEEDED(hr) ? sound_open(&r->audio) : NULL;
     if (SUCCEEDED(hr)) {
-        hr = open_writer(r, true, &writer, &stream);
+        hr = open_writer(r, true, &writer, &stream, &sound_stream);
         // Some graphics drivers refuse small or odd sizes that the software encoder takes.
-        if (FAILED(hr)) hr = open_writer(r, false, &writer, &stream);
+        if (FAILED(hr)) hr = open_writer(r, false, &writer, &stream, &sound_stream);
     }
     r->hr = hr;
     SetEvent(r->ready);
     if (SUCCEEDED(hr)) {
-        hr = record_frames(r, writer, stream, &canvas);
+        hr = record_frames(r, writer, stream, &canvas, sound, sound_stream);
         HRESULT closed = IMFSinkWriter_Finalize(writer);
         r->hr = FAILED(hr) ? hr : closed;
         IMFSinkWriter_Release(writer);
     } else {
         DeleteFileW(r->path);
     }
+    sound_close(sound);
     canvas_close(&canvas);
     if (started) r->mf.Shutdown();
     if (SUCCEEDED(com)) CoUninitialize();
@@ -300,9 +376,9 @@ static void recorder_reset(void) {
 }
 
 // Starts recording an area given in physical pixels. Returns 0 once frames are being written,
-// RECORD_* above, or a failed HRESULT.
+// RECORD_* above, or a failed HRESULT. `audio` takes SOUND_* flags.
 int32_t anyshot_os_record_start(const char *path, int32_t x, int32_t y, uint32_t w, uint32_t h,
-                                uint32_t out_w, uint32_t out_h, uint32_t fps, uint32_t bitrate) {
+                                uint32_t out_w, uint32_t out_h, uint32_t fps, uint32_t bitrate, uint32_t audio) {
     if (g_rec.thread) return RECORD_BUSY;
     if (!path || !w || !h || out_w < 2 || out_h < 2 || !fps) return E_INVALIDARG;
     if (!load_media_foundation(&g_rec.mf)) return RECORD_NO_MEDIA_FOUNDATION;
@@ -316,6 +392,7 @@ int32_t anyshot_os_record_start(const char *path, int32_t x, int32_t y, uint32_t
     g_rec.out_h = (int)(out_h & ~1u);
     g_rec.fps = fps;
     g_rec.bitrate = bitrate;
+    g_rec.audio = audio;
     g_rec.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_rec.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (g_rec.ready && g_rec.stop) g_rec.thread = CreateThread(NULL, 0, record_thread, &g_rec, 0, NULL);
@@ -330,7 +407,8 @@ int32_t anyshot_os_record_start(const char *path, int32_t x, int32_t y, uint32_t
         recorder_reset();
         return hr;
     }
-    return 0;
+    uint32_t missing = audio & ~g_rec.audio;
+    return missing ? (int32_t)(RECORD_LACKS_SOUND + missing) : 0;
 }
 
 // Ends the recording and waits for the file to be complete. Returns 0 or a failed HRESULT.

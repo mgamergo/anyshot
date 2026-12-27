@@ -2,7 +2,6 @@
 - Much smaller: the Windows installer is about 2 MB instead of 141 MB
 - Your settings, history and start at login carry over
 - If you upload captures, enter your upload password or key again once
-- Recordings on Windows have no sound yet
 
 ## Updating
 

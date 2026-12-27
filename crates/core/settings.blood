@@ -335,8 +335,22 @@ pub struct ToolSettings {
     pub spotlight_dim: u64 = 55
     pub magnify_zoom_tenths: u64 = 20
     pub stamp_size: u64 = 48
-    pub stamp: str = "!"
+    pub stamp: str = "👆"
     pub enabled_tools: Vec<str> = []
+}
+
+/// Stamps of the stamp tool, in the order of crates/engine/native/stamps.c.
+pub fn quick_stamps() -> Vec<str> {
+    ["👆", "👇", "👈", "👉", "✅", "❌", "⚠️", "❓", "🔥", "🐛", "👀", "💡", "🎯", "⭐", "❤️", "👍", "👎"]
+}
+
+/// Place of a stamp in `quick_stamps()`, with or without its emoji variation mark.
+pub fn stamp_index(stamp: str) -> Option<u64> {
+    let all = quick_stamps()
+    for i in 0..all.len() {
+        if all[i] == stamp || all[i] == "${stamp}\u{FE0F}" { return .Some(i) }
+    }
+    .None
 }
 
 pub fn all_tool_ids() -> Vec<ToolId> {
@@ -465,6 +479,7 @@ pub fn normalize_settings(move s: Settings) -> Settings {
     s.tools.text_size = clamp_u64(s.tools.text_size, 8, 200)
     s.tools.spotlight_dim = clamp_u64(s.tools.spotlight_dim, 10, 95)
     s.tools.magnify_zoom_tenths = clamp_u64(s.tools.magnify_zoom_tenths, 11, 60)
+    if stamp_index(s.tools.stamp) is .None { s.tools.stamp = "👆" }
     s.tools.stamp_size = clamp_u64(s.tools.stamp_size, 16, 256)
     s.recording.fps = clamp_u64(s.recording.fps, 5, 60)
     s.scroll_max_height = clamp_u64(s.scroll_max_height, 1000, 100_000)

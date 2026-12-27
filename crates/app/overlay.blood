@@ -56,6 +56,8 @@ pub enum OverlayMsg {
     SelectColor(str)
     SetStroke(i64)
     SetCensorMode(anyshot.core.CensorMode)
+    SetStamp(str)
+    SetStampSize(i64)
     ToggleBeautify
     Undo
     Redo
@@ -129,6 +131,9 @@ pub struct OverlayState {
     pub text_size: f64 = 28.0
     pub text_style: anyshot.engine.TextStyle = anyshot.engine.TextStyle {}
     pub magnify_zoom: f64 = 2.0
+    pub stamp: str = "👆"
+    pub stamp_size: u64 = 48
+    pub stamp_images: Vec<ui.ImageId> = []
     pub beautify_enabled: bool = false
     pub store: anyshot.engine.DocStore
     pub next_number: u64 = 1
@@ -145,6 +150,7 @@ pub fn OverlayState.new(
     move windows: Vec<anyshot.core.Rect>,
     settings: anyshot.core.Settings,
     last_selection: Option<anyshot.core.Rect>,
+    system_light: bool = false,
 ) -> OverlayState {
     let vw = monitor.logical_width()
     let vh = monitor.logical_height()
@@ -165,7 +171,7 @@ pub fn OverlayState.new(
         instant_preview: settings.capture.instant_preview
         can_upload: can_upload(settings)
         hide_instructions: settings.capture.hide_instructions
-        look: Look.of(theme_of(settings), settings.general.accent)
+        look: Look.of(theme_of(settings, system_light), settings.general.accent)
         enabled_tools: tools
         color: settings.tools.color.clone()
         stroke_width: settings.tools.stroke_width
@@ -176,6 +182,8 @@ pub fn OverlayState.new(
         text_size: settings.tools.text_size.to_f64()
         text_style: text_style_of(settings.tools)
         magnify_zoom: settings.tools.magnify_zoom_tenths.to_f64() / 10.0
+        stamp: settings.tools.stamp.clone()
+        stamp_size: settings.tools.stamp_size
         beautify_enabled: settings.capture.auto_beautify_enabled && settings.capture.auto_beautify_area
         store: anyshot.engine.DocStore.new(move doc)
     }
@@ -274,6 +282,8 @@ pub fn on_overlay_msg(
         .SelectColor(hex) => s.color = hex
         .SetStroke(x) => s.stroke_width = std.num.clamp(x, 1, 30).to_u64()
         .SetCensorMode(m) => s.censor_mode = m
+        .SetStamp(x) => s.stamp = x
+        .SetStampSize(x) => s.stamp_size = std.num.clamp(x, 16, 256).to_u64()
         .ToggleBeautify => s.beautify_enabled = !s.beautify_enabled
         .Undo => {
             if s.store.undo() { s.recompose_display() }
@@ -353,6 +363,7 @@ pub fn on_overlay_msg(
                             id, s.active_tool, p_img, p_img, [],
                             s.color, s.stroke_width.to_f64() * map.scale_x(),
                             s.line_style, s.fill_mode, s.censor_mode, s.spotlight_dim, s.magnify_zoom, num,
+                            s.stamp, s.stamp_size.to_f64() * map.scale_x(),
                         )
                         if ann_opt is .Some(ann) {
                             s.store.add(move ann)
@@ -464,6 +475,7 @@ pub fn on_overlay_msg(
                         id, s.active_tool, a_img, b_img, path_img.view_of(),
                         s.color, s.stroke_width.to_f64() * map.scale_x(),
                         s.line_style, s.fill_mode, s.censor_mode, s.spotlight_dim, s.magnify_zoom, num,
+                            s.stamp, s.stamp_size.to_f64() * map.scale_x(),
                     )
                     s.drag_path = []
                     if ann_opt is .Some(ann) {
@@ -517,6 +529,7 @@ priv fn overlay_tools(s: OverlayState) -> Vec<OvTool> {
         OvTool { tool: .Censor, icon: .Censor, key: "ot_cen", tip: "Censor (X)" }
         OvTool { tool: .Spotlight, icon: .Spotlight, key: "ot_spt", tip: "Spotlight" }
         OvTool { tool: .Magnify, icon: .Magnify, key: "ot_mag", tip: "Magnifier" }
+        OvTool { tool: .Stamp, icon: .Stamp, key: "ot_stm", tip: "Stamp (G)" }
         OvTool { tool: .Measure, icon: .Measure, key: "ot_mea", tip: "Measure" }
     ]
     all.filter { t => s.enabled_tools.is_tool_enabled(t.tool) || t.tool == s.active_tool }
@@ -540,6 +553,9 @@ priv fn draw_overlay_options(s: OverlayState, mut v: ui.View<OverlayMsg>, lk: Lo
                 seg_item(mut v, "b", "Blur", s.censor_mode == .Blur, lk, .SetCensorMode(.Blur))
                 seg_item(mut v, "c", "Solid", s.censor_mode == .Solid, lk, .SetCensorMode(.Solid))
             }
+        } else if s.active_tool == .Stamp {
+            stamp_choices(mut v, s.stamp_images, s.stamp, lk, { x => .SetStamp(x.clone()) })
+            slider_row(mut v, "stamp_size", "", "${s.stamp_size}", s.stamp_size.to_i64(), 16, 256, 1, 0.0, 96.0, lk, { x, _ => .SetStampSize(x) })
         } else {
             let presets = anyshot.core.default_preset_colors()
             let known = false
@@ -588,6 +604,7 @@ pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_act
                 v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, .SelectTool(.Censor))
                 v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .SelectTool(.Text))
                 v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .SelectTool(.Number))
+                v.key(ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .SelectTool(.Stamp))
                 v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .ToggleBeautify)
             }
         }
@@ -743,7 +760,8 @@ pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_act
                 } else {
                     let tools = overlay_tools(s)
                     let bar_w = (tools.len() + 3).to_f64() * 34.0 + 21.0
-                    let options = overlay_uses_color(s.active_tool) || s.active_tool == .Censor
+                    if s.active_tool == .Stamp { bar_w = bar_w.max(STAMP_BAR_W) }
+                    let options = overlay_uses_color(s.active_tool) || s.active_tool == .Censor || s.active_tool == .Stamp
                     let bar_h: f64 = if options { 86.0 } else { 42.0 }
                     let (x, y) = bar_spot(sel, bar_w, bar_h, vw.to_f64(), vh.to_f64())
                     placed(mut v, "ov_bar_wrap", x, y) { mut v =>
@@ -841,13 +859,30 @@ priv fn v_sep(mut v: ui.View<OverlayMsg>, key: str, lk: Look) {
     }
 }
 
-/// Runs the fullscreen native layer-shell Capture Overlay on the focused monitor and returns the user's chosen outcome.
+priv const STAMP_BAR_W: f64 = 638.0
 const OVERLAY_TITLE: str = "anyshot — Capture"
 
+/// Keeps the tool settings chosen on the overlay. Says whether any of them changed.
+priv fn keep_tool_choices(s: OverlayState, mut t: anyshot.core.ToolSettings) -> bool {
+    let censor = s.censor_mode.as_str()
+    if t.color == s.color && t.stroke_width == s.stroke_width && t.censor_mode == censor && t.stamp == s.stamp && t.stamp_size == s.stamp_size {
+        return false
+    }
+    t.color = s.color.clone()
+    t.stroke_width = s.stroke_width
+    t.censor_mode = censor
+    t.stamp = s.stamp.clone()
+    t.stamp_size = s.stamp_size
+    true
+}
+
+/// Runs the fullscreen native layer-shell Capture Overlay on the focused monitor and returns the user's chosen outcome.
 pub fn run_capture_overlay(
     mode: OverlayMode,
-    settings: anyshot.core.Settings,
+    mut settings: anyshot.core.Settings,
+    mut settings_changed: bool,
     last_selection: Option<anyshot.core.Rect>,
+    system_light: bool,
 ) -> OverlayOutcome
     needs { std.sys.Stdio, anyshot.engine.TextOs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
 {
@@ -865,10 +900,10 @@ pub fn run_capture_overlay(
     let vh = mon.logical_height().to_f32()
     let corner = mon.origin()
     let placed = mon.clone_info()
-    let theme = theme_of(settings)
+    let theme = theme_of(settings, system_light)
     let quick = settings.capture.quick_action.clone()
 
-    let state = OverlayState.new(mode, move mon, move frame, move wins, settings, last_selection)
+    let state = OverlayState.new(mode, move mon, move frame, move wins, settings, last_selection, system_light)
 
     // Open true edge-to-edge Wayland layer-shell overlay (or borderless topmost fullscreen panel on Windows).
     let sh = ui.Window.open_layer(
@@ -910,6 +945,7 @@ pub fn run_capture_overlay(
     let done = false
     defer { if !done { drv.abort(mut scene) } }
     loop {
+        if state.active_tool == .Stamp && state.stamp_images.is_empty() { state.stamp_images = upload_stamps(mut sh) }
         if state.tex_dirty {
             state.bg_image = sh.replace_image(
                 state.bg_image,
@@ -936,6 +972,7 @@ pub fn run_capture_overlay(
         }
     }
     done = true
+    if keep_tool_choices(state, mut settings.tools) { settings_changed = true }
 
     if state.finished == .None || state.finished == .Cancelled {
         return .Cancelled

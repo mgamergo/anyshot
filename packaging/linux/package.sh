@@ -30,6 +30,7 @@ done
 install -Dm644 resources/icon-256.png "$app/anyshot.png"
 install -Dm644 LICENSE "$app/LICENSE"
 install -Dm644 "$TOOLS/ffmpeg-LICENSE.txt" "$app/ffmpeg-LICENSE.txt"
+install -Dm644 crates/engine/native/stamps/LICENSE.txt "$app/noto-emoji-LICENSE.txt"
 strip --strip-unneeded "$app/anyshot" "$app/libwgpu_native.so"
 for f in "$app/anyshot" "$app/ffmpeg" "$app"/lib*.so*; do patchelf --set-rpath '$ORIGIN' "$f"; done
 

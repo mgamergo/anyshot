@@ -6,6 +6,7 @@ extern service TextOs {
         @ptr mut px: [u8], w: u32, h: u32, @ptr utf8: [u8], len: u32, x: i32, y: i32,
         size: u32, font: u32, flags: u32, fill: u32, outline_w: u32, outline: u32,
     ) -> i32 = "anyshot_text_line"
+    fn stamp(ix: u32, @ptr mut out: [u8], cap: u64) -> u64 = "anyshot_text_stamp"
 }
 
 pub const WEIGHT_NORMAL: u32 = 0
@@ -48,6 +49,32 @@ pub fn draw_text(
         mut frame.data, w, h, raw.view_of(), raw.len().to_u32(), sixty_fourths(x), sixty_fourths(y),
         sixty_fourths(size).to_u32(), font_ix(font), flags, packed(fill), sixty_fourths(outline_w).to_u32(), packed(outline),
     )
+}
+
+/// Picture of a stamp of `quick_stamps()`.
+pub fn stamp_picture(ix: u64) -> Option<RgbaFrame> needs { anyshot.engine.TextOs } {
+    let png = Vec.filled<u8>(65_536, 0)
+    let len = TextOs.stamp(ix.to_u32(), mut png, 65_536)
+    if len == 0 || len > png.len() { return .None }
+    (try decode_image_bytes(png.view_of()[0..len])).ok()
+}
+
+/// A small picture of a stamp for the toolbars.
+pub fn stamp_icon(ix: u64, side: u64) -> RgbaFrame needs { anyshot.engine.TextOs } {
+    let out = RgbaFrame.new(side, side)
+    if stamp_picture(ix) is .Some(pic) { draw_picture(mut out, pic, 0.0, 0.0, side.to_f64()) }
+    out
+}
+
+/// Draws a stamp `size` pixels wide, centred on (`cx`, `cy`).
+priv fn draw_stamp(mut out: RgbaFrame, cx: f64, cy: f64, label: str, size: f64) needs { anyshot.engine.TextOs } {
+    if anyshot.core.stamp_index(label) is .Some(ix) {
+        if stamp_picture(ix) is .Some(pic) {
+            draw_picture(mut out, pic, cx - size * 0.5, cy - size * 0.5, size)
+            return
+        }
+    }
+    draw_label(mut out, cx, cy, label, size, WEIGHT_NORMAL, anyshot.core.Rgba8.rgb(17, 17, 17))
 }
 
 /// Draws a short label in the interface font, centred on (`cx`, `cy`).

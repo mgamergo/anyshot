@@ -30,7 +30,7 @@ struct ToolDef {
     tip: str
 }
 
-/// Tools of the editor strip in the original's order. Stamps are left out until they can be drawn.
+/// Tools of the editor strip in the original's order.
 priv fn editor_tools() -> Vec<ToolDef> {
     [
         ToolDef { tool: .Select, icon: .Select, key: "t_sel", tip: "Select and move (V)" }
@@ -45,6 +45,7 @@ priv fn editor_tools() -> Vec<ToolDef> {
         ToolDef { tool: .Censor, icon: .Censor, key: "t_censor", tip: "Censor (B)" }
         ToolDef { tool: .Spotlight, icon: .Spotlight, key: "t_spot", tip: "Spotlight (H)" }
         ToolDef { tool: .Magnify, icon: .Magnify, key: "t_mag", tip: "Magnifier" }
+        ToolDef { tool: .Stamp, icon: .Stamp, key: "t_stamp", tip: "Stamp (G)" }
         ToolDef { tool: .Picker, icon: .Picker, key: "t_pick", tip: "Colour picker (I)" }
         ToolDef { tool: .Measure, icon: .Measure, key: "t_meas", tip: "Measure" }
     ]
@@ -109,6 +110,7 @@ priv fn editor_shortcuts(s: AppState, mut v: ui.View<Msg>, zoom: f64) {
         v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .SelectTool(.Censor))
         v.key(ui.KeyIn.Char { ch: 'h' }, ui.Mods {}, .SelectTool(.Spotlight))
         v.key(ui.KeyIn.Char { ch: 'i' }, ui.Mods {}, .SelectTool(.Picker))
+        v.key(ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .SelectTool(.Stamp))
     }
 }
 
@@ -218,6 +220,10 @@ priv fn draw_options(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, x0:
             }
             .Spotlight => dial_inline(s, mut v, "dim", "Dim", "${s.settings.tools.spotlight_dim}%", .SpotlightDim, lk)
             .Magnify => dial_inline(s, mut v, "zoom", "Zoom", tenths(s.settings.tools.magnify_zoom_tenths), .MagnifyZoom, lk)
+            .Stamp => {
+                stamp_choices(mut v, s.stamp_images, s.settings.tools.stamp, lk, { x => .SetStamp(x.clone()) })
+                dial_inline(s, mut v, "size", "Size", "${s.settings.tools.stamp_size}", .StampSize, lk)
+            }
             .Picker => v.text("hint", "Click a pixel to use its colour", hint)
             _ => {}
         }
@@ -300,7 +306,7 @@ priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
     let win_w = if vp.w > 100.0 { vp.w } else { 1120.0 }
     let win_h = if vp.h > 100.0 { vp.h } else { 720.0 }
     // The options bar moves under the tools when the window is too narrow for both.
-    let stacked = win_w < 1140.0
+    let stacked = win_w < (if s.active_tool == .Stamp { 1510.0 } else { 1174.0 })
     let tools_h: f32 = if stacked { 108.0 } else { 58.0 }
     let canvas_w = win_w.to_f64()
     let canvas_h = (win_h - TOPBAR_H - tools_h - 1.0).max(120.0).to_f64()

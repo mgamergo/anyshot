@@ -37,4 +37,5 @@ package() {
     install -Dm644 resources/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/anyshot.png"
   fi
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 crates/engine/native/stamps/LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/noto-emoji-LICENSE.txt"
 }

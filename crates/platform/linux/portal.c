@@ -651,3 +651,37 @@ uint32_t anyshot_portal_set_hotkeys(const char *table, int *managed) {
     pthread_mutex_unlock(&g_run_lock);
     return 0;
 }
+
+// Whether the desktop asks apps for a light look: 1 yes, 0 no or unknown.
+int32_t anyshot_os_prefers_light(void) {
+    static time_t retry_after;
+    static int32_t last;
+    time_t now = time(NULL);
+    if (now < retry_after) return last;
+    DBusConnection *c = dbus_bus_get(DBUS_BUS_SESSION, NULL);
+    DBusMessage *m = c ? dbus_message_new_method_call(PORTAL_NAME, PORTAL_PATH, "org.freedesktop.portal.Settings", "Read") : NULL;
+    DBusMessage *r = NULL;
+    if (m) {
+        const char *space = "org.freedesktop.appearance", *key = "color-scheme";
+        dbus_message_append_args(m, DBUS_TYPE_STRING, &space, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID);
+        r = dbus_connection_send_with_reply_and_block(c, m, 1000, NULL);
+        dbus_message_unref(m);
+    }
+    if (c) dbus_connection_unref(c);
+    DBusMessageIter it, in;
+    if (!r || !dbus_message_iter_init(r, &it)) {
+        // Without a portal every try would hold the app up for a moment.
+        retry_after = now + 60;
+        if (r) dbus_message_unref(r);
+        return last;
+    }
+    while (dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+        dbus_message_iter_recurse(&it, &in);
+        it = in;
+    }
+    dbus_uint32_t scheme = 1; // 0 no preference, 1 dark, 2 light
+    if (dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_UINT32) dbus_message_iter_get_basic(&it, &scheme);
+    dbus_message_unref(r);
+    last = scheme != 1;
+    return last;
+}

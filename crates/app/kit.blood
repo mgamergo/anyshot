@@ -307,6 +307,39 @@ pub fn seg_icon<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, icon: Ico
     }
 }
 
+/// The stamps to choose from, with their pictures in the order of `quick_stamps()`.
+pub fn stamp_choices<M: std.Clone>(mut v: ui.View<M>, images: Vec<ui.ImageId>, chosen: str, lk: Look, pick: |str| -> M) {
+    let all = anyshot.core.quick_stamps()
+    let bx = seg_box(mut v, lk)
+    v.row("stamps", bx) { mut v =>
+        for i in 0..all.len() {
+            let on = all[i] == chosen
+            v.stack("s$i", ui.Box { w: .Fixed { pt: STAMP_CELL }, h: .Fixed { pt: STAMP_CELL } }) { mut v =>
+                let pad = v.style(ui.Style { pad: ui.Insets.all(4.0) })
+                v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+                    v.decorative()
+                    if i < images.len() { v.image("img", ui.Size { w: 18.0, h: 18.0 }, images[i]) }
+                }
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 6.0
+                    border_w: if on { 2.0 } else { 0.0 }, border: .Some(lk.accent)
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(lk.hover)
+                })
+                v.button_box("action", "Stamp ${all[i]}", .Fill, .Fill, st, pick(all[i].clone()))
+            }
+        }
+    }
+}
+
+priv const STAMP_CELL: f32 = 26.0
+
+/// Uploads the pictures for `stamp_choices`.
+pub fn upload_stamps(mut w: ui.Window) -> Vec<ui.ImageId> needs { ui.WindowHost, anyshot.engine.TextOs } {
+    let out: Vec<ui.ImageId> = []
+    for i in 0..anyshot.core.quick_stamps().len() { out.push(put_image(mut w, ui.ImageId.none(), anyshot.engine.stamp_icon(i, 54))) }
+    out
+}
+
 priv const THUMB: f32 = 14.0
 
 /// Horizontal slider. `on_change` gets the new value and whether the edit is finished:

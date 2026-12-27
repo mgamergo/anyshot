@@ -519,6 +519,10 @@ priv fn sync_control_images(mut state: AppState, mut runner: ui.app.Runner<WinId
     changed
 }
 
+priv fn read_system_theme(mut state: AppState) needs { anyshot.platform.NativeOs } {
+    if state.settings.general.toolbar_theme == "system" { state.system_light = anyshot.platform.prefers_light() }
+}
+
 priv fn save_settings_if_dirty(mut state: AppState) needs { std.sys.Fs, std.sys.Stdio } {
     if !state.settings_dirty { return }
     state.settings_dirty = false
@@ -537,6 +541,7 @@ priv fn sync_window_images(mut state: AppState, mut runner: ui.app.Runner<WinId,
         state.editor_image = ui.ImageId.none()
         state.editor_image_dirty = true
         state.beautify_preset_images = []
+        state.stamp_images = []
         state.beautify_presets_uploaded = false
         state.custom_grad_image = ui.ImageId.none()
         state.grad_track_image = ui.ImageId.none()
@@ -574,6 +579,10 @@ priv fn sync_window_images(mut state: AppState, mut runner: ui.app.Runner<WinId,
         if !state.beautify_presets_uploaded {
             let _ = runner.with_window(.Editor, { mut w => state.beautify_preset_images = upload_presets(mut w) })
             state.beautify_presets_uploaded = true
+            ed_changed = true
+        }
+        if state.active_tool == .Stamp && state.stamp_images.is_empty() {
+            let _ = runner.with_window(.Editor, { mut w => state.stamp_images = upload_stamps(mut w) })
             ed_changed = true
         }
         let dark = state.look().dark
@@ -1066,7 +1075,12 @@ pub fn main() -> u8 {
                 if ov_mode == .Screen {
                     capture_screen(mut state, mut hist)
                 } else {
-                    let outcome = run_capture_overlay(ov_mode, state.settings, state.last_selection)
+                    read_system_theme(mut state)
+                    let outcome = run_capture_overlay(ov_mode, mut state.settings, mut state.settings_dirty, state.last_selection, state.system_light)
+                    if state.settings_dirty {
+                        state.adopt_tool_settings()
+                        save_settings_if_dirty(mut state)
+                    }
                     apply_overlay_outcome(mut state, mut hist, move outcome)
                 }
                 // Shortcuts pressed while the overlay was up would start a second capture now.
@@ -1111,6 +1125,7 @@ pub fn main() -> u8 {
             state.pin_image = ui.ImageId.none()
             state.pin_image_dirty = true
             state.beautify_preset_images = []
+            state.stamp_images = []
             state.beautify_presets_uploaded = false
             state.custom_grad_image = ui.ImageId.none()
             state.grad_track_image = ui.ImageId.none()
@@ -1129,6 +1144,7 @@ pub fn main() -> u8 {
             if state.show_editor && !state.settings.capture.remember_last_tool { state.active_tool = .Arrow }
             if state.show_settings && state.settings_tab == .Uploads { refresh_upload_keys(mut state) }
 
+            read_system_theme(mut state)
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
             bind_runner_fonts(mut runner)
@@ -1152,6 +1168,7 @@ pub fn main() -> u8 {
             let rec_start_ns = std.sys.Clock.now()
             let last_gif_ns: u64 = 0
             let float_start_ns = std.sys.Clock.now()
+            let theme_read_ns = float_start_ns
 
             let opened = false
             let pin_placed = false
@@ -1397,6 +1414,12 @@ pub fn main() -> u8 {
                             if !state.has_any_window_open() { runner.request_quit() }
                         }
                     }
+                }
+                if state.settings.general.toolbar_theme == "system" && now_ns - theme_read_ns >= 1_000_000_000u64 {
+                    theme_read_ns = now_ns
+                    let before = state.system_light
+                    read_system_theme(mut state)
+                    if before != state.system_light { runner.invalidate_all() }
                 }
                 if state.show_floating && !state.show_editor {
                     let dismiss = state.settings.capture.thumbnail_dismiss_seconds

@@ -1052,3 +1052,11 @@ uint64_t anyshot_os_ask_save(const char *folder, const char *name) {
     int len = WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), NULL, NULL);
     return len > 1 ? hold_bytes(utf8, (uint64_t)len - 1) : UINT64_MAX;
 }
+
+// Whether Windows is set to light apps: 1 yes, 0 no.
+int32_t anyshot_os_prefers_light(void) {
+    DWORD light = 1, size = sizeof light;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size);
+    return light != 0;
+}

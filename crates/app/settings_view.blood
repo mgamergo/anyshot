@@ -680,10 +680,8 @@ priv fn page_recording(s: AppState, mut v: ui.View<Msg>, lk: Look) {
     let r = s.settings.recording
     line_select(s, mut v, "r_fps", "Frame rate", "", .RecordingFps, lk)
     line_select(s, mut v, "r_qual", "Video quality", "", .RecordingQuality, lk)
-    if anyshot.platform.records_sound() {
-        line_check(mut v, "r_sys", "Record computer audio", "", r.system_audio, .RecordingSystemAudio, lk)
-        line_check(mut v, "r_mic", "Record the microphone", "", r.microphone, .RecordingMicrophone, lk)
-    }
+    line_check(mut v, "r_sys", "Record computer audio", "", r.system_audio, .RecordingSystemAudio, lk)
+    line_check(mut v, "r_mic", "Record the microphone", "", r.microphone, .RecordingMicrophone, lk)
     line_field(mut v, "r_dir", "Recording folder", "Empty uses the anyshot folder in your videos", r.save_dir, .RecordingSaveDir, lk)
     line_field(mut v, "r_tpl", "File name", "", r.filename_template, .RecordingFilenameTemplate, lk)
     line_check(mut v, "r_ctl", "Show recording controls", "Timer and stop button. GIFs always show them", r.show_controls, .RecordingShowControls, lk)

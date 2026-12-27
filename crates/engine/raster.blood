@@ -594,7 +594,7 @@ pub fn render_annotations(base: RgbaFrame, doc: Doc) -> RgbaFrame needs { anysho
                 draw_circle_ring(mut out, m.at.x, m.at.y, m.radius, 3.0 * doc.unit, ring_c)
             }
             .Stamp(st) => {
-                draw_label(mut out, st.at.x, st.at.y, st.label, st.size, WEIGHT_NORMAL, anyshot.core.Rgba8.rgb(17, 17, 17))
+                draw_stamp(mut out, st.at.x, st.at.y, st.label, st.size)
             }
             _ => {}
         }
@@ -964,6 +964,51 @@ pub fn shrink_frame(src: RgbaFrame, k: f64) -> RgbaFrame {
         }
     }
     out
+}
+
+/// Draws `pic` scaled to `side` pixels across, with its top left corner at (`x0`, `y0`).
+pub fn draw_picture(mut out: RgbaFrame, pic: RgbaFrame, x0: f64, y0: f64, side: f64) {
+    if !(side >= 1.0) || pic.width == 0 || pic.height == 0 { return }
+    let k = pic.width.to_f64() / side
+    let taps = k.ceil().clamp(1.0, 16.0).to_u64()
+    let step = k / taps.to_f64()
+    let y = std.num.max(y0.floor().to_i64(), 0)
+    let y_end = std.num.min((y0 + side).ceil().to_i64(), out.height.to_i64())
+    let x_end = std.num.min((x0 + side).ceil().to_i64(), out.width.to_i64())
+    while y < y_end {
+        let x = std.num.max(x0.floor().to_i64(), 0)
+        while x < x_end {
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            let a = 0.0
+            for ty in 0..taps {
+                let sy = (y.to_f64() - y0) * k + (ty.to_f64() + 0.5) * step - 0.5
+                let fy = sy - sy.floor()
+                for tx in 0..taps {
+                    let sx = (x.to_f64() - x0) * k + (tx.to_f64() + 0.5) * step - 0.5
+                    let fx = sx - sx.floor()
+                    for corner in 0..4u64 {
+                        let px = sx.floor().to_i64() + (corner % 2).to_i64()
+                        let py = sy.floor().to_i64() + (corner / 2).to_i64()
+                        if px < 0 || py < 0 || px >= pic.width.to_i64() || py >= pic.height.to_i64() { continue }
+                        let at = (py.to_u64() * pic.width + px.to_u64()) * 4
+                        let part = (if corner % 2 == 1 { fx } else { 1.0 - fx }) * (if corner / 2 == 1 { fy } else { 1.0 - fy }) * pic.data[at + 3].to_f64()
+                        r += pic.data[at].to_f64() * part
+                        g += pic.data[at + 1].to_f64() * part
+                        b += pic.data[at + 2].to_f64() * part
+                        a += part
+                    }
+                }
+            }
+            if a > 0.0 {
+                let c = anyshot.core.Rgba8.rgb((r / a).round().to_u8(), (g / a).round().to_u8(), (b / a).round().to_u8())
+                blend_pixel(mut out, x, y, c, (a / (taps * taps).to_f64()).round().clamp(0.0, 255.0).to_u8())
+            }
+            x += 1
+        }
+        y += 1
+    }
 }
 
 /// Full composition pipeline: crop -> color adjustments -> annotations -> beautify frame.

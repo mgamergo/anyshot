@@ -189,6 +189,7 @@ Section "${APP_NAME} (required)" SecCore
   File "anyshot.ico"
   File "..\..\LICENSE"
   File "..\..\README.md"
+  File "/oname=noto-emoji-LICENSE.txt" "..\..\crates\engine\native\stamps\LICENSE.txt"
 
   ; The same place as before, so a pinned entry keeps working.
   CreateShortcut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\anyshot.ico" 0
@@ -254,6 +255,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\anyshot.ico"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\noto-emoji-LICENSE.txt"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\Uninstall ${APP_NAME}.exe"
   RMDir "$INSTDIR"
