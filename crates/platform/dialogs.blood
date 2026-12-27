@@ -86,7 +86,8 @@ hyprctl dispatch "hl.dsp.window.resize({ x = $$5, y = $$6, $$w })"
 hyprctl dispatch "hl.dsp.window.move({ x = $$3, y = $$4, $$w })"
 hyprctl dispatch setfloating "class:^$$1\\$$"
 hyprctl dispatch resizewindowpixel "exact $$5 $$6,class:^$$1\\$$"
-hyprctl dispatch movewindowpixel "exact $$3 $$4,class:^$$1\\$$") >/dev/null 2>&1 &
+hyprctl dispatch movewindowpixel "exact $$3 $$4,class:^$$1\\$$"
+[ "$$7" = focus ] && { hyprctl dispatch "hl.dsp.focus({ $$w })"; hyprctl dispatch focuswindow "class:^$$1\\$$"; }) >/dev/null 2>&1 &
 """
 
 const SWAY_PLACE: str = """
@@ -95,13 +96,13 @@ const SWAY_PLACE: str = """
 
 /// Floats a window at a place on the Wayland desktops that let us ask. Elsewhere the window has to
 /// move itself.
-pub fn place_floating(class: str, title: str, x: i64, y: i64, w: u64, h: u64) needs { std.sys.Env, std.sys.Process } {
+pub fn place_floating(class: str, title: str, x: i64, y: i64, w: u64, h: u64, focus: bool) needs { std.sys.Env, std.sys.Process } {
     let script = match detect_session() {
         .WaylandHyprland => HYPR_PLACE
         .WaylandSway => SWAY_PLACE
         _ => return
     }
     let cmd = std.sys.command("sh")
-    for a in ["-c", script, "anyshot", class.clone(), title.clone(), "$x", "$y", "$w", "$h"] { cmd.args.push(a.clone()) }
+    for a in ["-c", script, "anyshot", class.clone(), title.clone(), "$x", "$y", "$w", "$h", if focus { "focus" } else { "" }] { cmd.args.push(a.clone()) }
     let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
 }

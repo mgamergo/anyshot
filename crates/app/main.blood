@@ -259,6 +259,26 @@ priv fn capture_screen(mut state: AppState, mut hist: anyshot.storage.HistorySto
     state.last_selection = area
 }
 
+/// Tiling desktops would stretch these windows over a whole workspace.
+priv fn float_in_middle(id: WinId) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    if anyshot.platform.places_panels() { return }
+    let (class, title, size) = match id {
+        .Editor => ("anyshot-editor", "Anyshot Editor", EDITOR_SIZE)
+        .Settings => ("anyshot-settings", "Anyshot Settings", SETTINGS_SIZE)
+        .History => ("anyshot-history", "Anyshot History", HISTORY_SIZE)
+        .Ocr => ("anyshot-ocr", "Anyshot OCR", OCR_SIZE)
+        .Upload => ("anyshot-upload", "Anyshot Upload", UPLOAD_SIZE)
+        _ => return
+    }
+    let mon = anyshot.platform.focused_monitor()
+    let at = mon.origin()
+    let w = std.num.min(size.w.to_f64(), mon.logical_width() - 40.0)
+    let h = std.num.min(size.h.to_f64(), mon.logical_height() - 80.0)
+    let x = at.x + (mon.logical_width() - w) / 2.0
+    let y = at.y + (mon.logical_height() - h) / 2.0
+    anyshot.platform.place_floating(class, title, x.to_i64(), y.to_i64(), w.to_u64(), h.to_u64(), true)
+}
+
 priv fn act_on_preview(mut state: AppState, asked: FloatingOutcome)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, anyshot.platform.NativeOs, anyshot.engine.TextOs }
 {
@@ -1095,6 +1115,7 @@ pub fn main() -> u8 {
 
             let opened = false
             let pin_placed = false
+            let floated: Vec<WinId> = []
             // Holds the preview window while it is open.
             let panels: Vec<PreviewPanel> = []
             defer { for i in 0..panels.len() { panels[i].sh.close() } }
@@ -1270,7 +1291,10 @@ pub fn main() -> u8 {
                         panels.clear()
                         runner.set_idle_wait_ms(if std.os.target() is .Windows { 120u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
                     }
-                    if step is .Done(out) { act_on_preview(mut state, out) }
+                    if step is .Done(out) {
+                        act_on_preview(mut state, out)
+                        runner.invalidate_all()
+                    }
                 }
                 if !state.show_pin {
                     pin_placed = false
@@ -1280,7 +1304,16 @@ pub fn main() -> u8 {
                     if anyshot.platform.places_panels() {
                         let _ = runner.with_window(.Pin, { mut w => let _ = w.set_panel_origin(r.x.to_f32(), r.y.to_f32()) })
                     } else {
-                        anyshot.platform.place_floating("anyshot-pin", "Anyshot Pin", r.x.to_i64(), r.y.to_i64(), r.width.to_u64(), r.height.to_u64())
+                        anyshot.platform.place_floating("anyshot-pin", "Anyshot Pin", r.x.to_i64(), r.y.to_i64(), r.width.to_u64(), r.height.to_u64(), false)
+                    }
+                }
+                for id in [WinId.Editor, .Settings, .History, .Ocr, .Upload] {
+                    let was = floated.contains(id)
+                    if runner.is_open(id) && !was {
+                        floated.push(id)
+                        float_in_middle(id)
+                    } else if was && !runner.is_open(id) {
+                        floated = floated.filter { x => x != id }
                     }
                 }
                 if state.settings_dirty {
@@ -1291,10 +1324,12 @@ pub fn main() -> u8 {
                 if std.os.target() is .Windows {
                     if anyshot.platform.ipc_poll_message(state.ipc_fd) is .Some(raw) {
                         run_command_text(mut state, mut hist, raw)
+                        runner.invalidate_all()
                         if state.quit_app || state.pending_capture is .Some(_) || !state.has_any_window_open() { runner.request_quit() }
                     }
                     if anyshot.platform.tray_poll_actions() is .Some(raw) {
                         run_command_text(mut state, mut hist, raw)
+                        runner.invalidate_all()
                         if state.quit_app || state.pending_capture is .Some(_) || !state.has_any_window_open() { runner.request_quit() }
                     }
                 }

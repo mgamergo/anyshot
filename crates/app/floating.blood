@@ -340,7 +340,10 @@ pub fn step_preview_panel(
     }
     if app.previews.len() != p.st.cards.len() { return .Stale }
     for i in 0..p.st.cards.len() {
-        if p.st.cards[i].status != app.previews[i].status { p.st.cards[i].status = app.previews[i].status.clone() }
+        if p.st.cards[i].status != app.previews[i].status {
+            p.st.cards[i].status = app.previews[i].status.clone()
+            p.scene.invalidate()
+        }
     }
 
     // The countdown pauses while the pointer is over the previews.

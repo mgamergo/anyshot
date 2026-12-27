@@ -723,6 +723,12 @@ pub fn draw_window(win: WinId, s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+const EDITOR_SIZE: ui.app.Size = ui.app.Size { w: 1180.0, h: 760.0 }
+const HISTORY_SIZE: ui.app.Size = ui.app.Size { w: 720.0, h: 560.0 }
+const SETTINGS_SIZE: ui.app.Size = ui.app.Size { w: 840.0, h: 620.0 }
+const OCR_SIZE: ui.app.Size = ui.app.Size { w: 540.0, h: 420.0 }
+const UPLOAD_SIZE: ui.app.Size = ui.app.Size { w: 380.0, h: 150.0 }
+
 /// Declares open windows and IPC wake FDs to `ui.app.Runner`.
 pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     let theme = s.current_theme()
@@ -736,7 +742,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     if s.show_editor {
         sh.window_with(.Editor, "Anyshot Editor", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(860.0, 540.0)) }
+            kind: .Standard { initial_size: EDITOR_SIZE, min: .Some(ui.app.Size.new(860.0, 540.0)) }
             theme
         })
         sh.on_close(.CloseWindow(.Editor))
@@ -750,21 +756,21 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     if s.show_history {
         sh.window_with(.History, "Anyshot History", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(720.0, 560.0), min: .Some(ui.app.Size.new(560.0, 400.0)) }
+            kind: .Standard { initial_size: HISTORY_SIZE, min: .Some(ui.app.Size.new(560.0, 400.0)) }
             theme
         })
         sh.on_close(.CloseWindow(.History))
     }
     if s.show_settings {
         sh.window_with(.Settings, "Anyshot Settings", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(840.0, 620.0), min: .Some(ui.app.Size.new(720.0, 480.0)) }
+            kind: .Standard { initial_size: SETTINGS_SIZE, min: .Some(ui.app.Size.new(720.0, 480.0)) }
             theme
         })
         sh.on_close(.CloseWindow(.Settings))
     }
     if s.show_ocr {
         sh.window_with(.Ocr, "Anyshot OCR", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(540.0, 420.0) }
+            kind: .Standard { initial_size: OCR_SIZE }
             theme
         })
         sh.on_close(.CloseWindow(.Ocr))
@@ -786,7 +792,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     }
     if s.show_upload {
         sh.window_with(.Upload, "Anyshot Upload", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(380.0, 150.0), min: .Some(ui.app.Size.new(380.0, 150.0)) }
+            kind: .Standard { initial_size: UPLOAD_SIZE, min: .Some(UPLOAD_SIZE) }
             theme
         })
         sh.on_close(.CloseWindow(.Upload))

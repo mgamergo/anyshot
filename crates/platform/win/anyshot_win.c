@@ -1025,7 +1025,7 @@ uint64_t anyshot_os_ask_save(const char *folder, const char *name) {
     _snwprintf(ext, 16, L"%ls", dot);
     ext[15] = 0;
     // The dialog belongs to a program without a window, so without this it can open behind others.
-    HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"anyshot", WS_POPUP, GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2, 0, 0, NULL, NULL, NULL, NULL);
+    HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"anyshot", WS_POPUP, GetSystemMetrics(SM_CXSCREEN) / 2 - 320, GetSystemMetrics(SM_CYSCREEN) / 2 - 240, 0, 0, NULL, NULL, NULL, NULL);
     if (owner) { ShowWindow(owner, SW_SHOWNORMAL); SetForegroundWindow(owner); }
     OPENFILENAMEW o = {
         .lStructSize = sizeof(o), .hwndOwner = owner, .lpstrFilter = filter, .lpstrFile = file, .nMaxFile = 4096, .lpstrInitialDir = dir,
