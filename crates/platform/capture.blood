@@ -1,0 +1,939 @@
+/// Cross-platform OS FFI bindings and high-level capture, clipboard, OCR, IPC, and recorder backends.
+namespace anyshot.platform
+
+extern service NativeOs {
+    fn x11_probe(
+        x: i32,
+        y: i32,
+        req_w: u32,
+        req_h: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> u64 = "anyshot_os_x11_probe"
+    fn x11_grab(
+        x: i32,
+        y: i32,
+        req_w: u32,
+        req_h: u32,
+        @ptr mut buf: [u8],
+        buf_len: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> u64 = "anyshot_os_x11_grab"
+    fn ipc_send(sock_path: std.ffi.CStr, @ptr data: [u8], len: u64) -> i32 = "anyshot_os_ipc_send"
+    fn ipc_listen(sock_path: std.ffi.CStr) -> i32 = "anyshot_os_ipc_listen"
+    fn ipc_poll(listen_fd: i32, @ptr mut buf: [u8], buf_len: u64) -> u64 = "anyshot_os_ipc_poll"
+    fn ipc_close(listen_fd: i32, sock_path: std.ffi.CStr) = "anyshot_os_ipc_close"
+    fn notify(title: std.ffi.CStr, body: std.ffi.CStr) -> i32 = "anyshot_os_notify"
+    fn tray_start(icon_dir: std.ffi.CStr) -> i32 = "anyshot_os_tray_start"
+    fn tray_poll(@ptr mut buf: [u8], buf_len: u64) -> u64 = "anyshot_os_tray_poll"
+    fn tray_stop() = "anyshot_os_tray_stop"
+    fn set_hotkeys(table: std.ffi.CStr) -> u32 = "anyshot_os_set_hotkeys"
+    fn hotkeys_managed() -> i32 = "anyshot_os_hotkeys_managed"
+    fn focus_overlay() = "anyshot_os_focus_overlay"
+    fn pointer_over_app() -> i32 = "anyshot_os_pointer_over_app"
+    fn record_start(
+        path: std.ffi.CStr,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> i32 = "anyshot_os_record_start"
+    fn record_stop() -> i32 = "anyshot_os_record_stop"
+    fn wait_fds(fd1: i32, fd2: i32, timeout_ms: i32) -> i32 = "anyshot_os_wait_fds"
+    fn focused_monitor(
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_dpi_x100: u32,
+    ) -> i32 = "anyshot_os_focused_monitor"
+    fn set_autostart(enabled: i32) -> i32 = "anyshot_os_set_autostart"
+    fn clip_copy_rgba(@ptr rgba: [u8], w: u32, h: u32) -> i32 = "anyshot_os_clip_copy_rgba"
+    fn clip_copy_text(utf8: std.ffi.CStr) -> i32 = "anyshot_os_clip_copy_text"
+    fn prepare_display() = "anyshot_os_prepare_display"
+    fn desktop_layout(
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut desk_w: u32,
+        mut desk_h: u32,
+    ) -> i32 = "anyshot_os_desktop_layout"
+    fn cover_monitor(title: std.ffi.CStr, x: i32, y: i32, w: u32, h: u32) -> i32 = "anyshot_os_cover_monitor"
+    fn bare_panel(title: std.ffi.CStr) -> i32 = "anyshot_os_bare_panel"
+    fn portal_shot() -> u64 = "anyshot_os_portal_shot"
+    fn portal_status() -> i32 = "anyshot_os_portal_status"
+    fn take_bytes(@ptr mut buf: [u8], len: u64) -> u64 = "anyshot_os_take_bytes"
+    fn clip_own(png: i32, @ptr data: [u8], len: u64) -> i32 = "anyshot_os_clip_own"
+    fn clip_read_png() -> u64 = "anyshot_os_clip_read_png"
+    fn cast_open(x: i32, y: i32) -> i32 = "anyshot_os_cast_open"
+    fn cast_close() = "anyshot_os_cast_close"
+    fn cast_frame(x: f64, y: f64, w: f64, h: f64, mut out_w: u32, mut out_h: u32) -> u64 = "anyshot_os_cast_frame"
+    fn cast_record(
+        path: std.ffi.CStr,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        fps: u32,
+        crf: u32,
+        audio: u32,
+    ) -> i32 = "anyshot_os_cast_record"
+    fn cast_record_stop() -> i32 = "anyshot_os_cast_record_stop"
+    fn open_path(path: std.ffi.CStr, reveal: i32) -> i32 = "anyshot_os_open_path"
+    fn install_kind() -> i32 = "anyshot_os_install_kind"
+    fn start_self(arg: std.ffi.CStr) -> i32 = "anyshot_os_start_self"
+    fn finish_update(file: std.ffi.CStr) -> i32 = "anyshot_os_finish_update"
+}
+
+/// Settles which display server the windows use. Call once, before anything opens a window.
+pub fn prepare_display() needs { NativeOs } {
+    NativeOs.prepare_display()
+}
+
+/// Opens a file, folder or web address in the user's app for it, or shows the file in its folder.
+pub fn open_path(path: str, reveal: bool) -> bool needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(path) else { return false }
+        NativeOs.open_path(cp, if reveal { 1 } else { 0 }) == 1
+    }
+}
+
+pub fn install_kind() -> anyshot.core.InstallKind needs { NativeOs } {
+    match NativeOs.install_kind() {
+        1 => .WindowsSetup
+        2 => .AppImage
+        3 => .Deb
+        _ => .Manual
+    }
+}
+
+/// Starts this app a second time, in the background, with one argument.
+pub fn start_self(arg: str) -> bool needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(ca) = try std.ffi.CStr.from_str(arg) else { return false }
+        NativeOs.start_self(ca) == 1
+    }
+}
+
+/// Hands over to the update: the Windows installer in `file`, or the new version that already
+/// replaced this one. The caller must quit right after.
+pub fn finish_update(file: str) -> bool needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cf) = try std.ffi.CStr.from_str(file) else { return false }
+        NativeOs.finish_update(cf) == 1
+    }
+}
+
+/// Takes the frame off the window `title`, before it is first shown, and keeps it above the others.
+pub fn bare_panel(title: str) needs { NativeOs } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(title)) is .Ok(ct) { let _ = NativeOs.bare_panel(ct) }
+    }
+}
+
+/// The bytes the last native call kept for us.
+priv fn held_bytes(len: u64) -> Option<Vec<u8>> needs { NativeOs } {
+    if len == 0 { return .None }
+    let out = Vec.filled<u8>(len, 0)
+    if NativeOs.take_bytes(mut out.items.slice_mut(0, len), len) != len { return .None }
+    .Some(move out)
+}
+
+/// Sessions where only the desktop itself may read the screen (`xdg-desktop-portal`).
+pub fn uses_portal(s: DesktopSession) -> bool {
+    s is .WaylandGnome | .WaylandPlasma
+}
+
+/// Whether anyshot puts its panels in place itself. Elsewhere the Wayland layer shell does.
+pub fn places_panels() -> bool needs { std.sys.Env } {
+    match detect_session() {
+        .Windows | .X11 => true
+        .WaylandGnome | .WaylandPlasma => !(std.sys.Env.var("ANYSHOT_WAYLAND_DISPLAY") ?? "").is_empty()
+        _ => false
+    }
+}
+
+/// Makes the window `title`, before it is first shown, cover `mon`.
+pub fn cover_monitor(title: str, mon: MonitorInfo) needs { NativeOs } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(title)) is .Ok(ct) {
+            let _ = NativeOs.cover_monitor(ct, mon.x.to_i32(), mon.y.to_i32(), mon.logical_width().to_u64().to_u32(), mon.logical_height().to_u64().to_u32())
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum PlatformError {
+    CaptureFailed { pub message: str }
+    ClipboardFailed { pub message: str }
+    OcrUnavailable { pub message: str }
+    OcrFailed { pub message: str }
+    RecorderUnavailable { pub message: str }
+    RecorderFailed { pub message: str }
+}
+
+/// The message to show people.
+pub fn PlatformError.text(e: PlatformError) -> str {
+    match e {
+        .CaptureFailed { message } | .ClipboardFailed { message } | .OcrUnavailable { message }
+        | .OcrFailed { message } | .RecorderUnavailable { message } | .RecorderFailed { message } => message.clone()
+    }
+}
+
+/// Lists active monitors (queries `hyprctl monitors -j` on Hyprland/Omarchy, Win32 DPI-aware monitor on Windows).
+pub fn list_monitors() -> Vec<MonitorInfo> needs { std.sys.Env, std.sys.Process, NativeOs } {
+    let sess = detect_session()
+    if sess is .Windows {
+        let mx: i32 = 0
+        let my: i32 = 0
+        let mw: u32 = 0
+        let mh: u32 = 0
+        let dpi_x100: u32 = 100
+        if NativeOs.focused_monitor(mut mx, mut my, mut mw, mut mh, mut dpi_x100) != 0 && mw > 0 && mh > 0 {
+            let sc = if dpi_x100 >= 50 { dpi_x100.to_f64() / 100.0 } else { 1.0 }
+            return [MonitorInfo {
+                name: "primary"
+                x: mx.to_i64()
+                y: my.to_i64()
+                width: mw.to_u64()
+                height: mh.to_u64()
+                scale: sc
+                focused: true
+            }]
+        }
+    }
+    if sess is .X11 | .WaylandGnome | .WaylandPlasma {
+        if desktop_layout() is .Some(d) { return [d.monitor.clone_info()] }
+    }
+    let asked: Vec<str> = match sess {
+        .WaylandHyprland => ["hyprctl", "monitors", "-j"]
+        .WaylandSway => ["swaymsg", "-r", "-t", "get_outputs"]
+        .WaylandNiri => ["niri", "msg", "--json", "focused-output"]
+        _ => []
+    }
+    if !asked.is_empty() {
+        let cmd = std.sys.command(asked[0])
+        for i in 1..asked.len() { cmd.args.push(asked[i].clone()) }
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if out_opt is .Some(out) {
+            let mons = match sess {
+                .WaylandSway => parse_sway_outputs(out.stdout)
+                .WaylandNiri => parse_niri_output(out.stdout)
+                _ => parse_hyprland_monitors(out.stdout)
+            }
+            if !mons.is_empty() { return mons }
+        }
+    }
+    [MonitorInfo { name: "primary" }]
+}
+
+priv struct DesktopLayout {
+    monitor: MonitorInfo
+    width: u64
+    height: u64
+}
+
+/// The monitor under the pointer and the size of the desktop, in X11 coordinates.
+priv fn desktop_layout() -> Option<DesktopLayout> needs { NativeOs } {
+    let x: i32 = 0
+    let y: i32 = 0
+    let w: u32 = 0
+    let h: u32 = 0
+    let dw: u32 = 0
+    let dh: u32 = 0
+    if NativeOs.desktop_layout(mut x, mut y, mut w, mut h, mut dw, mut dh) == 0 || w == 0 || h == 0 { return .None }
+    .Some(DesktopLayout {
+        monitor: MonitorInfo { name: "primary", x: x.to_i64(), y: y.to_i64(), width: w.to_u64(), height: h.to_u64() }
+        width: dw.to_u64()
+        height: dh.to_u64()
+    })
+}
+
+/// Asks the desktop for a picture and cuts out the monitor under the pointer.
+priv fn grab_through_portal() -> (MonitorInfo, anyshot.engine.RgbaFrame) needs { NativeOs } fails { PlatformError } {
+    let png = held_bytes(NativeOs.portal_shot()) ?? {
+        let why = match NativeOs.portal_status() {
+            1 => ""
+            3 => "This desktop has no screenshot service. Install xdg-desktop-portal and the backend for your desktop."
+            4 => "The desktop did not answer the screenshot request. Try again."
+            _ => "The desktop refused the screenshot. Check screenshot access for Anyshot in your privacy settings."
+        }
+        fail .CaptureFailed { message: why }
+    }
+    let whole = anyshot.engine.decode_image_bytes(png.view_of()) catch {
+        _ => fail .CaptureFailed { message: "The desktop's screenshot could not be read." }
+    }
+    let .Some(d) = desktop_layout() else {
+        let mon = MonitorInfo { name: "primary", width: whole.width, height: whole.height }
+        return (move mon, move whole)
+    }
+    place_monitor(d.monitor, d.width, d.height, whole)
+}
+
+/// Cuts `mon` out of a picture of the whole `desk_w` by `desk_h` desktop. The picture has more
+/// pixels than the desktop has units when the desktop is scaled.
+pub fn place_monitor(mon: MonitorInfo, desk_w: u64, desk_h: u64, whole: anyshot.engine.RgbaFrame) -> (MonitorInfo, anyshot.engine.RgbaFrame) {
+    let kx = whole.width.to_f64() / desk_w.to_f64().max(1.0)
+    let ky = whole.height.to_f64() / desk_h.to_f64().max(1.0)
+    let left = (mon.x.to_f64() * kx).round()
+    let top = (mon.y.to_f64() * ky).round()
+    let right = ((mon.x.to_f64() + mon.width.to_f64()) * kx).round()
+    let bottom = ((mon.y.to_f64() + mon.height.to_f64()) * ky).round()
+    let frame = if left <= 0.0 && top <= 0.0 && right >= whole.width.to_f64() && bottom >= whole.height.to_f64() {
+        whole.clone_frame()
+    } else {
+        anyshot.engine.crop_frame(whole, anyshot.core.Rect.new(left, top, right - left, bottom - top))
+    }
+    let out = mon.clone_info()
+    out.width = frame.width
+    out.height = frame.height
+    out.scale = kx
+    (move out, move frame)
+}
+
+/// Returns the currently focused monitor (never stitches all monitors together).
+pub fn focused_monitor() -> MonitorInfo needs { std.sys.Env, std.sys.Process, NativeOs } {
+    let mons = list_monitors()
+    for i in 0..mons.len() {
+        if mons[i].focused { return mons[i].clone_info() }
+    }
+    if !mons.is_empty() { return mons[0].clone_info() }
+    MonitorInfo { name: "primary" }
+}
+
+/// Returns visible window rectangles on `mon`'s active workspace in monitor-local logical coordinates.
+pub fn visible_windows_on_monitor(mon: MonitorInfo) -> Vec<anyshot.core.Rect> needs { std.sys.Env, std.sys.Process } {
+    let sess = detect_session()
+    if sess is .WaylandHyprland {
+        let cmd = std.sys.command("hyprctl")
+        cmd.args.push("clients")
+        cmd.args.push("-j")
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if out_opt is .Some(out) {
+            return parse_hyprland_clients(out.stdout, mon)
+        }
+    }
+    []
+}
+
+/// Grabs ONLY the currently focused monitor (with its metadata) — clean per-monitor capture on multi-display setups.
+pub fn grab_focused_monitor() -> (MonitorInfo, anyshot.engine.RgbaFrame)
+    needs { std.sys.Env, std.sys.Process, NativeOs }
+    fails { PlatformError }
+{
+    let sess = detect_session()
+    if uses_portal(sess) { return grab_through_portal()? }
+    let mon = focused_monitor()
+    if sess is .X11 {
+        let at = anyshot.core.Rect.new(mon.x.to_f64(), mon.y.to_f64(), mon.width.to_f64(), mon.height.to_f64())
+        let frame = grab_native(at) ?? fail .CaptureFailed { message: "The screen could not be read." }
+        return (move mon, move frame)
+    }
+    let target: Option<str> = if mon.name.is_empty() || mon.name == "primary" {
+        .None
+    } else {
+        .Some(mon.name.clone())
+    }
+    let frame = grab_screen(target)?
+    if mon.name.is_empty() || mon.name == "primary" {
+        if mon.width != frame.width || mon.height != frame.height {
+            mon.width = frame.width
+            mon.height = frame.height
+        }
+    }
+    (move mon, move frame)
+}
+
+/// Where `selection` (logical, inside `mon`) lies on the whole desktop, in the unit this session's
+/// capture tools take: physical pixels on Windows, layout coordinates elsewhere.
+pub fn global_region(mon: MonitorInfo, selection: anyshot.core.Rect) -> anyshot.core.Rect {
+    let k = if std.os.target() is .Windows { mon.scale } else { 1.0 }
+    anyshot.core.Rect.new(
+        mon.x.to_f64() + (selection.x * k).round(),
+        mon.y.to_f64() + (selection.y * k).round(),
+        (selection.width * k).round(),
+        (selection.height * k).round(),
+    )
+}
+
+/// A selected area that is read again and again, for recordings.
+pub struct LiveArea {
+    /// See [[global_region]].
+    pub rect: anyshot.core.Rect
+    /// The same area as fractions of its monitor.
+    pub part: anyshot.core.Rect
+    pub monitor: MonitorInfo
+}
+
+pub fn LiveArea.of(mon: MonitorInfo, sel: anyshot.core.Rect) -> LiveArea {
+    let w = mon.logical_width()
+    let h = mon.logical_height()
+    LiveArea {
+        rect: global_region(mon, sel)
+        part: anyshot.core.Rect.new(sel.x / w, sel.y / h, sel.width / w, sel.height / h)
+        monitor: mon.clone_info()
+    }
+}
+
+/// Opens live pictures of `mon` where the desktop has to allow them. Close with [[end_live]].
+pub fn begin_live(mon: MonitorInfo) needs { std.sys.Env, NativeOs } fails { PlatformError } {
+    if !uses_portal(detect_session()) { return }
+    let why = match NativeOs.cast_open(mon.x.to_i32(), mon.y.to_i32()) {
+        0 => return
+        1 => "Screen sharing was not allowed."
+        3 => "This desktop has no screen sharing service. Install xdg-desktop-portal and the backend for your desktop."
+        4 => "The desktop did not answer the screen sharing request. Try again."
+        5 => "Share the screen that has the selected area."
+        6 => "PipeWire is not installed."
+        _ => "The desktop refused to share the screen."
+    }
+    fail .CaptureFailed { message: why }
+}
+
+pub fn end_live() needs { NativeOs } {
+    NativeOs.cast_close()
+}
+
+priv fn cast_frame(part: anyshot.core.Rect) -> anyshot.engine.RgbaFrame needs { NativeOs } fails { PlatformError } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let bytes = held_bytes(NativeOs.cast_frame(part.x, part.y, part.width, part.height, mut w, mut h))
+        ?? fail .CaptureFailed { message: "The screen could not be read." }
+    anyshot.engine.RgbaFrame { width: w.to_u64(), height: h.to_u64(), data: bytes }
+}
+
+/// Copies `rect` (physical pixels) straight from the screen on X11 and Windows.
+priv fn grab_native(rect: anyshot.core.Rect) -> Option<anyshot.engine.RgbaFrame> needs { NativeOs } {
+    let x = rect.x.round().to_i64().to_i32()
+    let y = rect.y.round().to_i64().to_i32()
+    let rw = rect.width.round().max(1.0).to_u64().to_u32()
+    let rh = rect.height.round().max(1.0).to_u64().to_u32()
+    let w: u32 = 0
+    let h: u32 = 0
+    let needed = NativeOs.x11_probe(x, y, rw, rh, mut w, mut h)
+    if needed == 0 || w == 0 || h == 0 { return .None }
+    let frame = anyshot.engine.RgbaFrame.new(w.to_u64(), h.to_u64())
+    let len = frame.data.len()
+    if NativeOs.x11_grab(x, y, w, h, mut frame.data.items.slice_mut(0, len), len, mut w, mut h) != needed { return .None }
+    .Some(move frame)
+}
+
+/// Grabs `crop` (image pixels of `mon`) exactly as a full capture of that monitor would show it.
+pub fn grab_monitor_crop(mon: MonitorInfo, crop: anyshot.core.Rect) -> anyshot.engine.RgbaFrame
+    needs { std.sys.Env, std.sys.Process, NativeOs }
+    fails { PlatformError }
+{
+    if uses_portal(detect_session()) {
+        let w = mon.width.to_f64()
+        let h = mon.height.to_f64()
+        return cast_frame(anyshot.core.Rect.new(crop.x / w, crop.y / h, crop.width / w, crop.height / h))?
+    }
+    if prefers_grim(detect_session()) {
+        // Asking grim for the area alone would resample it at fractional scales.
+        return anyshot.engine.crop_frame(grab_screen(.Some(mon.name.clone()))?, crop)
+    }
+    let at = anyshot.core.Rect.new(mon.x.to_f64() + crop.x, mon.y.to_f64() + crop.y, crop.width, crop.height)
+    grab_native(at) ?? fail .CaptureFailed { message: "The screen could not be read." }
+}
+
+/// Grabs the area as it looks now (used for GIF recording).
+pub fn grab_live(area: LiveArea) -> anyshot.engine.RgbaFrame
+    needs { std.sys.Env, std.sys.Process, NativeOs }
+    fails { PlatformError }
+{
+    let sess = detect_session()
+    if uses_portal(sess) { return cast_frame(area.part)? }
+    let rect = area.rect
+    if prefers_grim(sess) {
+        let rx = rect.x.round().to_i64()
+        let ry = rect.y.round().to_i64()
+        let rw = rect.width.round().max(2.0).to_u64()
+        let rh = rect.height.round().max(2.0).to_u64()
+        let cmd = std.sys.command("grim")
+        cmd.args.push("-t")
+        cmd.args.push("ppm")
+        cmd.args.push("-g")
+        cmd.args.push("${rx},${ry} ${rw}x${rh}")
+        cmd.args.push("-")
+        if (try std.sys.run_bytes(cmd, 128 * 1024 * 1024)) is .Ok(out) {
+            if (try ppm_to_rgba(out.stdout.view_of())) is .Ok(frame) {
+                return frame
+            }
+        }
+    }
+    grab_native(rect) ?? fail .CaptureFailed { message: "The screen could not be read." }
+}
+
+/// Grabs the screen (or a specific monitor on Hyprland/Omarchy/Sway/Niri) as an `RgbaFrame`.
+pub fn grab_screen(monitor: Option<str>) -> anyshot.engine.RgbaFrame
+    needs { std.sys.Env, std.sys.Process, NativeOs }
+    fails { PlatformError }
+{
+    let sess = detect_session()
+    // 1. Wayland wlroots / Hyprland / Omarchy / Niri -> grim -t ppm (silent, sub-30ms)
+    if prefers_grim(sess) {
+        let cmd = std.sys.command("grim")
+        cmd.args.push("-t")
+        cmd.args.push("ppm")
+        if monitor is .Some(name) {
+            if !name.is_empty() && name != "primary" {
+                cmd.args.push("-o")
+                cmd.args.push(name.clone())
+            }
+        }
+        cmd.args.push("-")
+        if (try std.sys.run_bytes(cmd, 256 * 1024 * 1024)) is .Ok(out) {
+            if (try ppm_to_rgba(out.stdout.view_of())) is .Ok(frame) {
+                return frame
+            }
+        }
+    }
+    // 2. Native X11 (XCB) or Windows (Win32 BitBlt focused-monitor) C shim
+    let gx: i32 = 0
+    let gy: i32 = 0
+    let req_w: u32 = 0
+    let req_h: u32 = 0
+    let dpi_x100: u32 = 100
+    if sess is .Windows {
+        let _ = NativeOs.focused_monitor(mut gx, mut gy, mut req_w, mut req_h, mut dpi_x100)
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let needed = NativeOs.x11_probe(gx, gy, req_w, req_h, mut w, mut h)
+    if needed > 0 && w > 0 && h > 0 {
+        let frame = anyshot.engine.RgbaFrame.new(w.to_u64(), h.to_u64())
+        let len = frame.data.len()
+        let got = NativeOs.x11_grab(gx, gy, w, h, mut frame.data.items.slice_mut(0, len), len, mut w, mut h)
+        if got == needed {
+            return frame
+        }
+    }
+    // 3. Other Wayland desktops: most have grim's protocol, the rest have a portal.
+    let fallback = std.sys.command("grim")
+    fallback.args.push("-t")
+    fallback.args.push("ppm")
+    if monitor is .Some(name) {
+        if !name.is_empty() && name != "primary" {
+            fallback.args.push("-o")
+            fallback.args.push(name.clone())
+        }
+    }
+    fallback.args.push("-")
+    if (try std.sys.run_bytes(fallback, 256 * 1024 * 1024)) is .Ok(out2) {
+        if (try ppm_to_rgba(out2.stdout.view_of())) is .Ok(frame2) {
+            return frame2
+        }
+    }
+    if sess is .WaylandOther {
+        let (_, whole) = grab_through_portal()?
+        return whole
+    }
+    fail .CaptureFailed { message: if sess is .X11 { "The screen could not be read." } else { "Install grim to take screenshots on this desktop." } }
+}
+
+/// Copies PNG bytes to the system clipboard (Wayland `wl-copy`, X11 `xclip`, native Win32 `CF_DIB` with zero console flash).
+pub fn copy_png_to_clipboard(png_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, NativeOs } fails { PlatformError } {
+    let sess = detect_session()
+    if sess is .Windows {
+        let raw = std.sys.Fs.read(png_path) catch {
+            _ => fail .ClipboardFailed { message: "Could not read PNG for Windows clipboard" }
+        }
+        let frame = anyshot.engine.decode_image_bytes(raw.view_of()) catch {
+            _ => fail .ClipboardFailed { message: "Could not decode PNG for Windows clipboard" }
+        }
+        if NativeOs.clip_copy_rgba(frame.data.view_of(), frame.width.to_u32(), frame.height.to_u32()) != 1 {
+            fail .ClipboardFailed { message: "Win32 OpenClipboard/SetClipboardData(CF_DIB) failed" }
+        }
+        return
+    }
+    if sess != .WaylandGnome && sess != .X11 && wl_copy(["--type", "image/png"], .Some(png_path.clone())) { return }
+    let raw = std.sys.Fs.read(png_path) catch { _ => fail .ClipboardFailed { message: "The picture could not be read." } }
+    if NativeOs.clip_own(1, raw.view_of(), raw.len()) != 1 { fail .ClipboardFailed { message: no_clipboard(sess) } }
+}
+
+/// Runs `wl-copy`, with the content from `file` when given. GNOME has no protocol for it, so there
+/// `wl-copy` has to take the focus with a window of its own.
+priv fn wl_copy(args: [str], file: Option<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push("""
+WAYLAND_DISPLAY="$${ANYSHOT_WAYLAND_DISPLAY:-$$WAYLAND_DISPLAY}"; export WAYLAND_DISPLAY
+f="$$1"; shift
+if [ -n "$$f" ]; then exec wl-copy "$$@" < "$$f" >/dev/null 2>&1; fi
+exec wl-copy "$$@" >/dev/null 2>&1
+""")
+    cmd.args.push("anyshot")
+    cmd.args.push(if file is .Some(f) { f.clone() } else { "" })
+    for a in args { cmd.args.push(a.clone()) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done.is_some()
+}
+
+priv fn no_clipboard(sess: DesktopSession) -> str {
+    if sess is .X11 | .WaylandGnome { "The clipboard is not available." } else { "Install wl-clipboard to copy on this desktop." }
+}
+
+/// Copies UTF-8 text to the system clipboard (native Win32 `CF_UNICODETEXT` on Windows with zero console flash).
+pub fn copy_text_to_clipboard(text: str) needs { std.sys.Env, std.sys.Process, NativeOs } fails { PlatformError } {
+    let sess = detect_session()
+    if sess is .Windows {
+        provide { std.mem.Arena } {
+            let .Ok(ct) = try std.ffi.CStr.from_str(text) else {
+                fail .ClipboardFailed { message: "Invalid UTF-8 text" }
+            }
+            if NativeOs.clip_copy_text(ct) != 1 {
+                fail .ClipboardFailed { message: "Win32 SetClipboardData(CF_UNICODETEXT) failed" }
+            }
+        }
+        return
+    }
+    if sess != .WaylandGnome && sess != .X11 && wl_copy(["--", text.clone()], .None) { return }
+    let bytes = std.bytes.of_str(text)
+    if NativeOs.clip_own(0, bytes.view_of(), bytes.len()) != 1 { fail .ClipboardFailed { message: no_clipboard(sess) } }
+}
+
+/// Reads a PNG from the system clipboard.
+pub fn read_png_from_clipboard() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process, NativeOs } {
+    let sess = detect_session()
+    if sess is .Windows {
+        let cmd = std.sys.command("powershell")
+        cmd.args.push("-NoProfile")
+        cmd.args.push("-STA")
+        cmd.args.push("-Command")
+        cmd.args.push("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $$img = [System.Windows.Forms.Clipboard]::GetImage(); $$ms = New-Object System.IO.MemoryStream; $$img.Save($$ms, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::OpenStandardOutput().Write($$ms.ToArray(), 0, $$ms.Length); $$img.Dispose() }")
+        if (try std.sys.run_bytes(cmd, 128 * 1024 * 1024)) is .Ok(out) {
+            if out.stdout.len() >= 8 { return .Some(move out.stdout) }
+        }
+        return .None
+    }
+    if !uses_portal(sess) && sess != .X11 {
+        let cmd = std.sys.command("wl-paste")
+        cmd.args.push("--no-newline")
+        cmd.args.push("--type")
+        cmd.args.push("image/png")
+        if (try std.sys.run_bytes(cmd, 128 * 1024 * 1024)) is .Ok(out) {
+            if out.stdout.len() >= 8 { return .Some(move out.stdout) }
+        }
+    }
+    held_bytes(NativeOs.clip_read_png())
+}
+
+/// Option 1 Offline OCR: runs system `tesseract` on Linux (or WinRT OCR on Windows).
+pub fn recognize_ocr_file(image_path: str) -> str needs { std.sys.Process } fails { PlatformError } {
+    if std.os.target() is .Windows {
+        let ps = std.sys.command("powershell")
+        ps.args.push("-NoProfile")
+        ps.args.push("-Command")
+        ps.args.push("Add-Type -AssemblyName System.Runtime.WindowsRuntime; [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null; $$f = [Windows.Storage.StorageFile]::GetFileFromPathAsync('$image_path').GetAwaiter().GetResult(); $$s = $$f.OpenAsync('Read').GetAwaiter().GetResult(); $$d = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($$s).GetAwaiter().GetResult(); $$b = $$d.GetSoftwareBitmapAsync().GetAwaiter().GetResult(); $$e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); $$r = $$e.RecognizeAsync($$b).GetAwaiter().GetResult(); Write-Output $$r.Text")
+        let out = std.sys.Process.run(ps) catch {
+            std.sys.IoError { .. } => fail .OcrFailed { message: "Windows OCR could not run powershell" }
+            std.sys.Nonzero { .. } => fail .OcrFailed { message: "Windows OCR returned non-zero status" }
+        }
+        return out.stdout.trim()
+    }
+    let cmd = std.sys.command("tesseract")
+    cmd.args.push(image_path.clone())
+    cmd.args.push("stdout")
+    cmd.args.push("-l")
+    cmd.args.push("eng")
+    cmd.args.push("--psm")
+    cmd.args.push("3")
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail .OcrUnavailable { message: "tesseract is not installed. Install tesseract-ocr (Debian/Ubuntu) or tesseract + tesseract-data-eng (Arch/Omarchy)." }
+    }
+    out.stdout.trim()
+}
+
+/// Which sounds a recording has.
+@derive(Copy, Eq, Show)
+pub struct RecordingSound {
+    pub computer: bool = false
+    pub microphone: bool = false
+}
+
+/// Whether recordings can have sound here.
+pub fn records_sound() -> bool { !(std.os.target() is .Windows) }
+
+/// Starts an MP4 recording of `area` (on Linux with an outside recorder, whose PID goes to
+/// `pid_file`). Windows uses its built-in Media Foundation encoder.
+pub fn start_mp4_recording(
+    area: LiveArea,
+    fps: u64,
+    quality: anyshot.core.RecordingQuality,
+    sound: RecordingSound,
+    output_path: str,
+    pid_file: str,
+) needs { std.sys.Env, std.sys.Process, NativeOs } fails { PlatformError } {
+    let even = anyshot.core.even_rect(area.rect)
+    let w = even.width.to_u64()
+    let h = even.height.to_u64()
+    let x = even.x.to_i64()
+    let y = even.y.to_i64()
+    let sess = detect_session()
+    if sess is .Windows {
+        start_windows_recording(x, y, w, h, fps, quality, output_path)?
+        return
+    }
+    let crf: u64 = match quality.preset().bitrate { .Low => 28, .Medium => 25, .High => 21 }
+    if uses_portal(sess) {
+        begin_live(area.monitor)?
+        let audio: u32 = (if sound.computer { 1 } else { 0 }) + (if sound.microphone { 2 } else { 0 })
+        let code: i32 = provide { std.mem.Arena } {
+            let .Ok(path) = try std.ffi.CStr.from_str(output_path) else {
+                fail .RecorderFailed { message: "The recording folder's name can't be used." }
+            }
+            NativeOs.cast_record(path, area.part.x, area.part.y, area.part.width, area.part.height, fps.to_u32(), crf.to_u32(), audio)
+        }
+        if code == 0 { return }
+        end_live()
+        if code == 8 { fail .RecorderUnavailable { message: "Install ffmpeg to record MP4 videos." } }
+        fail .RecorderFailed { message: "The recorder could not start." }
+    }
+    let script = """
+out="$$1"; pid="$$2"; fps="$$3"; crf="$$4"; computer="$$5"; mic="$$6"; w="$$7"; h="$$8"; x="$$9"; shift 9; y="$$1"; out_w="$$2"; out_h="$$3"
+if [ -n "$$WAYLAND_DISPLAY" ]; then
+  if command -v gpu-screen-recorder >/dev/null 2>&1; then
+    quality=medium
+    [ "$$crf" -le 25 ] && quality=high
+    [ "$$crf" -le 21 ] && quality=very_high
+    set -- -w region -region "$${w}x$${h}+$${x}+$${y}" -f "$$fps" -q "$$quality" -c mp4
+    [ "$$out_w" = "$$w" ] || set -- "$$@" -s "$${out_w}x$${out_h}"
+    case "$$computer$$mic" in
+      11) set -- "$$@" -a "default_output|default_input" ;;
+      10) set -- "$$@" -a default_output ;;
+      01) set -- "$$@" -a default_input ;;
+    esac
+    nohup gpu-screen-recorder "$$@" -o "$$out" >/dev/null 2>&1 &
+  elif command -v wf-recorder >/dev/null 2>&1; then
+    set -- -g "$${x},$${y} $${w}x$${h}" -r "$$fps"
+    if [ "$$computer" = 1 ]; then set -- "$$@" "--audio=$$(pactl get-default-sink 2>/dev/null).monitor"
+    elif [ "$$mic" = 1 ]; then set -- "$$@" --audio; fi
+    nohup wf-recorder "$$@" -f "$$out" >/dev/null 2>&1 &
+  else
+    exit 127
+  fi
+else
+  ff="$${ANYSHOT_FFMPEG:-ffmpeg}"
+  command -v "$$ff" >/dev/null 2>&1 || exit 127
+  set -- -y -loglevel error -thread_queue_size 64 -video_size "$${w}x$${h}" -framerate "$$fps" -f x11grab -i "$$DISPLAY+$$x,$$y"
+  [ "$$computer" = 1 ] && set -- "$$@" -thread_queue_size 1024 -f pulse -i @DEFAULT_MONITOR@
+  [ "$$mic" = 1 ] && set -- "$$@" -thread_queue_size 1024 -f pulse -i @DEFAULT_SOURCE@
+  case "$$computer$$mic" in
+    11) set -- "$$@" -filter_complex "[1:a][2:a]amix=inputs=2:normalize=0[a]" -map 0:v -map "[a]" -c:a aac -b:a 160k ;;
+    01|10) set -- "$$@" -map 0:v -map 1:a -c:a aac -b:a 160k ;;
+  esac
+  nohup "$$ff" "$$@" -vf "scale=$${out_w}:$${out_h}" -c:v libx264 -preset veryfast -crf "$$crf" -pix_fmt yuv420p -movflags +faststart "$$out" </dev/null >/dev/null 2>&1 &
+fi
+echo $$! > "$$pid"
+"""
+    let (out_w, out_h) = anyshot.core.recording_size(w, h, quality)
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push(script)
+    cmd.args.push("anyshot-rec")
+    cmd.args.push(output_path.clone())
+    cmd.args.push(pid_file.clone())
+    cmd.args.push("$fps")
+    cmd.args.push("$crf")
+    cmd.args.push(if sound.computer { "1" } else { "0" })
+    cmd.args.push(if sound.microphone { "1" } else { "0" })
+    cmd.args.push("$w")
+    cmd.args.push("$h")
+    cmd.args.push("$x")
+    cmd.args.push("$y")
+    cmd.args.push("$out_w")
+    cmd.args.push("$out_h")
+    let _ = std.sys.Process.run(cmd) catch {
+        _ => fail .RecorderUnavailable {
+            message: if sess is .X11 { "Install ffmpeg to record MP4 videos." } else { "Install gpu-screen-recorder or wf-recorder to record MP4 videos." }
+        }
+    }
+}
+
+priv fn start_windows_recording(
+    x: i64, y: i64, w: u64, h: u64, fps: u64, quality: anyshot.core.RecordingQuality, output_path: str,
+) needs { NativeOs } fails { PlatformError } {
+    // The H.264 encoder Windows ships refuses anything smaller.
+    if w < 48 || h < 48 { fail .RecorderFailed { message: "Select an area of at least 48 × 48 pixels." } }
+    let (out_w, out_h) = anyshot.core.recording_size(w, h, quality)
+    let bitrate = anyshot.core.recording_bitrate(out_w, out_h, fps, quality)
+    let code: i32 = provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(output_path) else {
+            fail .RecorderFailed { message: "The recording folder's name can't be used." }
+        }
+        NativeOs.record_start(
+            path, x.to_i32(), y.to_i32(), w.to_u32(), h.to_u32(), out_w.to_u32(), out_h.to_u32(), fps.to_u32(), bitrate.to_u32(),
+        )
+    }
+    if code == 0 { return }
+    if code == 1 {
+        fail .RecorderUnavailable { message: "This edition of Windows has no video encoder. Install the Media Feature Pack under Optional features in Windows Settings." }
+    }
+    fail .RecorderFailed { message: "Windows could not start its video encoder (error $code)." }
+}
+
+/// Stops an active MP4 recording and waits for the file to be complete (SIGINT on Linux, so the
+/// recorder writes its index).
+pub fn stop_mp4_recording(pid_file: str) needs { std.sys.Env, std.sys.Process, NativeOs } fails { PlatformError } {
+    if std.os.target() is .Windows {
+        let code = NativeOs.record_stop()
+        if code != 0 { fail .RecorderFailed { message: "Windows could not finish the video (error $code)." } }
+        return
+    }
+    if uses_portal(detect_session()) {
+        let code = NativeOs.cast_record_stop()
+        end_live()
+        if code != 0 { fail .RecorderFailed { message: "The video could not be finished (ffmpeg error $code)." } }
+        return
+    }
+    let script = """
+if [ -f "$$1" ]; then
+  pid=$$(cat "$$1" 2>/dev/null || true)
+  if [ -n "$$pid" ]; then
+    kill -INT "$$pid" 2>/dev/null || true
+    i=0
+    while kill -0 "$$pid" 2>/dev/null && [ $$i -lt 200 ]; do
+      sleep 0.1
+      i=$$((i + 1))
+    done
+    kill -TERM "$$pid" 2>/dev/null || true
+  fi
+  rm -f "$$1"
+fi
+"""
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push(script)
+    cmd.args.push("anyshot-stop")
+    cmd.args.push(pid_file.clone())
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// Option 1 built-in GIF screen recording (pure-Blood GifWriter, zero external encoder deps!).
+pub fn record_gif_frames(
+    frames: [anyshot.engine.RgbaFrame],
+    delay_ms: u64,
+) -> Vec<u8> {
+    if frames.is_empty() { return [] }
+    let gw = anyshot.engine.GifWriter.new(frames[0].width, frames[0].height)
+    for i in 0..frames.len() {
+        gw.push_frame(frames[i].data.view_of(), delay_ms)
+    }
+    gw.finish()
+}
+
+/// Sends a desktop notification via D-Bus on Linux (silent no-op if unavailable).
+pub fn send_notification(title: str, body: str) needs { NativeOs } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(title)) is .Ok(ct) {
+            if (try std.ffi.CStr.from_str(body)) is .Ok(cb) {
+                let _ = NativeOs.notify(ct, cb)
+            }
+        }
+    }
+}
+
+/// Attempts to forward a CLI payload to an already-running instance over Unix socket IPC.
+pub fn ipc_try_send(sock_path: str, payload: str) -> bool needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(sock_path) else { return false }
+        let bytes = std.bytes.of_str(payload)
+        NativeOs.ipc_send(cp, bytes.view_of(), bytes.len()) == 1
+    }
+}
+
+/// Opens a non-blocking single-instance Unix socket listener (returns fd >= 0 or -1).
+pub fn ipc_open_listener(sock_path: str) -> i32 needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(sock_path) else { return -1 }
+        NativeOs.ipc_listen(cp)
+    }
+}
+
+/// Polls a non-blocking listener socket for one incoming CLI command string.
+pub fn ipc_poll_message(listen_fd: i32) -> Option<str> needs { NativeOs } {
+    if listen_fd < 0 { return .None }
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = NativeOs.ipc_poll(listen_fd, mut buf.items.slice_mut(0, 4096), 4096)
+    if n == 0 { return .None }
+    match try std.text.from_utf8_slice(buf.view_of()[0..n]) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Closes and unlinks the single-instance Unix socket.
+pub fn ipc_close_listener(listen_fd: i32, sock_path: str) needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(sock_path) else { return }
+        NativeOs.ipc_close(listen_fd, cp)
+    }
+}
+
+/// Starts the native top-bar tray icon (KDE StatusNotifierItem + DBusMenu on Linux/Omarchy).
+/// Returns a non-blocking wake fd >= 0, or -1 if unavailable.
+pub fn tray_start(icon_dir: str) -> i32 needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(icon_dir) else { return -1 }
+        NativeOs.tray_start(cp)
+    }
+}
+
+/// Reads any pending menu action strings from the tray wake pipe.
+pub fn tray_poll_actions() -> Option<str> needs { NativeOs } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = NativeOs.tray_poll(mut buf.items.slice_mut(0, 1024), 1024)
+    if n == 0 { return .None }
+    match try std.text.from_utf8_slice(buf.view_of()[0..n]) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Replaces every global hotkey with `table` (see `anyshot.core.hotkey_table`), or with `"record"`
+/// frees them so Settings can receive the next key press. Returns a bit per action the system
+/// refused. Does nothing where [[hotkeys_managed]] is false.
+pub fn set_hotkeys(table: str) -> u32 needs { NativeOs } {
+    provide { std.mem.Arena } {
+        let .Ok(cp) = try std.ffi.CStr.from_str(table) else { return 0 }
+        NativeOs.set_hotkeys(cp)
+    }
+}
+
+/// Whether the shortcuts in Settings are the real ones (known after the first [[set_hotkeys]]).
+/// Some Linux desktops keep global shortcuts to themselves.
+pub fn hotkeys_managed() -> bool needs { NativeOs } {
+    NativeOs.hotkeys_managed() != 0
+}
+
+/// Gives the capture overlay the keyboard once it is on screen, so Esc works without a click.
+pub fn focus_overlay() needs { NativeOs } {
+    NativeOs.focus_overlay()
+}
+
+/// Whether the pointer is over one of anyshot's windows, or `.None` where the system won't say.
+pub fn pointer_over_app() -> Option<bool> needs { NativeOs } {
+    let r = NativeOs.pointer_over_app()
+    if r < 0 { .None } else { .Some(r == 1) }
+}
+
+/// Stops the tray icon thread cleanly.
+pub fn tray_stop() needs { NativeOs } {
+    NativeOs.tray_stop()
+}
+
+/// Blocks with 0% CPU until `fd1` or `fd2` becomes readable (or `timeout_ms` elapses).
+pub fn wait_fds(fd1: i32, fd2: i32, timeout_ms: i32) -> i32 needs { NativeOs } {
+    NativeOs.wait_fds(fd1, fd2, timeout_ms)
+}
+
+/// Turns launch at login on or off: the Run registry key on Windows, an XDG autostart entry on Linux.
+pub fn set_autostart(enabled: bool) -> bool needs { NativeOs } {
+    NativeOs.set_autostart(if enabled { 1 } else { 0 }) == 1
+}

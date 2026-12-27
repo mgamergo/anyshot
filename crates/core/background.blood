@@ -1,0 +1,337 @@
+/// Background specifications (preset gradients, custom gradients/mesh, image mattes) and auto-beautify defaults.
+namespace anyshot.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradientType {
+    Linear
+    Radial
+    Conic
+    Mesh
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PatternType {
+    None
+    Dots
+    Grid
+    Stripes
+    Waves
+    Diamonds
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlendMode {
+    Normal
+    SoftLight
+    Overlay
+    Multiply
+    Screen
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ImageFit {
+    Cover
+    Contain
+}
+
+@derive(Eq, Show)
+pub struct GradientStop {
+    pub color: str = "#ffffff"
+    pub position: u64 = 50
+}
+
+@derive(Eq, Show)
+pub struct MeshPoint {
+    pub color: str = "#ffffff"
+    pub x: u64 = 50
+    pub y: u64 = 50
+}
+
+@derive(Eq, Show)
+pub struct PatternConfig {
+    pub kind: PatternType = .None
+    pub color: str = "#ffffff"
+    pub opacity: u64 = 24
+    pub scale: u64 = 34
+    pub angle: u64 = 0
+    pub blend: BlendMode = .SoftLight
+}
+
+@derive(Eq, Show)
+pub struct GradientBackground {
+    pub kind: GradientType = .Linear
+    pub angle: u64 = 135
+    pub x: u64 = 50
+    pub y: u64 = 50
+    pub stops: Vec<GradientStop>
+    pub points: Vec<MeshPoint>
+    pub softness: u64 = 55
+    pub grain: u64 = 0
+    pub pattern: PatternConfig = PatternConfig {}
+}
+
+@derive(Eq, Show)
+pub struct ImageBackground {
+    pub data: str = ""
+    pub fit: ImageFit = .Cover
+    pub x: u64 = 50
+    pub y: u64 = 50
+    pub matte: str = "#16181d"
+}
+
+@derive(Eq, Show)
+pub enum Background {
+    Preset(u64)
+    Gradient(GradientBackground)
+    Image(ImageBackground)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AutoBeautifyModes {
+    pub area: bool = true
+    pub last: bool = true
+    pub screen: bool = true
+    pub scroll: bool = true
+}
+
+@derive(Eq, Show)
+pub struct AutoBeautify {
+    pub enabled: bool = false
+    pub background: Background = .Preset(0)
+    pub modes: AutoBeautifyModes = AutoBeautifyModes {}
+    pub padding: u64 = 48
+    pub radius: u64 = 12
+    pub shadow: u64 = 40
+}
+
+/// Most stops or mesh points one gradient may hold.
+pub const MAX_GRADIENT_COLORS: u64 = 8
+
+/// Copies `stops` ordered by position; stops sharing a position keep their order.
+pub fn sorted_stops(stops: [GradientStop]) -> Vec<GradientStop> {
+    let out: Vec<GradientStop> = []
+    for pos in 0..=100u64 {
+        for i in 0..stops.len() {
+            if std.num.min(stops[i].position, 100) == pos {
+                out.push(GradientStop { color: stops[i].color.clone(), position: pos })
+            }
+        }
+    }
+    out
+}
+
+pub fn default_gradient() -> GradientBackground {
+    let stops: Vec<GradientStop> = [
+        GradientStop { color: "#5eead4", position: 0 },
+        GradientStop { color: "#6366f1", position: 100 },
+    ]
+    let points: Vec<MeshPoint> = [
+        MeshPoint { color: "#12345b", x: 12, y: 18 },
+        MeshPoint { color: "#6258e9", x: 80, y: 25 },
+        MeshPoint { color: "#2dd4bf", x: 22, y: 88 },
+        MeshPoint { color: "#ed9cc0", x: 86, y: 90 },
+    ]
+    GradientBackground { stops, points }
+}
+
+pub fn GradientBackground.clone_val(g: GradientBackground) -> GradientBackground {
+    let stops: Vec<GradientStop> = []
+    for i in 0..g.stops.len() {
+        stops.push(GradientStop { color: g.stops[i].color.clone(), position: g.stops[i].position })
+    }
+    let points: Vec<MeshPoint> = []
+    for i in 0..g.points.len() {
+        points.push(MeshPoint { color: g.points[i].color.clone(), x: g.points[i].x, y: g.points[i].y })
+    }
+    GradientBackground {
+        kind: g.kind
+        angle: g.angle
+        x: g.x
+        y: g.y
+        stops
+        points
+        softness: g.softness
+        grain: g.grain
+        pattern: PatternConfig {
+            kind: g.pattern.kind
+            color: g.pattern.color.clone()
+            opacity: g.pattern.opacity
+            scale: g.pattern.scale
+            angle: g.pattern.angle
+            blend: g.pattern.blend
+        }
+    }
+}
+
+pub fn default_auto_beautify() -> AutoBeautify {
+    AutoBeautify {}
+}
+
+/// Returns the `(from, to)` hex colors for a built-in gradient preset index (0..7, wraps mod 8).
+pub fn preset_colors(index: u64) -> (Rgba8, Rgba8) {
+    match index % 8 {
+        0 => (Rgba8.rgb(0x5e, 0xea, 0xd4), Rgba8.rgb(0x63, 0x66, 0xf1))
+        1 => (Rgba8.rgb(0xfd, 0xa4, 0xaf), Rgba8.rgb(0xf5, 0x9e, 0x0b))
+        2 => (Rgba8.rgb(0xa5, 0xb4, 0xfc), Rgba8.rgb(0xec, 0x48, 0x99))
+        3 => (Rgba8.rgb(0x86, 0xef, 0xac), Rgba8.rgb(0x0e, 0xa5, 0xe9))
+        4 => (Rgba8.rgb(0xfd, 0xe6, 0x8a), Rgba8.rgb(0xf9, 0x73, 0x16))
+        5 => (Rgba8.rgb(0xe2, 0xe8, 0xf0), Rgba8.rgb(0x94, 0xa3, 0xb8))
+        6 => (Rgba8.rgb(0x1e, 0x29, 0x3b), Rgba8.rgb(0x0f, 0x17, 0x2a))
+        _ => (Rgba8.rgb(0xc4, 0xb5, 0xfd), Rgba8.rgb(0x22, 0xd3, 0xee))
+    }
+}
+
+pub fn auto_beautify_applies(defaults: AutoBeautify, mode: str) -> bool {
+    if !defaults.enabled { return false }
+    if mode == "quick" || mode == "area" { return defaults.modes.area }
+    if mode == "last" { return defaults.modes.last }
+    if mode == "screen" { return defaults.modes.screen }
+    if mode == "scroll" { return defaults.modes.scroll }
+    false
+}
+
+@derive(std.Json)
+priv struct JsonPattern {
+    r#type: str = "none"
+    color: str = "#ffffff"
+    opacity: u64 = 24
+    scale: u64 = 34
+    angle: u64 = 0
+    blend: str = "soft-light"
+}
+
+@derive(std.Json)
+priv struct JsonStop {
+    color: str = "#ffffff"
+    position: u64 = 50
+}
+
+@derive(std.Json)
+priv struct JsonMeshPoint {
+    color: str = "#ffffff"
+    x: u64 = 50
+    y: u64 = 50
+}
+
+@derive(std.Json)
+priv struct JsonGradient {
+    kind: str = "gradient"
+    r#type: str = "linear"
+    angle: u64 = 135
+    x: u64 = 50
+    y: u64 = 50
+    stops: Vec<JsonStop> = []
+    points: Vec<JsonMeshPoint> = []
+    softness: u64 = 55
+    grain: u64 = 0
+    pattern: JsonPattern = JsonPattern {}
+}
+
+@derive(std.Json)
+priv struct JsonImageBackground {
+    kind: str = "image"
+    data: str = ""
+    fit: str = "cover"
+    x: u64 = 50
+    y: u64 = 50
+    matte: str = "#16181d"
+}
+
+priv const GRADIENT_NAMES: [str; 4] = ["linear", "radial", "conic", "mesh"]
+priv const PATTERN_NAMES: [str; 6] = ["none", "dots", "grid", "stripes", "waves", "diamonds"]
+priv const BLEND_NAMES: [str; 5] = ["normal", "soft-light", "overlay", "multiply", "screen"]
+
+priv fn gradient_type_name(k: GradientType) -> str {
+    match k { .Linear => "linear", .Radial => "radial", .Conic => "conic", .Mesh => "mesh" }
+}
+
+priv fn pattern_name(k: PatternType) -> str {
+    match k { .None => "none", .Dots => "dots", .Grid => "grid", .Stripes => "stripes", .Waves => "waves", .Diamonds => "diamonds" }
+}
+
+priv fn blend_name(b: BlendMode) -> str {
+    match b { .Normal => "normal", .SoftLight => "soft-light", .Overlay => "overlay", .Multiply => "multiply", .Screen => "screen" }
+}
+
+priv fn name_index(names: [str], name: str, fallback: u64) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fallback
+}
+
+priv fn hex_or(hex: str, fallback: str) -> str {
+    if is_valid_hex_color(hex) { hex.clone() } else { fallback.clone() }
+}
+
+/// Writes a background the way anyshot has always stored it: a number for a built-in gradient, an
+/// object for a custom gradient or an image.
+pub fn encode_background_json(b: Background) -> str {
+    match b {
+        .Preset(ix) => "$ix"
+        .Gradient(g) => {
+            let stops: Vec<JsonStop> = []
+            for i in 0..g.stops.len() { stops.push(JsonStop { color: g.stops[i].color.clone(), position: g.stops[i].position }) }
+            let points: Vec<JsonMeshPoint> = []
+            for i in 0..g.points.len() { points.push(JsonMeshPoint { color: g.points[i].color.clone(), x: g.points[i].x, y: g.points[i].y }) }
+            std.json.encode<JsonGradient>(JsonGradient {
+                r#type: gradient_type_name(g.kind), angle: g.angle, x: g.x, y: g.y, stops, points
+                softness: g.softness, grain: g.grain
+                pattern: JsonPattern {
+                    r#type: pattern_name(g.pattern.kind), color: g.pattern.color.clone(), opacity: g.pattern.opacity
+                    scale: g.pattern.scale, angle: g.pattern.angle, blend: blend_name(g.pattern.blend)
+                }
+            })
+        }
+        .Image(im) => std.json.encode<JsonImageBackground>(JsonImageBackground {
+            data: im.data.clone(), fit: if im.fit == .Contain { "contain" } else { "cover" }, x: im.x, y: im.y, matte: im.matte.clone()
+        })
+    }
+}
+
+/// Reads what `encode_background_json` wrote. Anything unusable becomes the first built-in gradient.
+pub fn parse_background_json(raw: str) -> Background {
+    let number: Option<u64> = try std.num.parse_u64(raw.trim())
+    if number is .Some(ix) { return .Preset(ix % 100) }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let kind = cur.str_or("kind", "") catch { _ => return .Preset(0) }
+    if kind == "image" {
+        let im = std.json.decode<JsonImageBackground>(raw) catch { _ => return .Preset(0) }
+        if !im.data.starts_with("data:image/") { return .Preset(0) }
+        return .Image(ImageBackground {
+            data: im.data.clone(), fit: if im.fit == "contain" { .Contain } else { .Cover }
+            x: std.num.min(im.x, 100), y: std.num.min(im.y, 100), matte: hex_or(im.matte, "#16181d")
+        })
+    }
+    if kind != "gradient" { return .Preset(0) }
+    let g = std.json.decode<JsonGradient>(raw) catch { _ => return .Preset(0) }
+    let out = default_gradient()
+    if g.stops.len() >= 2 {
+        out.stops = []
+        for i in 0..std.num.min(g.stops.len(), MAX_GRADIENT_COLORS) {
+            out.stops.push(GradientStop { color: hex_or(g.stops[i].color, "#ffffff"), position: std.num.min(g.stops[i].position, 100) })
+        }
+    }
+    if g.points.len() >= 2 {
+        out.points = []
+        for i in 0..std.num.min(g.points.len(), MAX_GRADIENT_COLORS) {
+            out.points.push(MeshPoint { color: hex_or(g.points[i].color, "#ffffff"), x: std.num.min(g.points[i].x, 100), y: std.num.min(g.points[i].y, 100) })
+        }
+    }
+    let kinds: [GradientType; 4] = [.Linear, .Radial, .Conic, .Mesh]
+    let patterns: [PatternType; 6] = [.None, .Dots, .Grid, .Stripes, .Waves, .Diamonds]
+    let blends: [BlendMode; 5] = [.Normal, .SoftLight, .Overlay, .Multiply, .Screen]
+    out.kind = kinds[name_index(GRADIENT_NAMES, g.r#type, 0)]
+    out.angle = std.num.min(g.angle, 360)
+    out.x = std.num.min(g.x, 100)
+    out.y = std.num.min(g.y, 100)
+    out.softness = std.num.min(g.softness, 100)
+    out.grain = std.num.min(g.grain, 100)
+    out.pattern = PatternConfig {
+        kind: patterns[name_index(PATTERN_NAMES, g.pattern.r#type, 0)]
+        color: hex_or(g.pattern.color, "#ffffff")
+        opacity: std.num.min(g.pattern.opacity, 100)
+        scale: std.num.clamp(g.pattern.scale, 8, 100)
+        angle: std.num.min(g.pattern.angle, 360)
+        blend: blends[name_index(BLEND_NAMES, g.pattern.blend, 1)]
+    }
+    .Gradient(out)
+}

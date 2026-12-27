@@ -1,0 +1,97 @@
+/// Unit tests for anyshot.storage (atomic writes, settings store, history, SHA-256, SigV4).
+namespace anyshot.storage
+
+test "atomic write, settings store, and unique_output_path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("anyshot-storage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = paths_for_dir(tmp.path())
+        let s = anyshot.core.default_settings()
+        s.output.image_quality = 92
+        save_settings(paths.settings_file, s)?
+        let loaded = load_settings(paths.settings_file)
+        assert loaded.output.image_quality == 92
+
+        let p1 = unique_output_path(tmp.path(), "shot", "png")
+        write_text_atomic(p1, "one")?
+        let p2 = unique_output_path(tmp.path(), "shot", "png")
+        assert p2.ends_with("shot (2).png")
+    }
+}
+
+test "history store records capture, thumbnail, editable project, and prunes respecting holds" {
+    provide { std.sys.Host, anyshot.engine.TextOs } {
+        let tmp = std.r#test.TempDir.with_prefix("anyshot-hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "history")
+        let store = HistoryStore.open(dir)
+        let frame = anyshot.engine.RgbaFrame.new(32, 24)
+        let doc = anyshot.engine.empty_doc(1.0)
+        doc.effects.beautify.enabled = true
+        doc.effects.beautify.padding = 4.0
+
+        let e1 = store.record_capture(frame, .Some(doc), "area", 1000, 1)?
+        assert e1.has_project
+        assert std.sys.Fs.exists(entry_image_path(dir, e1.id))?
+        assert std.sys.Fs.exists(entry_thumb_path(dir, e1.id))?
+        assert std.sys.Fs.exists(entry_project_path(dir, e1.id))?
+
+        // Retain e1 so adding e2 with limit=1 keeps BOTH e1 and e2.
+        store.retain(e1.id)
+        let _ = store.record_capture(frame, .None, "screen", 2000, 1)?
+        assert store.entries.len() == 2
+
+        // Releasing e1 and pruning drops e1.
+        store.release(e1.id)
+        store.prune(1)?
+        assert store.entries.len() == 1
+        assert !(std.sys.Fs.exists(entry_image_path(dir, e1.id))?)
+    }
+}
+
+test "sha256 and hmac_sha256 match FIPS / RFC test vectors" {
+    let empty_hash = sha256_hex(std.bytes.of_str("").view_of())
+    assert empty_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc_hash = sha256_hex(std.bytes.of_str("abc").view_of())
+    assert abc_hash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let mac = hmac_sha256(std.bytes.of_str("key").view_of(), std.bytes.of_str("The quick brown fox jumps over the lazy dog").view_of())
+    assert hex_encode(mac.view_of()) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+}
+
+test "sigv4 produces valid AWS4-HMAC-SHA256 authorization header" {
+    let out = sign_v4(SigV4Input {
+        method: "PUT"
+        host: "s3.us-east-1.amazonaws.com"
+        path: "/my-bucket/anyshot/test shot.png"
+        content_type: "image/png"
+        payload_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        r#region: "us-east-1"
+        access_key_id: "AKIAIOSFODNN7EXAMPLE"
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        amz_date: "20261225T100000Z"
+    })
+    assert out.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261225/us-east-1/s3/aws4_request,")
+    assert out.authorization.contains("Signature=")
+}
+
+test "Electron history is read, and an unreadable index is kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("anyshot-old")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let index = index_file_path(tmp.path())
+        write_text_atomic(index, "[{\"id\":\"a-1\",\"createdAt\":1700000000123,\"width\":10,\"height\":20,\"kind\":\"image\",\"savedPath\":null},{\"id\":\"../x\",\"createdAt\":1,\"width\":1,\"height\":1},{\"id\":\"b\",\"createdAt\":5,\"width\":1,\"height\":1,\"kind\":\"gif\",\"savedPath\":\"/v.gif\",\"updatedAt\":9}]")?
+        write_text_atomic(entry_project_path(tmp.path(), "a-1"), "x")?
+        let store = HistoryStore.open(tmp.path())
+        assert store.entries.len() == 2
+        assert store.entries[0].id == "a-1" && store.entries[0].created_at_ms == 1700000000123 && store.entries[0].has_project
+        assert store.entries[1].mode == "gif" && store.entries[1].saved_path == "/v.gif"
+        let _ = store.remove("b")?
+        assert HistoryStore.open(tmp.path()).entries.len() == 1
+        assert std.sys.Fs.read_text("$index.electron")?.contains("/v.gif")
+
+        write_text_atomic(index, "{\"entries\": [tru")?
+        assert HistoryStore.open(tmp.path()).entries.is_empty()
+        assert std.sys.Fs.read_text("$index.unreadable")? == "{\"entries\": [tru"
+    }
+}

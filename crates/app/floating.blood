@@ -1,0 +1,259 @@
+/// Corner-anchored Floating Preview panel (`zwlr_layer_shell_v1` anchored to `thumbnail_corner`)
+/// matching Electron Anyshot's post-capture preview card with hover-paused auto-dismiss.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum FloatingMsg {
+    Noop
+    Edit
+    Copy
+    Save
+    Pin
+    Ocr
+    Dismiss
+}
+
+pub enum FloatingOutcome {
+    Dismissed
+    Edit
+    Pin
+    Ocr
+    IncomingCli(str)
+}
+
+pub struct FloatingState {
+    pub thumb_image: ui.ImageId = ui.ImageId.none()
+    pub img_w: f64 = 320.0
+    pub img_h: f64 = 180.0
+    pub status: str = "Copied to clipboard"
+    pub look: Look
+    pub outcome: Option<FloatingMsg> = .None
+    pub copy_requested: bool = false
+    pub save_requested: bool = false
+}
+
+const CARD_W: f32 = 248.0
+const CARD_H: f32 = 156.0
+
+/// White pill action in the middle of the card.
+priv fn pill_btn(mut v: ui.View<FloatingMsg>, key: str, label: str, lk: Look, msg: FloatingMsg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_TEXT_SEMIBOLD), corners: .Capsule, text_align: .Some(.Center), pad: ui.Insets.xy(13.0, 5.0)
+        bg: .Some(ui.Color.srgb(255, 255, 255, 0.95)), color: .Some(ui.Color.srgb(24, 24, 27, 1.0))
+        hover_bg: .Some(lk.accent), hover_color: .Some(lk.on_accent), pressed_bg: .Some(lk.accent_press)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 27.0 }, st, msg)
+}
+
+/// Screenshot card. Its actions appear while the pointer is over it.
+pub fn draw_floating_card(s: FloatingState, mut v: ui.View<FloatingMsg>) {
+    let lk = s.look
+    let map = CanvasMapper.fit_centered(s.img_w, s.img_h, CARD_W.to_f64(), CARD_H.to_f64())
+    let hot = v.hover_within(ui.key("flt_outer"))
+    let card = v.style(ui.Style { bg: .Some(lk.well), radius: 12.0, clip_children: true })
+    v.stack("flt_outer", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Dismiss)
+        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .Edit)
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+        if !s.thumb_image.is_none() {
+            placed(mut v, "flt_img", map.origin_x.to_f32(), map.origin_y.to_f32()) { mut v =>
+                v.image("flt_thumb", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, s.thumb_image)
+            }
+        }
+        let veil = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.05))
+            bg: .Some(ui.Color.srgb(0, 0, 0, if hot { 0.45 } else { 0.0 }))
+        })
+        v.button_box("flt_veil", "Capture preview", .Fill, .Fill, veil, .Noop)
+        if hot {
+            placed(mut v, "f_tl", 8.0, 8.0) { mut v => image_btn(mut v, "f_close", "Dismiss (Esc)", .Close, lk, .Dismiss) }
+            placed(mut v, "f_tr", CARD_W - 34.0, 8.0) { mut v => image_btn(mut v, "f_pin", "Pin to the screen", .Pin, lk, .Pin) }
+            placed(mut v, "f_br", CARD_W - 34.0, CARD_H - 34.0) { mut v => image_btn(mut v, "f_ocr", "Copy text from the image", .Ocr, lk, .Ocr) }
+            v.col("f_mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.row("flt_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                    pill_btn(mut v, "f_edit", "Edit", lk, .Edit)
+                    pill_btn(mut v, "f_copy", "Copy", lk, .Copy)
+                    pill_btn(mut v, "f_save", "Save", lk, .Save)
+                }
+            }
+        } else {
+            v.col("f_size", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.decorative()
+                let ss = v.style(ui.Style {
+                    font: ui.Font.sized(11.0, FACE_TEXT_MEDIUM), color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                    bg: .Some(ui.Color.srgb(0, 0, 0, 0.7)), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0)
+                })
+                v.row("b", ui.Box { w: .Hug, h: .Hug, style: ss }) { mut v =>
+                    let ts = text_style(mut v, 11.0, FACE_TEXT_MEDIUM, ui.Color.srgb(255, 255, 255, 1.0))
+                    v.text("t", "${s.img_w.to_u64()} × ${s.img_h.to_u64()}", ts)
+                }
+            }
+        }
+        if !s.status.is_empty() {
+            v.col("f_status", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 40.0, top: 10.0, right: 40.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                let ps = v.style(ui.Style { font: ui.Font.sized(11.5, FACE_TEXT_SEMIBOLD), corners: .Capsule, bg: .Some(lk.accent), color: .Some(lk.on_accent), pad: ui.Insets.xy(10.0, 3.0) })
+                v.row("b", ui.Box { w: .Hug, h: .Hug, style: ps }) { mut v =>
+                    let ts = text_style(mut v, 11.5, FACE_TEXT_SEMIBOLD, lk.on_accent)
+                    // The saved path is too long for the card; the notification carries it.
+                    v.text("t", if s.status.starts_with("Saved") { "Saved" } else { s.status }, ts)
+                }
+            }
+        }
+    }
+}
+
+priv fn corner_wayland_options(corner: str) -> ui.WaylandOptions {
+    let m: i32 = 20
+    if corner == "bottom-left" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), bottom: .Some(m), left: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    if corner == "top-right" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), top: .Some(m), right: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    if corner == "top-left" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), top: .Some(m), left: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    // Default: bottom-right
+    ui.WaylandOptions {
+        layer: .Some(.Top), bottom: .Some(m), right: .Some(m)
+        exclusive_zone: 0, keyboard: .OnDemand, output: .None
+    }
+}
+
+/// Shows the small corner-anchored Floating Preview after a capture and returns the user's chosen follow-up action.
+pub fn run_floating_preview(
+    mut app: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+) -> FloatingOutcome
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let .Some(rf) = app.rendered_frame else { return .Dismissed }
+    let w_pt = CARD_W
+    let h_pt = CARD_H
+    let theme = app.current_theme()
+    let opts = corner_wayland_options(app.settings.capture.thumbnail_corner)
+
+    let sh = ui.Window.open_layer(
+        w_pt,
+        h_pt,
+        "Anyshot Preview",
+        theme,
+        ui.SurfaceMode.FloatingPanel { focus: .NonActivating, ignores_mouse: false },
+        opts,
+    )
+    if !sh.is_open() { return .Dismissed }
+    defer sh.close()
+    if anyshot.platform.places_panels() {
+        anyshot.platform.bare_panel("Anyshot Preview")
+        let _ = sh.set_window_level(.Floating)
+        let mon = anyshot.platform.focused_monitor()
+        let corner_at = mon.origin()
+        let ox = corner_at.x.to_f32()
+        let oy = corner_at.y.to_f32()
+        // Clear of the top bar most Linux desktops have.
+        let top = if std.os.target() is .Windows { 20.0 } else { 48.0 }
+        let lw = mon.logical_width().to_f32()
+        let lh = mon.logical_height().to_f32()
+        let corner = app.settings.capture.thumbnail_corner
+        let fx = if corner == "bottom-left" || corner == "top-left" { ox + 20.0 } else { ox + (lw - w_pt - 20.0).max(20.0) }
+        let fy = if corner == "top-left" || corner == "top-right" { oy + top } else { oy + (lh - h_pt - 64.0).max(20.0) }
+        let _ = sh.set_panel_origin(fx, fy)
+    }
+    bind_fonts(mut sh)
+
+    let st = FloatingState {
+        thumb_image: put_image(mut sh, ui.ImageId.none(), rf)
+        img_w: rf.width.to_f64()
+        img_h: rf.height.to_f64()
+        status: app.status_message.clone()
+        look: app.look()
+    }
+
+    let scene = ui.Scene.open<FloatingMsg>(256, w_pt, h_pt)
+    let dismiss_secs = app.settings.capture.thumbnail_dismiss_seconds
+    let remaining_ns: u64 = dismiss_secs * 1_000_000_000u64
+    let last_tick_ns = std.sys.Clock.now()
+    let incoming_cli: Option<str> = .None
+
+    // `Window.run_with` only returns control when there is something to draw or handle, so with an
+    // idle pointer it would never look at the countdown or at new shortcuts. Poll turn by turn.
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    loop {
+        if st.copy_requested {
+            st.copy_requested = false
+            if copy_rendered_now(mut app) {
+                st.status = "Copied to clipboard"
+            } else {
+                st.status = app.status_message.clone()
+            }
+        }
+        if st.save_requested {
+            st.save_requested = false
+            if save_rendered_to_disk(mut app, mut hist) is .Some(_) {
+                st.status = "Saved to disk"
+            } else {
+                st.status = app.status_message.clone()
+            }
+        }
+
+        // Check IPC and top-bar tray wakes so another trigger interrupts the preview immediately.
+        if anyshot.platform.ipc_poll_message(app.ipc_fd) is .Some(raw) {
+            incoming_cli = .Some(raw)
+            break
+        }
+        if anyshot.platform.tray_poll_actions() is .Some(raw) {
+            incoming_cli = .Some(raw)
+            break
+        }
+
+        // Auto-dismiss countdown pauses while pointer hovers anywhere inside the preview card.
+        let now_ns = std.sys.Clock.now()
+        let dt_ns = if now_ns > last_tick_ns { now_ns - last_tick_ns } else { 0u64 }
+        last_tick_ns = now_ns
+        // Windows never reports the pointer leaving, which would leave the card hovered for good.
+        let is_hovered = anyshot.platform.pointer_over_app() ?? (scene.hovered() != ui.NO_KEY)
+        if dismiss_secs > 0 && !is_hovered {
+            if dt_ns >= remaining_ns {
+                break
+            }
+            remaining_ns -= dt_ns
+        }
+
+        let kind = scene.step_host_with(st, mut sh, { st, mut v => draw_floating_card(st, mut v) })
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+        let alive = {
+            let ev: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+            sh.poll_inputs_with(50u64, mut ev, mut scene, mut st, ui.OutlineText {}, { st, mut v => draw_floating_card(st, mut v) }, { mut st, move msg, move sink =>
+                match msg {
+                    .Noop => {}
+                    .Copy => st.copy_requested = true
+                    .Save => st.save_requested = true
+                    .Edit | .Pin | .Ocr | .Dismiss => { st.outcome = .Some(msg); sink.quit() }
+                }
+                sink
+            })
+        }
+        if !alive || !(st.outcome is .None) { break }
+    }
+
+    if incoming_cli is .Some(raw) {
+        return .IncomingCli(raw)
+    }
+    match st.outcome {
+        .Some(.Edit) => .Edit
+        .Some(.Pin) => .Pin
+        .Some(.Ocr) => .Ocr
+        _ => .Dismissed
+    }
+}

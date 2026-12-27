@@ -1,0 +1,9 @@
+Package {
+    name: "anyshot.storage"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "anyshot.core" }
+        Dep { name: "anyshot.engine", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

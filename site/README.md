@@ -19,9 +19,9 @@ fetched when the site is built (`plugins/releases.ts`). Nothing is hard-coded: a
 release shows up once the site is rebuilt. Set `GITHUB_TOKEN` to avoid the anonymous
 API rate limit; the build fails if it can't read the releases.
 
-The installers are matched by electron-builder's artifact names
+The installers are matched by their file names
 (`anyshot-Setup-<v>-x64.exe`, `-arm64.exe`, `anyshot_<v>_amd64.deb`,
-`anyshot-<v>-x86_64.AppImage`). If those names change in `electron-builder.yml`, update
+`anyshot-<v>-x86_64.AppImage`). If those names change in `packaging/`, update
 `KINDS` in `plugins/releases.ts`.
 
 ## Deploying

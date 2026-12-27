@@ -1,0 +1,159 @@
+/// Reads the settings file of the Electron versions of anyshot (0.5.0 and older).
+namespace anyshot.core
+
+priv fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<Option<std.json.Cursor>> = try c.opt_field(key)
+    got ?? .None
+}
+
+priv fn flag(c: std.json.Cursor, key: str, mut into: bool) {
+    let got: Option<Option<bool>> = try c.opt_bool(key)
+    if (got ?? .None) is .Some(v) { into = v }
+}
+
+priv fn text(c: std.json.Cursor, key: str, mut into: str) {
+    let got: Option<Option<str>> = try c.opt_str(key)
+    if (got ?? .None) is .Some(v) { into = v }
+}
+
+priv fn number(c: std.json.Cursor, key: str, mut into: u64) {
+    let got: Option<Option<f64>> = try c.opt_f64(key)
+    if (got ?? .None) is .Some(v) && v >= 0.0 && v < 1.0e9 { into = v.round().to_u64() }
+}
+
+/// True when `raw` was written by an Electron version, which named settings in camelCase.
+pub fn is_electron_settings(raw: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let .Some(general) = part(c, "general") else { return false }
+    let has: Option<Option<std.json.Cursor>> = try general.get_field("launchAtLogin")
+    (has ?? .None).is_some()
+}
+
+/// Carries every setting over that still exists. Anything missing or malformed keeps its default.
+pub fn parse_electron_settings(raw: str) -> Settings {
+    let s = default_settings()
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if part(root, "general") is .Some(c) {
+        flag(c, "launchAtLogin", mut s.general.launch_at_login)
+        text(c, "toolbarTheme", mut s.general.toolbar_theme)
+        text(c, "accent", mut s.general.accent)
+        flag(c, "checkForUpdates", mut s.general.check_for_updates)
+    }
+    if part(root, "capture") is .Some(c) {
+        text(c, "quickAction", mut s.capture.quick_action)
+        flag(c, "openEditorAfterQuick", mut s.capture.open_editor_after_quick)
+        flag(c, "instantPreview", mut s.capture.instant_preview)
+        flag(c, "doubleClickToCopy", mut s.capture.double_click_to_copy)
+        flag(c, "hideInstructions", mut s.capture.hide_instructions)
+        flag(c, "dimOutside", mut s.capture.dim_outside)
+        flag(c, "rememberLastTool", mut s.capture.remember_last_tool)
+        flag(c, "instantCapture", mut s.capture.instant_capture)
+        number(c, "delaySeconds", mut s.capture.delay_seconds)
+        flag(c, "showThumbnail", mut s.capture.show_thumbnail)
+        number(c, "thumbnailDismissSeconds", mut s.capture.thumbnail_dismiss_seconds)
+        text(c, "thumbnailCorner", mut s.capture.thumbnail_corner)
+        text(c, "thumbnailStacking", mut s.capture.thumbnail_stacking)
+        text(c, "pinPlacement", mut s.capture.pin_placement)
+        text(c, "ocrAction", mut s.capture.ocr_action)
+        if part(c, "beautify") is .Some(b) {
+            flag(b, "enabled", mut s.capture.auto_beautify_enabled)
+            number(b, "padding", mut s.capture.auto_beautify_padding)
+            number(b, "radius", mut s.capture.auto_beautify_radius)
+            number(b, "shadow", mut s.capture.auto_beautify_shadow)
+            if part(b, "modes") is .Some(m) {
+                flag(m, "area", mut s.capture.auto_beautify_area)
+                flag(m, "last", mut s.capture.auto_beautify_last)
+                flag(m, "screen", mut s.capture.auto_beautify_screen)
+                flag(m, "scroll", mut s.capture.auto_beautify_scroll)
+            }
+            if part(b, "background") is .Some(bg) {
+                let raw_bg: Option<[u8]> = try bg.raw()
+                let as_text: Option<str> = if raw_bg is .Some(r) { try std.text.from_utf8_slice(r) } else { .None }
+                match parse_background_json(as_text ?? "0") {
+                    .Preset(ix) => s.capture.auto_beautify_preset = ix
+                    custom => {
+                        let frame = encode_background_json(custom)
+                        s.capture.auto_beautify_custom = "{\"version\":1,\"effects\":{\"beautify\":{\"enabled\":true,\"background\":$frame}}}"
+                    }
+                }
+            }
+        }
+    }
+    if part(root, "output") is .Some(c) {
+        text(c, "saveAction", mut s.output.save_action)
+        text(c, "saveDir", mut s.output.save_dir)
+        flag(c, "copyPathAfterSave", mut s.output.copy_path_after_save)
+        text(c, "filenameTemplate", mut s.output.filename_template)
+        text(c, "imageFormat", mut s.output.image_format)
+        number(c, "imageQuality", mut s.output.image_quality)
+        number(c, "historySize", mut s.output.history_size)
+    }
+    if part(root, "hotkeys") is .Some(c) {
+        text(c, "captureArea", mut s.hotkeys.capture_area)
+        text(c, "captureScreen", mut s.hotkeys.capture_screen)
+        text(c, "captureOcr", mut s.hotkeys.capture_ocr)
+        text(c, "quickCapture", mut s.hotkeys.quick_capture)
+        text(c, "captureLastArea", mut s.hotkeys.capture_last_area)
+        text(c, "scrollCapture", mut s.hotkeys.scroll_capture)
+        text(c, "recordArea", mut s.hotkeys.record_area)
+        text(c, "recordGif", mut s.hotkeys.record_gif)
+        text(c, "history", mut s.hotkeys.history)
+        text(c, "pinClipboard", mut s.hotkeys.pin_clipboard)
+    }
+    if part(root, "tools") is .Some(c) {
+        text(c, "lastTool", mut s.tools.last_tool)
+        text(c, "color", mut s.tools.color)
+        number(c, "strokeWidth", mut s.tools.stroke_width)
+        text(c, "fill", mut s.tools.fill)
+        text(c, "lineStyle", mut s.tools.line_style)
+        number(c, "textSize", mut s.tools.text_size)
+        text(c, "textFont", mut s.tools.text_font)
+        flag(c, "textBold", mut s.tools.text_bold)
+        flag(c, "textItalic", mut s.tools.text_italic)
+        flag(c, "textUnderline", mut s.tools.text_underline)
+        flag(c, "textOutline", mut s.tools.text_outline)
+        text(c, "censorMode", mut s.tools.censor_mode)
+        number(c, "spotlightDim", mut s.tools.spotlight_dim)
+        number(c, "stampSize", mut s.tools.stamp_size)
+        text(c, "stamp", mut s.tools.stamp)
+        let zoom: Option<Option<f64>> = try c.opt_f64("magnifyZoom")
+        if (zoom ?? .None) is .Some(z) { s.tools.magnify_zoom_tenths = (z * 10.0).clamp(11.0, 60.0).round().to_u64() }
+        if part(c, "enabledTools") is .Some(list) {
+            let names: Option<Vec<str>> = try list.decode<Vec<str>>()
+            // An empty list stands for "every tool" here.
+            if names is .Some(tools) && tools.len() < all_tool_ids().len() { s.tools.enabled_tools = tools }
+        }
+    }
+    if part(root, "editor") is .Some(c) { text(c, "saveMode", mut s.editor_save_mode) }
+    if part(root, "recording") is .Some(c) {
+        number(c, "fps", mut s.recording.fps)
+        text(c, "quality", mut s.recording.quality)
+        flag(c, "microphone", mut s.recording.microphone)
+        flag(c, "systemAudio", mut s.recording.system_audio)
+        text(c, "saveDir", mut s.recording.save_dir)
+        text(c, "filenameTemplate", mut s.recording.filename_template)
+        text(c, "whenDone", mut s.recording.when_done)
+        flag(c, "showControls", mut s.recording.show_controls)
+    }
+    if part(root, "scroll") is .Some(c) { number(c, "maxHeight", mut s.scroll_max_height) }
+    if part(root, "uploads") is .Some(c) {
+        text(c, "provider", mut s.uploads.provider)
+        flag(c, "confirmBeforeUpload", mut s.uploads.confirm_before_upload)
+        flag(c, "allowWeakSecretStorage", mut s.uploads.allow_weak_secret_storage)
+        if part(c, "http") is .Some(h) {
+            text(h, "url", mut s.uploads.http.url)
+            text(h, "fileField", mut s.uploads.http.file_field)
+            text(h, "responseUrlPath", mut s.uploads.http.response_url_path)
+        }
+        if part(c, "s3") is .Some(b) {
+            text(b, "endpoint", mut s.uploads.s3.endpoint)
+            text(b, "region", mut s.uploads.s3.r#region)
+            text(b, "bucket", mut s.uploads.s3.bucket)
+            text(b, "publicUrlBase", mut s.uploads.s3.public_url_base)
+            text(b, "pathPrefix", mut s.uploads.s3.path_prefix)
+            flag(b, "publicRead", mut s.uploads.s3.public_read)
+        }
+    }
+    normalize_settings(move s)
+}

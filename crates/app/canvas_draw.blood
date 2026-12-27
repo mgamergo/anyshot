@@ -1,0 +1,394 @@
+/// Shared GPU vector canvas drawing, selection handle math, coordinate mapping, and annotation builder
+/// used by both the fullscreen Capture Overlay and the interactive Editor window.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum SelectionHandle {
+    NW
+    N
+    NE
+    E
+    SE
+    S
+    SW
+    W
+}
+
+/// Maps between UI canvas coordinates (logical points) and source image pixel coordinates.
+@derive(Copy, Show)
+pub struct CanvasMapper {
+    pub origin_x: f64
+    pub origin_y: f64
+    pub draw_w: f64
+    pub draw_h: f64
+    pub img_w: f64
+    pub img_h: f64
+}
+
+pub fn CanvasMapper.identity(w: f64, h: f64, img_w: f64, img_h: f64) -> CanvasMapper {
+    CanvasMapper {
+        origin_x: 0.0
+        origin_y: 0.0
+        draw_w: w.max(1.0)
+        draw_h: h.max(1.0)
+        img_w: img_w.max(1.0)
+        img_h: img_h.max(1.0)
+    }
+}
+
+/// Fits an image of `(img_w, img_h)` centered inside `(box_w, box_h)` preserving aspect ratio.
+pub fn CanvasMapper.fit_centered(img_w: f64, img_h: f64, box_w: f64, box_h: f64) -> CanvasMapper {
+    let iw = img_w.max(1.0)
+    let ih = img_h.max(1.0)
+    let bw = box_w.max(1.0)
+    let bh = box_h.max(1.0)
+    let scale = (bw / iw).min(bh / ih)
+    let dw = (iw * scale).max(1.0)
+    let dh = (ih * scale).max(1.0)
+    CanvasMapper {
+        origin_x: ((bw - dw) * 0.5).floor()
+        origin_y: ((bh - dh) * 0.5).floor()
+        draw_w: dw
+        draw_h: dh
+        img_w: iw
+        img_h: ih
+    }
+}
+
+pub fn CanvasMapper.to_image(m: CanvasMapper, vx: f64, vy: f64) -> anyshot.core.Point {
+    let nx = ((vx - m.origin_x) / m.draw_w).clamp(0.0, 1.0)
+    let ny = ((vy - m.origin_y) / m.draw_h).clamp(0.0, 1.0)
+    anyshot.core.Point.new(nx * m.img_w, ny * m.img_h)
+}
+
+pub fn CanvasMapper.to_view(m: CanvasMapper, ix: f64, iy: f64) -> anyshot.core.Point {
+    let nx = ix / m.img_w
+    let ny = iy / m.img_h
+    anyshot.core.Point.new(m.origin_x + nx * m.draw_w, m.origin_y + ny * m.draw_h)
+}
+
+pub fn CanvasMapper.rect_to_image(m: CanvasMapper, r: anyshot.core.Rect) -> anyshot.core.Rect {
+    let a = m.to_image(r.x, r.y)
+    let b = m.to_image(r.x + r.width, r.y + r.height)
+    let raw = anyshot.core.rect_from_points(a, b)
+    anyshot.core.clamp_rect(anyshot.core.round_rect(raw), anyshot.core.Size.new(m.img_w, m.img_h))
+}
+
+pub fn CanvasMapper.scale_x(m: CanvasMapper) -> f64 { m.img_w / m.draw_w }
+
+/// Parses a `#rrggbb` hex string into a `ui.Color` with `alpha`.
+pub fn hex_to_ui_color(hex: str, alpha: f32) -> ui.Color {
+    let c = anyshot.core.parse_hex_color(hex) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+    ui.Color.srgb(c.r, c.g, c.b, alpha)
+}
+
+/// Hit-tests the 8 resize handles of `sel` within a 9pt radius.
+pub fn hit_selection_handle(x: f64, y: f64, sel: anyshot.core.Rect) -> Option<SelectionHandle> {
+    let r: f64 = 9.0
+    let lx = sel.x
+    let mx = sel.x + sel.width * 0.5
+    let rx = sel.x + sel.width
+    let ty = sel.y
+    let my = sel.y + sel.height * 0.5
+    let by = sel.y + sel.height
+    if anyshot.core.f64_abs(x - lx) <= r && anyshot.core.f64_abs(y - ty) <= r { return .Some(.NW) }
+    if anyshot.core.f64_abs(x - rx) <= r && anyshot.core.f64_abs(y - ty) <= r { return .Some(.NE) }
+    if anyshot.core.f64_abs(x - rx) <= r && anyshot.core.f64_abs(y - by) <= r { return .Some(.SE) }
+    if anyshot.core.f64_abs(x - lx) <= r && anyshot.core.f64_abs(y - by) <= r { return .Some(.SW) }
+    if anyshot.core.f64_abs(x - mx) <= r && anyshot.core.f64_abs(y - ty) <= r { return .Some(.N) }
+    if anyshot.core.f64_abs(x - mx) <= r && anyshot.core.f64_abs(y - by) <= r { return .Some(.S) }
+    if anyshot.core.f64_abs(x - lx) <= r && anyshot.core.f64_abs(y - my) <= r { return .Some(.W) }
+    if anyshot.core.f64_abs(x - rx) <= r && anyshot.core.f64_abs(y - my) <= r { return .Some(.E) }
+    .None
+}
+
+/// Resizes `origin` by dragging `handle` to `(x, y)` inside `bounds`.
+pub fn resize_selection_rect(
+    origin: anyshot.core.Rect,
+    handle: SelectionHandle,
+    x: f64,
+    y: f64,
+    bounds: anyshot.core.Size,
+) -> anyshot.core.Rect {
+    let cx = x.clamp(0.0, bounds.width)
+    let cy = y.clamp(0.0, bounds.height)
+    let x1 = origin.x
+    let y1 = origin.y
+    let x2 = origin.x + origin.width
+    let y2 = origin.y + origin.height
+    match handle {
+        .NW => { x1 = cx; y1 = cy }
+        .N => { y1 = cy }
+        .NE => { x2 = cx; y1 = cy }
+        .E => { x2 = cx }
+        .SE => { x2 = cx; y2 = cy }
+        .S => { y2 = cy }
+        .SW => { x1 = cx; y2 = cy }
+        .W => { x1 = cx }
+    }
+    let norm = anyshot.core.rect_from_points(anyshot.core.Point.new(x1, y1), anyshot.core.Point.new(x2, y2))
+    anyshot.core.Rect.new(norm.x, norm.y, norm.width.max(8.0), norm.height.max(8.0))
+}
+
+/// Moves `origin` by `(dx, dy)` while keeping its size clamped inside `bounds`.
+pub fn move_selection_rect(origin: anyshot.core.Rect, dx: f64, dy: f64, bounds: anyshot.core.Size) -> anyshot.core.Rect {
+    let max_x = (bounds.width - origin.width).max(0.0)
+    let max_y = (bounds.height - origin.height).max(0.0)
+    anyshot.core.Rect.new(
+        (origin.x + dx).clamp(0.0, max_x),
+        (origin.y + dy).clamp(0.0, max_y),
+        origin.width,
+        origin.height,
+    )
+}
+
+/// Draws a filled axis-aligned rectangle onto `ui.canvas.Ctx` using 2 triangles.
+pub fn canvas_fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, col, 0u32)
+    c.tri_solid(p0, p2, p3, col, 0u32)
+}
+
+/// Draws a stroked rectangle outline onto `ui.canvas.Ctx`.
+pub fn canvas_stroke_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.line(p0, p1, st)
+    c.line(p1, p2, st)
+    c.line(p2, p3, st)
+    c.line(p3, p0, st)
+}
+
+/// Draws a stroked ellipse approximated with 24 segments.
+pub fn canvas_stroke_ellipse(mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, st: ui.canvas.StrokeStyle) {
+    if rx <= 0.5 || ry <= 0.5 { return }
+    let segs: u64 = 24
+    let step: f64 = 6.283185307179586 / segs.to_f64()
+    for i in 0..segs {
+        let a0 = i.to_f64() * step
+        let a1 = (i + 1).to_f64() * step
+        let p0 = ui.canvas.Pt.new(cx + rx * a0.cos().to_f32(), cy + ry * a0.sin().to_f32())
+        let p1 = ui.canvas.Pt.new(cx + rx * a1.cos().to_f32(), cy + ry * a1.sin().to_f32())
+        c.line(p0, p1, st)
+    }
+}
+
+/// Draws a live GPU vector preview of an in-progress drag annotation.
+pub fn paint_live_annotation(
+    mut c: ui.canvas.Ctx,
+    tool: anyshot.core.ToolId,
+    start: anyshot.core.Point,
+    cur: anyshot.core.Point,
+    path_pts: [anyshot.core.Point],
+    color_hex: str,
+    stroke_w: f32,
+) {
+    let alpha: f32 = if tool == .Marker { 0.45 } else { 1.0 }
+    let col = hex_to_ui_color(color_hex, alpha)
+    let sw = if tool == .Marker { (stroke_w * 3.5).max(10.0) } else { stroke_w.max(1.5) }
+    let st = ui.canvas.StrokeStyle { width: sw, ink: col }
+    let a = ui.canvas.Pt.new(start.x.to_f32(), start.y.to_f32())
+    let b = ui.canvas.Pt.new(cur.x.to_f32(), cur.y.to_f32())
+    let r = anyshot.core.rect_from_points(start, cur)
+    let rx = r.x.to_f32()
+    let ry = r.y.to_f32()
+    let rw = r.width.to_f32()
+    let rh = r.height.to_f32()
+
+    match tool {
+        .Arrow => {
+            c.line(a, b, st)
+            let dx = cur.x - start.x
+            let dy = cur.y - start.y
+            let len = dx.hypot(dy)
+            if len > 4.0 {
+                let ux = dx / len
+                let uy = dy / len
+                let head = (sw.to_f64() * 3.5).max(12.0).min(len * 0.6)
+                let spread = head * 0.55
+                let base_x = cur.x - ux * head
+                let base_y = cur.y - uy * head
+                let l_pt = ui.canvas.Pt.new((base_x - uy * spread).to_f32(), (base_y + ux * spread).to_f32())
+                let r_pt = ui.canvas.Pt.new((base_x + uy * spread).to_f32(), (base_y - ux * spread).to_f32())
+                c.line(b, l_pt, st)
+                c.line(b, r_pt, st)
+            }
+        }
+        .Line | .Measure => c.line(a, b, st)
+        .Rect => canvas_stroke_rect(mut c, rx, ry, rw, rh, st)
+        .Ellipse => canvas_stroke_ellipse(mut c, rx + rw * 0.5, ry + rh * 0.5, rw * 0.5, rh * 0.5, st)
+        .Censor => {
+            canvas_fill_rect(mut c, rx, ry, rw, rh, ui.Color.srgb(24, 24, 30, 0.55))
+            canvas_stroke_rect(mut c, rx, ry, rw, rh, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(255, 255, 255, 0.9) })
+        }
+        .Spotlight => {
+            canvas_stroke_rect(mut c, rx, ry, rw, rh, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(250, 204, 21, 0.95) })
+        }
+        .Magnify => {
+            let rad = anyshot.core.distance(start, cur).max(20.0).to_f32()
+            canvas_stroke_ellipse(mut c, a.x, a.y, rad, rad, ui.canvas.StrokeStyle { width: 2.5, ink: col })
+        }
+        .Pencil | .Marker => {
+            if path_pts.len() >= 2 {
+                // Subsample if > 160 segments so we never exceed pkg/ui's 256-stroke canvas limit.
+                let step = std.num.max(path_pts.len() / 160, 1u64)
+                let idx: u64 = 0
+                while idx + step < path_pts.len() {
+                    let p0 = path_pts[idx]
+                    let p1 = path_pts[idx + step]
+                    c.line(ui.canvas.Pt.new(p0.x.to_f32(), p0.y.to_f32()), ui.canvas.Pt.new(p1.x.to_f32(), p1.y.to_f32()), st)
+                    idx += step
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Paints the dimmed backdrop, hovered window highlight, selection frame, and 8 resize handles.
+pub fn paint_overlay_chrome(
+    mut c: ui.canvas.Ctx,
+    vw: f32,
+    vh: f32,
+    sel: Option<anyshot.core.Rect>,
+    hover_win: Option<anyshot.core.Rect>,
+    cursor: anyshot.core.Point,
+    dim_outside: bool,
+    show_handles: bool,
+    accent: ui.Color,
+) {
+    let dim = ui.Color.srgb(0, 0, 0, 0.42)
+    let white = ui.Color.srgb(255, 255, 255, 0.96)
+
+    if sel is .Some(r) {
+        let rx = r.x.to_f32()
+        let ry = r.y.to_f32()
+        let rw = r.width.to_f32()
+        let rh = r.height.to_f32()
+        if dim_outside {
+            // 4 backdrop quads surrounding the selection (8 triangles total).
+            canvas_fill_rect(mut c, 0.0, 0.0, vw, ry, dim)
+            canvas_fill_rect(mut c, 0.0, ry + rh, vw, vh - (ry + rh), dim)
+            canvas_fill_rect(mut c, 0.0, ry, rx, rh, dim)
+            canvas_fill_rect(mut c, rx + rw, ry, vw - (rx + rw), rh, dim)
+        }
+        canvas_stroke_rect(mut c, rx, ry, rw, rh, ui.canvas.StrokeStyle { width: 1.5, ink: accent })
+        if show_handles {
+            let hs: f32 = 8.0
+            let half: f32 = 4.0
+            let xs: [f32; 3] = [rx, rx + rw * 0.5, rx + rw]
+            let ys: [f32; 3] = [ry, ry + rh * 0.5, ry + rh]
+            for yi in 0..3u64 {
+                for xi in 0..3u64 {
+                    if xi == 1 && yi == 1 { continue }
+                    canvas_fill_rect(mut c, xs[xi] - half, ys[yi] - half, hs, hs, white)
+                    canvas_stroke_rect(mut c, xs[xi] - half, ys[yi] - half, hs, hs, ui.canvas.StrokeStyle { width: 1.5, ink: accent })
+                }
+            }
+        }
+    } else {
+        if dim_outside {
+            if hover_win is .Some(hw) {
+                let hx = hw.x.to_f32()
+                let hy = hw.y.to_f32()
+                let hwd = hw.width.to_f32()
+                let hht = hw.height.to_f32()
+                canvas_fill_rect(mut c, 0.0, 0.0, vw, hy, dim)
+                canvas_fill_rect(mut c, 0.0, hy + hht, vw, vh - (hy + hht), dim)
+                canvas_fill_rect(mut c, 0.0, hy, hx, hht, dim)
+                canvas_fill_rect(mut c, hx + hwd, hy, vw - (hx + hwd), hht, dim)
+                canvas_stroke_rect(mut c, hx, hy, hwd, hht, ui.canvas.StrokeStyle { width: 2.0, ink: accent })
+            } else {
+                canvas_fill_rect(mut c, 0.0, 0.0, vw, vh, dim)
+            }
+        }
+        // Subtle crosshair at cursor position before selection starts, once the pointer has moved.
+        if cursor.x == 0.0 && cursor.y == 0.0 { return }
+        let guide = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255, 255, 255, 0.38) }
+        let cx = cursor.x.to_f32()
+        let cy = cursor.y.to_f32()
+        c.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, vh), guide)
+        c.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(vw, cy), guide)
+    }
+}
+
+/// Converts a completed drag in image-pixel coordinates into an `Annotation`.
+pub fn build_annotation_from_drag(
+    id: str,
+    tool: anyshot.core.ToolId,
+    start_img: anyshot.core.Point,
+    end_img: anyshot.core.Point,
+    path_img: [anyshot.core.Point],
+    color_hex: str,
+    stroke_w_img: f64,
+    line_style: anyshot.core.LineStyle,
+    fill_mode: anyshot.core.FillMode,
+    censor_mode: anyshot.core.CensorMode,
+    spotlight_dim: f64,
+    magnify_zoom: f64,
+    badge_num: u64,
+) -> Option<anyshot.engine.Annotation> {
+    let stroke = anyshot.engine.Stroke { color: color_hex.clone(), width: stroke_w_img.max(1.0), style: line_style }
+    let r = anyshot.core.rect_from_points(start_img, end_img)
+    let dist = anyshot.core.distance(start_img, end_img)
+    match tool {
+        .Arrow => {
+            if dist < 4.0 { return .None }
+            .Some(.Segment(anyshot.engine.SegmentAnnotation { id: id.clone(), kind: .Arrow, a: start_img, b: end_img, stroke }))
+        }
+        .Line => {
+            if dist < 4.0 { return .None }
+            .Some(.Segment(anyshot.engine.SegmentAnnotation { id: id.clone(), kind: .Line, a: start_img, b: end_img, stroke }))
+        }
+        .Measure => {
+            if dist < 4.0 { return .None }
+            .Some(.Segment(anyshot.engine.SegmentAnnotation { id: id.clone(), kind: .Measure, a: start_img, b: end_img, stroke }))
+        }
+        .Rect => {
+            if r.width < 4.0 && r.height < 4.0 { return .None }
+            .Some(.Box(anyshot.engine.BoxAnnotation { id: id.clone(), is_ellipse: false, rect: r, stroke, fill: fill_mode, radius: 4.0 }))
+        }
+        .Ellipse => {
+            if r.width < 4.0 && r.height < 4.0 { return .None }
+            .Some(.Box(anyshot.engine.BoxAnnotation { id: id.clone(), is_ellipse: true, rect: r, stroke, fill: fill_mode }))
+        }
+        .Censor => {
+            if r.width < 6.0 || r.height < 6.0 { return .None }
+            .Some(.Censor(anyshot.engine.CensorAnnotation { id: id.clone(), rect: r, mode: censor_mode }))
+        }
+        .Spotlight => {
+            if r.width < 8.0 || r.height < 8.0 { return .None }
+            .Some(.Spotlight(anyshot.engine.SpotlightAnnotation { id: id.clone(), rect: r, dim: spotlight_dim }))
+        }
+        .Magnify => {
+            let rad = dist.max(36.0)
+            .Some(.Magnify(anyshot.engine.MagnifyAnnotation { id: id.clone(), at: start_img, radius: rad, zoom: magnify_zoom, color: color_hex.clone() }))
+        }
+        .Number => {
+            .Some(.Number(anyshot.engine.NumberAnnotation { id: id.clone(), at: end_img, value: badge_num, size: (stroke_w_img * 8.0).clamp(24.0, 56.0), color: color_hex.clone() }))
+        }
+        .Stamp => {
+            .Some(.Stamp(anyshot.engine.StampAnnotation { id: id.clone(), at: end_img, label: "OK", size: 32.0 }))
+        }
+        .Pencil => {
+            let pts: Vec<anyshot.core.Point> = []
+            for i in 0..path_img.len() { pts.push(path_img[i]) }
+            if pts.len() < 2 { return .None }
+            .Some(.Path(anyshot.engine.PathAnnotation { id: id.clone(), is_marker: false, points: pts, stroke }))
+        }
+        .Marker => {
+            let pts: Vec<anyshot.core.Point> = []
+            for i in 0..path_img.len() { pts.push(path_img[i]) }
+            if pts.len() < 2 { return .None }
+            .Some(.Path(anyshot.engine.PathAnnotation { id: id.clone(), is_marker: true, points: pts, stroke }))
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,73 @@
+/// Looks up, downloads and installs a new version. Runs in a second process of the app.
+namespace anyshot.storage
+
+priv fn release_file(dir: str) -> str { std.path.join(dir, "release.json") }
+
+priv fn curl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-fsSL")
+    // Only HTTPS, also after GitHub redirects to its file server.
+    cmd.args.push("--proto")
+    cmd.args.push("=https")
+    cmd.args.push("-A")
+    cmd.args.push("anyshot")
+    for a in args { cmd.args.push(a.clone()) }
+    ran(cmd)
+}
+
+priv fn ran(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out is .Some(_)
+}
+
+/// Asks GitHub for the latest release and keeps the answer in `dir`.
+pub fn fetch_release(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    curl(["--max-time", "30", "-o", release_file(dir), anyshot.core.LATEST_RELEASE_API])
+}
+
+/// The release that `fetch_release` last kept in `dir`.
+pub fn read_release(dir: str, kind: anyshot.core.InstallKind) -> Option<anyshot.core.Release> needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(release_file(dir))
+    let .Some(text) = raw else { return .None }
+    try anyshot.core.parse_release(text, kind)
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_byte(std.enc.hex_digit_lower((bytes[i] / 16).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((bytes[i] % 16).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Downloads the release's file into `dir`, checks it, and puts it in place where the app itself
+/// can do that. Returns what went wrong, or nothing.
+pub fn install_release(dir: str, r: anyshot.core.Release, kind: anyshot.core.InstallKind) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    if r.asset.is_empty() { return .Some("This release has no file for this computer.") }
+    let file = std.path.join(dir, r.asset)
+    if !curl(["--max-time", "1800", "-o", file.clone(), r.url.clone()]) { return .Some("The download failed. Check your connection and try again.") }
+    let .Ok(data) = try std.sys.Fs.read(file) else { return .Some("The downloaded file could not be read.") }
+    let sum = std.crypto.sha256(data.view_of())
+    if hex(sum[0..32]) != r.sha256 { return .Some("The downloaded file is damaged. Try again.") }
+    match kind {
+        .AppImage => {
+            let image = std.sys.Env.var("APPIMAGE") ?? ""
+            let cmd = std.sys.command("sh")
+            for a in ["-c", "cp -- \"$$1\" \"$$2.new\" && chmod 755 \"$$2.new\" && mv -f -- \"$$2.new\" \"$$2\"", "sh", file.clone(), image.clone()] {
+                cmd.args.push(a.clone())
+            }
+            if !ran(cmd) { return .Some("$image could not be replaced.") }
+        }
+        .Deb => {
+            let cmd = std.sys.command("pkexec")
+            for a in ["/usr/bin/dpkg", "-i", file.clone()] { cmd.args.push(a.clone()) }
+            if !ran(cmd) { return .Some("The package was not installed.") }
+        }
+        _ => {}
+    }
+    .None
+}

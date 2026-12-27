@@ -1,0 +1,333 @@
+/// Pure-Blood animated GIF89a encoder with fast RGB555 histogram median-cut quantization
+/// and variable-width LZW compression. Zero external dependencies.
+namespace anyshot.engine
+
+@derive(Copy)
+priv struct ColorBox {
+    start: u64
+    end: u64
+    r_min: u8
+    r_max: u8
+    g_min: u8
+    g_max: u8
+    b_min: u8
+    b_max: u8
+    total_count: u64
+}
+
+@derive(Copy)
+priv struct HistEntry {
+    r: u8
+    g: u8
+    b: u8
+    count: u64
+}
+
+priv fn compute_box(entries: [HistEntry], start: u64, end: u64) -> ColorBox {
+    let r_min: u8 = 255
+    let r_max: u8 = 0
+    let g_min: u8 = 255
+    let g_max: u8 = 0
+    let b_min: u8 = 255
+    let b_max: u8 = 0
+    let total: u64 = 0
+    for i in start..end {
+        let e = entries[i]
+        if e.r < r_min { r_min = e.r }
+        if e.r > r_max { r_max = e.r }
+        if e.g < g_min { g_min = e.g }
+        if e.g > g_max { g_max = e.g }
+        if e.b < b_min { b_min = e.b }
+        if e.b > b_max { b_max = e.b }
+        total += e.count
+    }
+    ColorBox { start, end, r_min, r_max, g_min, g_max, b_min, b_max, total_count: total }
+}
+
+/// Quantizes an RGBA8 frame into a 256-color RGB palette (768 bytes) + palette index buffer.
+pub fn quantize_frame_256(rgba: [u8], width: u64, height: u64) -> (Vec<u8>, Vec<u8>) {
+    let pixel_count = width * height
+    // 15-bit RGB555 histogram (32768 buckets) — fast O(N) pass with tiny memory.
+    let hist = Vec.filled<u64>(32_768, 0)
+    for p in 0..pixel_count {
+        let o = p * 4
+        let r5 = (rgba[o] >> 3).to_u64()
+        let g5 = (rgba[o + 1] >> 3).to_u64()
+        let b5 = (rgba[o + 2] >> 3).to_u64()
+        hist[(r5 << 10) | (g5 << 5) | b5] += 1
+    }
+    let entries: Vec<HistEntry> = []
+    for k in 0..32_768u64 {
+        let c = hist[k]
+        if c > 0 {
+            let r = (((k >> 10) & 31) * 255 / 31).to_u8()
+            let g = (((k >> 5) & 31) * 255 / 31).to_u8()
+            let b = ((k & 31) * 255 / 31).to_u8()
+            entries.push(HistEntry { r, g, b, count: c })
+        }
+    }
+    let palette = Vec.filled<u8>(768, 0)
+    let indices = Vec.filled<u8>(pixel_count, 0)
+    if entries.is_empty() { return (palette, indices) }
+
+    // Median-cut splitting up to 256 boxes.
+    let boxes: Vec<ColorBox> = [compute_box(entries.view_of(), 0, entries.len())]
+    while boxes.len() < 256 {
+        let best_idx: Option<u64> = .None
+        let best_score: u64 = 0
+        for bi in 0..boxes.len() {
+            let bx = boxes[bi]
+            if bx.end - bx.start < 2 { continue }
+            let dr = (bx.r_max - bx.r_min).to_u64()
+            let dg = (bx.g_max - bx.g_min).to_u64()
+            let db = (bx.b_max - bx.b_min).to_u64()
+            let span = std.num.max(std.num.max(dr, dg), db)
+            let score = span * bx.total_count
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(bi)
+            }
+        }
+        let .Some(split_i) = best_idx else { break }
+        let bx = boxes[split_i]
+        let dr = bx.r_max - bx.r_min
+        let dg = bx.g_max - bx.g_min
+        let db = bx.b_max - bx.b_min
+        // Axis: 0 = R, 1 = G, 2 = B
+        let axis: u8 = if dg >= dr && dg >= db { 1 } else if dr >= db { 0 } else { 2 }
+        // Sort slice [bx.start..bx.end) along chosen axis.
+        let sub = entries.items.slice_mut(bx.start, bx.end)
+        sub.sort_by { a, b =>
+            let va = if axis == 0 { a.r } else if axis == 1 { a.g } else { a.b }
+            let vb = if axis == 0 { b.r } else if axis == 1 { b.g } else { b.b }
+            if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+        }
+        let half = bx.total_count / 2
+        let acc: u64 = 0
+        let mid = bx.start + 1
+        let k = bx.start
+        while k < bx.end - 1 {
+            acc += entries[k].count
+            mid = k + 1
+            if acc >= half { break }
+            k += 1
+        }
+        boxes[split_i] = compute_box(entries.view_of(), bx.start, mid)
+        boxes.push(compute_box(entries.view_of(), mid, bx.end))
+    }
+
+    // Build RGB palette from weighted box centroids and map RGB555 buckets -> palette index.
+    let lut = Vec.filled<u8>(32_768, 0)
+    let pal_count = boxes.len()
+    for bi in 0..pal_count {
+        let bx = boxes[bi]
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+        let sc: u64 = 0
+        for ei in bx.start..bx.end {
+            let e = entries[ei]
+            sr += e.r.to_u64() * e.count
+            sg += e.g.to_u64() * e.count
+            sb += e.b.to_u64() * e.count
+            sc += e.count
+            let r5 = (e.r >> 3).to_u64()
+            let g5 = (e.g >> 3).to_u64()
+            let b5 = (e.b >> 3).to_u64()
+            lut[(r5 << 10) | (g5 << 5) | b5] = bi.to_u8()
+        }
+        let denom = if sc == 0 { 1 } else { sc }
+        palette[bi * 3] = (sr / denom).to_u8()
+        palette[bi * 3 + 1] = (sg / denom).to_u8()
+        palette[bi * 3 + 2] = (sb / denom).to_u8()
+    }
+    for p in 0..pixel_count {
+        let o = p * 4
+        let r5 = (rgba[o] >> 3).to_u64()
+        let g5 = (rgba[o + 1] >> 3).to_u64()
+        let b5 = (rgba[o + 2] >> 3).to_u64()
+        indices[p] = lut[(r5 << 10) | (g5 << 5) | b5]
+    }
+    (palette, indices)
+}
+
+/// Streaming multi-frame GIF89a encoder.
+pub struct GifWriter {
+    width: u64
+    height: u64
+    out: std.bytes.Bytes
+    started: bool = false
+    finished: bool = false
+}
+
+pub fn GifWriter.new(width: u64, height: u64) -> GifWriter {
+    GifWriter {
+        width
+        height
+        out: std.bytes.Bytes.with_capacity(65_536)
+    }
+}
+
+priv fn write_header(mut w: GifWriter) {
+    if w.started { return }
+    w.started = true
+    // GIF89a header + Logical Screen Descriptor (no global color table; each frame carries its local 256-color table).
+    w.out.push_str("GIF89a")
+    w.out.push_u16_le(w.width.to_u16())
+    w.out.push_u16_le(w.height.to_u16())
+    w.out.push_byte(0x70) // 8-bit color resolution, no global color table
+    w.out.push_byte(0)
+    w.out.push_byte(0)
+    // Netscape 2.0 looping application extension (loop forever).
+    w.out.push_byte(0x21)
+    w.out.push_byte(0xff)
+    w.out.push_byte(11)
+    w.out.push_str("NETSCAPE2.0")
+    w.out.push_byte(3)
+    w.out.push_byte(1)
+    w.out.push_u16_le(0)
+    w.out.push_byte(0)
+}
+
+priv struct BitPacker {
+    buf: std.bytes.Bytes
+    sub: Vec<u8>
+    bits: u64
+    nbits: u64
+}
+
+priv fn packer_flush_sub(mut p: BitPacker) {
+    if p.sub.is_empty() { return }
+    p.buf.push_byte(p.sub.len().to_u8())
+    p.buf.push_bytes(p.sub.view_of())
+    p.sub.clear()
+}
+
+priv fn packer_emit(mut p: BitPacker, code: u64, width: u64) {
+    p.bits = p.bits | (code << p.nbits)
+    p.nbits += width
+    while p.nbits >= 8 {
+        p.sub.push((p.bits & 0xff).to_u8())
+        p.bits = p.bits >> 8
+        p.nbits -= 8
+        if p.sub.len() == 255 {
+            packer_flush_sub(mut p)
+        }
+    }
+}
+
+priv fn packer_finish(move p: BitPacker) -> Vec<u8> {
+    if p.nbits > 0 {
+        p.sub.push((p.bits & 0xff).to_u8())
+        p.bits = 0
+        p.nbits = 0
+    }
+    packer_flush_sub(mut p)
+    p.buf.push_byte(0) // block terminator
+    std.bytes.Bytes.into_vec(move p.buf)
+}
+
+/// Encodes indexed pixels using standard GIF variable-width LZW (min code size = 8).
+priv fn lzw_encode_indices(indices: [u8]) -> Vec<u8> {
+    let min_code: u64 = 8
+    let clear_code: u64 = 256
+    let eoi_code: u64 = 257
+    // Open-addressed hash table for (prefix << 8 | k) -> code (capacity 8192).
+    let table_size: u64 = 8192
+    let keys = Vec.filled<u64>(table_size, 0xffff_ffff_ffff_ffff)
+    let vals = Vec.filled<u16>(table_size, 0)
+    let p = BitPacker {
+        buf: std.bytes.Bytes.with_capacity(indices.len() / 2 + 64)
+        sub: Vec.with_capacity<u8>(255)
+        bits: 0
+        nbits: 0
+    }
+    p.buf.push_byte(min_code.to_u8())
+    let code_size: u64 = min_code + 1
+    let next_code: u64 = eoi_code + 1
+    packer_emit(mut p, clear_code, code_size)
+    if indices.is_empty() {
+        packer_emit(mut p, eoi_code, code_size)
+        return packer_finish(move p)
+    }
+    let prefix: u64 = indices[0].to_u64()
+    for i in 1..indices.len() {
+        let k = indices[i].to_u64()
+        let key = (prefix << 8) | k
+        let h = ((key * 2654435761) >> 19) & (table_size - 1)
+        let found: Option<u64> = .None
+        loop (slot: u64 = h) {
+            let ek = keys[slot]
+            if ek == 0xffff_ffff_ffff_ffff {
+                // Insert new entry if table has room (< 4096).
+                if next_code < 4096 {
+                    keys[slot] = key
+                    vals[slot] = next_code.to_u16()
+                }
+                break
+            }
+            if ek == key {
+                found = .Some(vals[slot].to_u64())
+                break
+            }
+            continue((slot + 1) & (table_size - 1))
+        }
+        if found is .Some(c) {
+            prefix = c
+        } else {
+            packer_emit(mut p, prefix, code_size)
+            if next_code < 4096 {
+                let limit: u64 = 1 << code_size
+                if next_code == limit && code_size < 12 {
+                    code_size += 1
+                }
+                next_code += 1
+            } else {
+                packer_emit(mut p, clear_code, code_size)
+                for z in 0..table_size { keys[z] = 0xffff_ffff_ffff_ffff }
+                code_size = min_code + 1
+                next_code = eoi_code + 1
+            }
+            prefix = k
+        }
+    }
+    packer_emit(mut p, prefix, code_size)
+    packer_emit(mut p, eoi_code, code_size)
+    packer_finish(move p)
+}
+
+/// Appends one RGBA8 frame with display delay `delay_ms`.
+pub fn GifWriter.push_frame(mut w: GifWriter, rgba: [u8], delay_ms: u64) {
+    if w.finished { return }
+    write_header(mut w)
+    let (palette, indices) = quantize_frame_256(rgba, w.width, w.height)
+    let delay_cs = std.num.max((delay_ms + 5) / 10, 2)
+    // Graphic Control Extension
+    w.out.push_byte(0x21)
+    w.out.push_byte(0xf9)
+    w.out.push_byte(4)
+    w.out.push_byte(0x04) // disposal = none
+    w.out.push_u16_le(delay_cs.to_u16())
+    w.out.push_byte(0)
+    w.out.push_byte(0)
+    // Image Descriptor (with 256-entry local color table: flags = 0x87)
+    w.out.push_byte(0x2c)
+    w.out.push_u16_le(0)
+    w.out.push_u16_le(0)
+    w.out.push_u16_le(w.width.to_u16())
+    w.out.push_u16_le(w.height.to_u16())
+    w.out.push_byte(0x87)
+    w.out.push_bytes(palette.view_of())
+    let lzw = lzw_encode_indices(indices.view_of())
+    w.out.push_bytes(lzw.view_of())
+}
+
+/// Finalizes the GIF stream and returns the encoded bytes.
+pub fn GifWriter.finish(move w: GifWriter) -> Vec<u8> {
+    if !w.started { write_header(mut w) }
+    if !w.finished {
+        w.finished = true
+        w.out.push_byte(0x3b) // GIF trailer
+    }
+    std.bytes.Bytes.into_vec(move w.out)
+}

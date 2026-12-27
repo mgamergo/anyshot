@@ -1,0 +1,274 @@
+/// Real interactive pointer-coordinate UI tests for Capture Overlay (drag-select, window-snap,
+/// handle resize, floating toolbar REAL mouse clicks, inline arrow drawing) and Editor (real mouse
+/// tool click, real canvas pointer drag, pixel composition, Beautify, Undo/Redo).
+namespace anyshot
+
+priv fn test_draw_ov(s: OverlayState, mut v: ui.View<OverlayMsg>) {
+    draw_overlay_stage(s, mut v, "copy")
+}
+
+priv fn test_on_ov(mut s: OverlayState, move m: OverlayMsg, move cmds: ui.Cmds<OverlayMsg>) -> ui.Cmds<OverlayMsg> needs { anyshot.engine.TextOs } {
+    on_overlay_msg(mut s, move m, move cmds, "copy")
+}
+
+priv fn test_draw_ed(st: AppState, mut v: ui.View<Msg>) {
+    draw_window(.Editor, st, mut v)
+}
+
+priv fn test_on_ed(mut st: AppState, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { anyshot.engine.TextOs } {
+    reduce_pure(mut st, move m, mut cmds)
+    move cmds
+}
+
+test "overlay real mouse clicks work on floating toolbar buttons AND canvas drags work outside toolbar" {
+    provide { anyshot.engine.TextOs } {
+        let mon = anyshot.platform.MonitorInfo {
+            name: "HDMI-A-1", x: 1536, y: 0, width: 1920, height: 1080, scale: 1.0, focused: true
+        }
+        let frame = anyshot.engine.RgbaFrame.new(1920, 1080)
+        let wins: Vec<anyshot.core.Rect> = [anyshot.core.Rect.new(100.0, 100.0, 500.0, 350.0)]
+        let settings = anyshot.core.default_settings()
+        settings.capture.instant_preview = true
+        let st = OverlayState.new(.Area, move mon, move frame, move wins, settings, .None)
+
+        let scene = ui.Scene.open<OverlayMsg>(512, 1920.0, 1080.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, test_draw_ov)
+
+        // 1. Hover over window highlights it
+        scene.input_with(mut st, .Move { x: 250.0, y: 200.0 }, test_draw_ov, test_on_ov)
+        assert st.hover_window is .Some(hw) && hw.width == 500.0
+
+        // 2. Real mouse drag-select region (200, 150) -> (700, 450)
+        scene.input_with(mut st, .Down { x: 200.0, y: 150.0 }, test_draw_ov, test_on_ov)
+        scene.input_with(mut st, .Move { x: 700.0, y: 450.0 }, test_draw_ov, test_on_ov)
+        scene.input_with(mut st, .Up { x: 700.0, y: 450.0 }, test_draw_ov, test_on_ov)
+        assert st.selection is .Some(sel) && sel.x == 200.0 && sel.y == 150.0 && sel.width == 500.0 && sel.height == 300.0
+
+        // 3. Re-step so floating toolbar renders, then click Arrow button via REAL mouse (x, y)!
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, test_draw_ov)
+        let arrow_id = ui.key("ov_root").child("ov_bar_wrap").child("ov_bar_pill").child("ov_tools_row").child("ot_arr").child("action")
+        let arrow_rect = scene.rect_of(arrow_id)
+        assert arrow_rect is .Some(_)
+        if arrow_rect is .Some(ar) {
+            let ax = ar.x + ar.w * 0.5
+            let ay = ar.y + ar.h * 0.5
+            scene.input_with(mut st, .Down { x: ax, y: ay }, test_draw_ov, test_on_ov)
+            scene.input_with(mut st, .Up { x: ax, y: ay }, test_draw_ov, test_on_ov)
+        }
+        assert st.active_tool == .Arrow
+
+        // 4. Real mouse drag directly inside the selection to draw an Arrow annotation!
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, test_draw_ov)
+        scene.input_with(mut st, .Down { x: 240.0, y: 200.0 }, test_draw_ov, test_on_ov)
+        scene.input_with(mut st, .Move { x: 420.0, y: 310.0 }, test_draw_ov, test_on_ov)
+        scene.input_with(mut st, .Up { x: 420.0, y: 310.0 }, test_draw_ov, test_on_ov)
+        assert st.store.doc.annotations.len() == 1
+        assert st.tex_dirty
+
+        // 5. Click Copy button on the floating action bar via REAL mouse (x, y)!
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, test_draw_ov)
+        let copy_id = ui.key("ov_root").child("ov_act_wrap").child("ov_act_row").child("oa_copy").child("action")
+        let copy_rect = scene.rect_of(copy_id)
+        assert copy_rect is .Some(_)
+        if copy_rect is .Some(cr) {
+            let cx = cr.x + cr.w * 0.5
+            let cy = cr.y + cr.h * 0.5
+            scene.input_with(mut st, .Down { x: cx, y: cy }, test_draw_ov, test_on_ov)
+            scene.input_with(mut st, .Up { x: cx, y: cy }, test_draw_ov, test_on_ov)
+        }
+        assert st.finished == .Copy
+    }
+}
+
+test "overlay bare click snaps to hovered window just like Omarchy smart capture" {
+    provide { anyshot.engine.TextOs } {
+        let mon = anyshot.platform.MonitorInfo {
+            name: "eDP-1", x: 0, y: 0, width: 1920, height: 1200, scale: 1.25, focused: true
+        }
+        let frame = anyshot.engine.RgbaFrame.new(1920, 1200)
+        let wins: Vec<anyshot.core.Rect> = [anyshot.core.Rect.new(80.0, 60.0, 640.0, 420.0)]
+        let st = OverlayState.new(.Area, move mon, move frame, move wins, anyshot.core.default_settings(), .None)
+
+        let scene = ui.Scene.open<OverlayMsg>(512, 1536.0, 960.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, test_draw_ov)
+
+        // Bare click inside window -> snaps to that window rectangle AND finishes immediately when instant_preview=false!
+        scene.input_with(mut st, .Down { x: 200.0, y: 200.0 }, test_draw_ov, test_on_ov)
+        scene.input_with(mut st, .Up { x: 201.0, y: 201.0 }, test_draw_ov, test_on_ov)
+        assert st.selection is .Some(sel) && sel.x == 80.0 && sel.y == 60.0 && sel.width == 640.0 && sel.height == 420.0
+        assert st.finished == .Copy
+    }
+}
+
+test "editor real mouse clicks tool rail AND drags directly on GPU canvas to annotate" {
+    provide { anyshot.engine.TextOs } {
+        let paths = anyshot.storage.paths_for_dir("/tmp/anyshot-ui-test")
+        let s = AppState.new(move anyshot.core.default_settings(), move paths, move "Test")
+        s.active_frame = .Some(anyshot.engine.RgbaFrame.new(320, 240))
+        s.recompute_render()
+        s.show_editor = true
+
+        let scene = ui.Scene.open<Msg>(512, 1120.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_ed)
+
+        // 1. Hover over Censor tool button -> shows full-width hover tooltip pill with tool name!
+        let censor_id = ui.key("editor_outer").child("editor_root").child("workspace").child("tools").child("tool_rail").child("t_censor").child("action")
+        let censor_rect = scene.rect_of(censor_id)
+        assert censor_rect is .Some(_)
+        if censor_rect is .Some(cr) {
+            let cx = cr.x + cr.w * 0.5
+            let cy = cr.y + cr.h * 0.5
+            scene.input_with(mut s, .Move { x: cx, y: cy }, test_draw_ed, test_on_ed)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_ed)
+            let tip_id = ui.key("editor_outer").child("hover_tip_wrap").child("hover_tip")
+            assert scene.rect_of(tip_id) is .Some(tr) && tr.w > 60.0
+            // Click Censor tool button via REAL mouse (x, y)
+            scene.input_with(mut s, .Down { x: cx, y: cy }, test_draw_ed, test_on_ed)
+            scene.input_with(mut s, .Up { x: cx, y: cy }, test_draw_ed, test_on_ed)
+        }
+        assert s.active_tool == .Censor
+
+        // 2. Drag directly on ed_canvas via REAL mouse (x, y)!
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_ed)
+        let canvas_id = ui.key("editor_outer").child("editor_root").child("workspace").child("canvas_pane").child("canvas_box").child("ed_canvas")
+        let canvas_rect = scene.rect_of(canvas_id)
+        assert canvas_rect is .Some(_)
+        if canvas_rect is .Some(cv) {
+            scene.input_with(mut s, .Down { x: cv.x + 100.0, y: cv.y + 80.0 }, test_draw_ed, test_on_ed)
+            scene.input_with(mut s, .Move { x: cv.x + 260.0, y: cv.y + 180.0 }, test_draw_ed, test_on_ed)
+            scene.input_with(mut s, .Up { x: cv.x + 260.0, y: cv.y + 180.0 }, test_draw_ed, test_on_ed)
+        }
+        assert s.store.doc.annotations.len() == 1
+
+        // 3. Toggle Beautify -> rendered frame expands with padding, undo/redo works
+        let cmds = ui.Cmds.new<Msg>()
+        reduce_pure(mut s, .ToggleBeautify, mut cmds)
+        assert s.store.doc.effects.beautify.enabled
+        if s.rendered_frame is .Some(rf) {
+            assert rf.width > 320 && rf.height > 240
+        } else {
+            assert false
+        }
+        reduce_pure(mut s, .Undo, mut cmds)
+        assert !s.store.doc.effects.beautify.enabled
+        reduce_pure(mut s, .Redo, mut cmds)
+        assert s.store.doc.effects.beautify.enabled
+    }
+}
+
+test "multi-window runner opens editor, settings, history, floating, and pin headlessly" {
+    provide { ui.WindowHost, anyshot.engine.TextOs } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
+        defer r.close()
+        let paths = anyshot.storage.paths_for_dir("/tmp/anyshot-runner-test")
+        let s = AppState.new(move anyshot.core.default_settings(), move paths, move "Headless")
+        s.show_editor = true
+        s.show_settings = true
+        s.show_history = true
+        s.show_floating = true
+        s.show_pin = true
+        r.wake_now()
+        let ok = r.next(mut s, declare_shell, draw_window, reduce_pure)
+        assert ok
+        assert r.is_open(.Editor)
+        assert r.is_open(.Settings)
+        assert r.is_open(.History)
+        assert r.is_open(.Floating)
+        assert r.is_open(.Pin)
+        r.request_quit()
+    }
+}
+
+priv fn test_draw_set(st: AppState, mut v: ui.View<Msg>) {
+    draw_window(.Settings, st, mut v)
+}
+
+test "full 8-tab settings window renders every tab and mutates settings cleanly" {
+    provide { anyshot.engine.TextOs } {
+        let paths = anyshot.storage.paths_for_dir("/tmp/anyshot-settings-ui-test")
+        let s = AppState.new(move anyshot.core.default_settings(), move paths, move "Omarchy Test")
+        s.show_settings = true
+
+        let scene = ui.Scene.open<Msg>(1024, 780.0, 560.0)
+        let sh = ui.FakeShell {}
+        let tabs: [SettingsTab; 8] = [.General, .Capture, .Output, .Hotkeys, .Tools, .Recording, .Uploads, .About]
+        for i in 0..8u64 {
+            s.settings_tab = tabs[i]
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_set)
+        }
+
+        // Toggle Automatic Beautify -> expanded frame/preset controls render cleanly
+        let cmds = ui.Cmds.new<Msg>()
+        s.settings_tab = .Capture
+        reduce_pure(mut s, .SetBool(.AutoBeautifyEnabled), mut cmds)
+        assert s.settings.capture.auto_beautify_enabled && s.settings_dirty
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_set)
+
+        // Switch Upload provider to HTTP and S3 -> provider fields render cleanly
+        s.settings_tab = .Uploads
+        reduce_pure(mut s, .SetChoice(.UploadHttp), mut cmds)
+        assert s.settings.uploads.provider == "http"
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_set)
+        reduce_pure(mut s, .SetChoice(.UploadS3), mut cmds)
+        assert s.settings.uploads.provider == "s3"
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, test_draw_set)
+
+        // Toggle a tool off and reset to defaults
+        s.settings_tab = .Tools
+        reduce_pure(mut s, .ToggleEnabledTool(.Stamp), mut cmds)
+        assert !s.settings.tools.is_tool_enabled(.Stamp)
+        reduce_pure(mut s, .ResetEnabledTools, mut cmds)
+        assert s.settings.tools.is_tool_enabled(.Stamp)
+    }
+}
+
+test "beautify visual swatches, custom gradient designer, pin standard window, and history visual cards" {
+    provide { ui.WindowHost, std.sys.Host, anyshot.engine.TextOs } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
+        defer r.close()
+        let paths = anyshot.storage.paths_for_dir("/tmp/anyshot-grad-pin-hist-test")
+        let s = AppState.new(move anyshot.core.default_settings(), move paths, move "Headless")
+        s.active_frame = .Some(anyshot.engine.RgbaFrame.new(160, 100))
+        s.recompute_render()
+        s.show_editor = true
+        s.show_pin = true
+        s.show_history = true
+
+        // Pre-open windows & upload GPU textures BEFORE Frame 1 -> instant zero-flash load!
+        declare_shell(s, mut r.sh)
+        r.reconcile_windows()
+        sync_window_images(mut s, mut r)
+        assert !s.editor_image.is_none()
+        assert !s.pin_image.is_none()
+        assert s.beautify_preset_images.len() == 8
+        assert !s.custom_grad_image.is_none()
+
+        // Exercise Custom Gradient Designer (Linear -> Radial -> Conic -> Mesh, stops, patterns, grain)
+        let cmds = ui.Cmds.new<Msg>()
+        reduce_pure(mut s, .ToggleBeautifyDesigner, mut cmds)
+        assert s.beautify_designer_open && s.store.doc.effects.beautify.enabled
+        reduce_pure(mut s, .SetGradType(.Radial), mut cmds)
+        reduce_pure(mut s, .TurnDial(.GradCenterX, 60, true), mut cmds)
+        reduce_pure(mut s, .AddGradSlot, mut cmds)
+        assert s.custom_grad.stops.len() == 3
+        reduce_pure(mut s, .SetGradSlotColor("#f43f5e"), mut cmds)
+        reduce_pure(mut s, .SetGradType(.Mesh), mut cmds)
+        reduce_pure(mut s, .TurnDial(.GradSoftness, 60, true), mut cmds)
+        reduce_pure(mut s, .SetGradPattern(.Dots), mut cmds)
+        reduce_pure(mut s, .SetGradBlend(.Multiply), mut cmds)
+        reduce_pure(mut s, .TurnDial(.GradGrain, 20, true), mut cmds)
+        reduce_pure(mut s, .RandomizeGrad, mut cmds)
+        assert s.custom_grad_dirty && s.editor_image_dirty
+
+        // Render Frame 1 across Editor (with expanded Gradient Designer), Pin, and History!
+        r.wake_now()
+        let ok = r.next(mut s, declare_shell, draw_window, reduce_pure)
+        assert ok
+        sync_window_images(mut s, mut r)
+        assert !s.custom_grad_dirty && !s.editor_image_dirty
+        r.request_quit()
+    }
+}

@@ -1,0 +1,262 @@
+/// Undo/redo command history and document store.
+namespace anyshot.engine
+
+@derive(Show)
+pub enum Change {
+    Add { pub annotation: Annotation, pub index: u64 }
+    Remove { pub annotation: Annotation, pub index: u64 }
+    Update { pub before: Annotation, pub after: Annotation }
+    SetEffects { pub before: Effects, pub after: Effects }
+    SetCrop { pub before: Option<anyshot.core.Rect>, pub after: Option<anyshot.core.Rect> }
+    Batch { pub changes: Vec<Change> }
+}
+
+pub fn Change.clone_val(c: Change) -> Change {
+    match c {
+        .Add { annotation, index } => .Add { annotation: annotation.clone_item(), index }
+        .Remove { annotation, index } => .Remove { annotation: annotation.clone_item(), index }
+        .Update { before, after } => .Update { before: before.clone_item(), after: after.clone_item() }
+        .SetEffects { before, after } => .SetEffects { before: before.clone_val(), after: after.clone_val() }
+        .SetCrop { before, after } => .SetCrop { before, after }
+        .Batch { changes } => {
+            let out: Vec<Change> = []
+            for i in 0..changes.len() { out.push(changes[i].clone_val()) }
+            .Batch { changes: out }
+        }
+    }
+}
+
+pub fn invert_change(c: Change) -> Change {
+    match c {
+        .Add { annotation, index } => .Remove { annotation: annotation.clone_item(), index }
+        .Remove { annotation, index } => .Add { annotation: annotation.clone_item(), index }
+        .Update { before, after } => .Update { before: after.clone_item(), after: before.clone_item() }
+        .SetEffects { before, after } => .SetEffects { before: after.clone_val(), after: before.clone_val() }
+        .SetCrop { before, after } => .SetCrop { before: after, after: before }
+        .Batch { changes } => {
+            let out: Vec<Change> = []
+            let i = changes.len()
+            while i > 0 {
+                i -= 1
+                out.push(invert_change(changes[i]))
+            }
+            .Batch { changes: out }
+        }
+    }
+}
+
+/// Applies `change` directly to `doc`.
+pub fn apply_change(mut doc: Doc, change: Change) {
+    match change {
+        .Add { annotation, index } => {
+            let next: Vec<Annotation> = []
+            let at = if index < doc.annotations.len() { index } else { doc.annotations.len() }
+            for i in 0..at { next.push(doc.annotations[i].clone_item()) }
+            next.push(annotation.clone_item())
+            for i in at..doc.annotations.len() { next.push(doc.annotations[i].clone_item()) }
+            doc.annotations = next
+        }
+        .Remove { annotation, .. } => {
+            let target_id = annotation.id()
+            let next: Vec<Annotation> = []
+            for i in 0..doc.annotations.len() {
+                if doc.annotations[i].id() != target_id {
+                    next.push(doc.annotations[i].clone_item())
+                }
+            }
+            doc.annotations = next
+        }
+        .Update { after, .. } => {
+            let target_id = after.id()
+            for i in 0..doc.annotations.len() {
+                if doc.annotations[i].id() == target_id {
+                    let _ = std.mem.replace(mut doc.annotations[i], after.clone_item())
+                    break
+                }
+            }
+        }
+        .SetEffects { after, .. } => {
+            doc.effects = after.clone_val()
+        }
+        .SetCrop { after, .. } => {
+            doc.crop = after
+        }
+        .Batch { changes } => {
+            for i in 0..changes.len() {
+                apply_change(mut doc, changes[i])
+            }
+        }
+    }
+}
+
+pub struct DocStore {
+    pub doc: Doc
+    undo_stack: Vec<Change> = []
+    redo_stack: Vec<Change> = []
+    pub selected: Vec<str> = []
+    limit: u64 = 500
+    next_id_seq: u64 = 0
+    effects_before: Option<Effects> = .None
+}
+
+pub fn DocStore.new(move doc: Doc) -> DocStore {
+    DocStore { doc }
+}
+
+pub fn DocStore.can_undo(s: DocStore) -> bool { !s.undo_stack.is_empty() }
+pub fn DocStore.can_redo(s: DocStore) -> bool { !s.redo_stack.is_empty() }
+
+pub fn DocStore.gen_id(mut s: DocStore) -> str {
+    s.next_id_seq += 1
+    "ann-${s.next_id_seq}"
+}
+
+pub fn DocStore.commit(mut s: DocStore, move change: Change) {
+    apply_change(mut s.doc, change)
+    s.undo_stack.push(move change)
+    if s.undo_stack.len() > s.limit {
+        let trimmed: Vec<Change> = []
+        for i in 1..s.undo_stack.len() { trimmed.push(s.undo_stack[i].clone_val()) }
+        s.undo_stack = trimmed
+    }
+    s.redo_stack.clear()
+    prune_selection(mut s)
+}
+
+pub fn DocStore.undo(mut s: DocStore) -> bool {
+    s.end_effects()
+    let last = s.undo_stack.pop() catch { _ => return false }
+    let inv = invert_change(last)
+    apply_change(mut s.doc, inv)
+    s.redo_stack.push(move last)
+    prune_selection(mut s)
+    true
+}
+
+pub fn DocStore.redo(mut s: DocStore) -> bool {
+    s.end_effects()
+    let next = s.redo_stack.pop() catch { _ => return false }
+    apply_change(mut s.doc, next)
+    s.undo_stack.push(move next)
+    prune_selection(mut s)
+    true
+}
+
+pub fn DocStore.add(mut s: DocStore, move ann: Annotation) {
+    let idx = s.doc.annotations.len()
+    s.commit(.Add { annotation: move ann, index: idx })
+}
+
+pub fn DocStore.set_effects(mut s: DocStore, move after: Effects) {
+    let before = s.doc.effects.clone_val()
+    s.commit(.SetEffects { before, after })
+}
+
+/// Starts a run of direct `doc.effects` edits, such as a slider drag, that undoes as one step.
+pub fn DocStore.begin_effects(mut s: DocStore) {
+    if s.effects_before is .None { s.effects_before = .Some(s.doc.effects.clone_val()) }
+}
+
+/// Ends the run opened by `begin_effects`, recording one undo entry if anything changed.
+pub fn DocStore.end_effects(mut s: DocStore) {
+    let .Some(before) = std.mem.replace(mut s.effects_before, .None) else { return }
+    let after = s.doc.effects.clone_val()
+    if std.text.show(before) != std.text.show(after) {
+        s.commit(.SetEffects { before, after })
+    }
+}
+
+pub fn DocStore.clear_annotations(mut s: DocStore) {
+    s.selected.clear()
+    for i in 0..s.doc.annotations.len() { s.selected.push(s.doc.annotations[i].id()) }
+    s.remove_selected()
+}
+
+pub fn DocStore.set_crop(mut s: DocStore, after: Option<anyshot.core.Rect>) {
+    let before = s.doc.crop
+    s.commit(.SetCrop { before, after })
+}
+
+pub fn DocStore.select_one(mut s: DocStore, id: str) {
+    s.selected.clear()
+    s.selected.push(id.clone())
+}
+
+pub fn DocStore.clear_selection(mut s: DocStore) {
+    s.selected.clear()
+}
+
+pub fn DocStore.is_selected(s: DocStore, id: str) -> bool {
+    for i in 0..s.selected.len() {
+        if s.selected[i] == id { return true }
+    }
+    false
+}
+
+pub fn DocStore.remove_selected(mut s: DocStore) {
+    let changes: Vec<Change> = []
+    let i = s.doc.annotations.len()
+    while i > 0 {
+        i -= 1
+        let id = s.doc.annotations[i].id()
+        if s.is_selected(id) {
+            changes.push(.Remove { annotation: s.doc.annotations[i].clone_item(), index: i })
+        }
+    }
+    if !changes.is_empty() {
+        s.commit(.Batch { changes })
+    }
+}
+
+pub fn DocStore.duplicate_selected(mut s: DocStore, offset: f64) {
+    let copies: Vec<Annotation> = []
+    let new_ids: Vec<str> = []
+    for i in 0..s.doc.annotations.len() {
+        let id = s.doc.annotations[i].id()
+        if s.is_selected(id) {
+            let nid = s.gen_id()
+            let moved = translate_annotation(s.doc.annotations[i], offset, offset)
+            copies.push(moved.with_id(nid))
+            new_ids.push(nid)
+        }
+    }
+    if copies.is_empty() { return }
+    let start = s.doc.annotations.len()
+    let changes: Vec<Change> = []
+    for i in 0..copies.len() {
+        changes.push(.Add { annotation: copies[i].clone_item(), index: start + i })
+    }
+    s.commit(.Batch { changes })
+    s.selected = new_ids
+}
+
+pub fn DocStore.move_selected(mut s: DocStore, dx: f64, dy: f64) {
+    let changes: Vec<Change> = []
+    for i in 0..s.doc.annotations.len() {
+        let id = s.doc.annotations[i].id()
+        if s.is_selected(id) {
+            let before = s.doc.annotations[i].clone_item()
+            let after = translate_annotation(before, dx, dy)
+            changes.push(.Update { before, after })
+        }
+    }
+    if !changes.is_empty() {
+        s.commit(.Batch { changes })
+    }
+}
+
+priv fn prune_selection(mut s: DocStore) {
+    let kept: Vec<str> = []
+    for i in 0..s.selected.len() {
+        let sid = s.selected[i]
+        let found = false
+        for j in 0..s.doc.annotations.len() {
+            if s.doc.annotations[j].id() == sid {
+                found = true
+                break
+            }
+        }
+        if found { kept.push(sid.clone()) }
+    }
+    s.selected = kept
+}

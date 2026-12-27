@@ -1,0 +1,790 @@
+/// Native GPU-rendered views for Editor (with live interactive pointer-drag canvas),
+/// Floating Preview (with real thumbnail), History, Settings, OCR, Recording HUD, and Pin.
+namespace anyshot
+
+const TOPBAR_H: f32 = 45.0
+const CHECKER_PX: u64 = 640
+
+/// Checkerboard tile shown behind the image, with 10pt squares.
+pub fn render_checker(dark: bool) -> anyshot.engine.RgbaFrame {
+    let f = anyshot.engine.RgbaFrame.new(CHECKER_PX, CHECKER_PX)
+    let (a, b): (u8, u8) = if dark { (28, 34) } else { (228, 244) }
+    for y in 0..CHECKER_PX {
+        for x in 0..CHECKER_PX {
+            let on = (x / 10 + y / 10) % 2 == 0
+            let i = (y * CHECKER_PX + x) * 4
+            let g = if on { a } else { b }
+            f.data[i] = g
+            f.data[i + 1] = g
+            f.data[i + 2] = if dark { g + 3 } else { g }
+            f.data[i + 3] = 255
+        }
+    }
+    f
+}
+
+struct ToolDef {
+    tool: anyshot.core.ToolId
+    icon: IconId
+    key: str
+    tip: str
+}
+
+/// Tools of the editor strip in the original's order. Stamps are left out until they can be drawn.
+priv fn editor_tools() -> Vec<ToolDef> {
+    [
+        ToolDef { tool: .Select, icon: .Select, key: "t_sel", tip: "Select and move (V)" }
+        ToolDef { tool: .Pencil, icon: .Pencil, key: "t_pencil", tip: "Pencil (P)" }
+        ToolDef { tool: .Line, icon: .Line, key: "t_line", tip: "Line (L)" }
+        ToolDef { tool: .Arrow, icon: .Arrow, key: "t_arrow", tip: "Arrow (A)" }
+        ToolDef { tool: .Rect, icon: .Rect, key: "t_rect", tip: "Rectangle (R)" }
+        ToolDef { tool: .Ellipse, icon: .Ellipse, key: "t_ellipse", tip: "Ellipse (O)" }
+        ToolDef { tool: .Marker, icon: .Marker, key: "t_marker", tip: "Marker (M)" }
+        ToolDef { tool: .Text, icon: .Text, key: "t_text", tip: "Text (T)" }
+        ToolDef { tool: .Number, icon: .Number, key: "t_number", tip: "Number (N)" }
+        ToolDef { tool: .Censor, icon: .Censor, key: "t_censor", tip: "Censor (B)" }
+        ToolDef { tool: .Spotlight, icon: .Spotlight, key: "t_spot", tip: "Spotlight (H)" }
+        ToolDef { tool: .Magnify, icon: .Magnify, key: "t_mag", tip: "Magnifier" }
+        ToolDef { tool: .Picker, icon: .Picker, key: "t_pick", tip: "Colour picker (I)" }
+        ToolDef { tool: .Measure, icon: .Measure, key: "t_meas", tip: "Measure" }
+    ]
+}
+
+/// Tooltip under a hovered toolbar button: text, x and y.
+struct Tip {
+    text: str
+    x: f32
+    y: f32
+}
+
+priv fn draw_tip(mut v: ui.View<Msg>, tip: Option<Tip>, lk: Look) {
+    let .Some(t) = tip else { return }
+    let w = v.measure_text(t.text, ui.Font.sized(11.5, FACE_TEXT_MEDIUM)) + 16.0
+    let vw = v.vp().w
+    let x = (t.x + 16.0 - w * 0.5).min(vw - w - 6.0).max(6.0)
+    draw_hover_tooltip(mut v, t.text, x, t.y, lk)
+}
+
+/// Adds an icon button at `x` and notes its tooltip while hovered. Returns the next free x.
+priv fn tip_btn(
+    mut v: ui.View<Msg>, mut tip: Option<Tip>, key: str, label: str, icon: IconId, on: bool, x: f32, y: f32, lk: Look, move msg: Msg,
+) -> f32 {
+    let id = v.scope_id().child(key).child("action")
+    if v.is_hovered(id) { tip = .Some(Tip { text: label.clone(), x, y }) }
+    vector_icon_btn(mut v, key, label, icon, on, lk, move msg)
+    x + 34.0
+}
+
+priv fn editor_shortcuts(s: AppState, mut v: ui.View<Msg>, zoom: f64) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 'z' }, cmd, .Undo)
+    v.key(ui.KeyIn.Char { ch: 'y' }, cmd, .Redo)
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd, .SaveRendered)
+    v.key(ui.KeyIn.Char { ch: 'c' }, cmd, .CopyRendered)
+    v.key(ui.KeyIn.Char { ch: 'd' }, cmd, .DuplicateSelected)
+    v.key(ui.KeyIn.Char { ch: '0' }, cmd, .ZoomFit)
+    v.key(ui.KeyIn.Char { ch: '1' }, cmd, .ZoomActual)
+    v.key(ui.KeyIn.Char { ch: '=' }, cmd, .ZoomTo(zoom * 1.25))
+    v.key(ui.KeyIn.Char { ch: '-' }, cmd, .ZoomTo(zoom * 0.8))
+    if s.typing_text { return }
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .DeleteSelected)
+    v.key(ui.KeyIn.Delete, ui.Mods {}, .DeleteSelected)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if !(s.float is .None) {
+        .CloseFloat
+    } else if s.panel != .None {
+        .ClosePanel
+    } else {
+        .CloseWindow(.Editor)
+    })
+    if s.float is .None {
+        v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .SelectTool(.Select))
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .SelectTool(.Pencil))
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .SelectTool(.Line))
+        v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .SelectTool(.Arrow))
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .SelectTool(.Rect))
+        v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods {}, .SelectTool(.Ellipse))
+        v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .SelectTool(.Marker))
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .SelectTool(.Text))
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .SelectTool(.Number))
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .SelectTool(.Censor))
+        v.key(ui.KeyIn.Char { ch: 'h' }, ui.Mods {}, .SelectTool(.Spotlight))
+        v.key(ui.KeyIn.Char { ch: 'i' }, ui.Mods {}, .SelectTool(.Picker))
+    }
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, win_w: f32, zoom: f64, lk: Look) {
+    let y = TOPBAR_H - 2.0
+    let st = v.style(ui.Style { bg: .Some(lk.window), pad: ui.Insets.xy(10.0, 6.0) })
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: TOPBAR_H - 1.0 }, gap: 2.0, align: .Center, style: st }) { mut v =>
+        let x = tip_btn(mut v, mut tip, "new_cap", "New capture", .Capture, false, 10.0, y, lk, .RequestNewCapture(.Area))
+        x = tip_btn(mut v, mut tip, "cap_scr", "Capture the screen", .Monitor, false, x, y, lk, .TriggerCaptureScreen)
+        let _ = tip_btn(mut v, mut tip, "ocr_btn", "Copy text from the image", .Ocr, false, x, y, lk, .TriggerOcr)
+        bar_sep(mut v, "s0", lk)
+        let ms = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+        if s.rendered_frame is .Some(rf) { v.text("dim_txt", "${rf.width} × ${rf.height}", ms) }
+        if !s.status_message.is_empty() && s.status_message != "Ready" { v.text_box("status_txt", "  ·  ${s.status_message}", .Fill, .Hug, ms) } else { v.space() }
+        // Right group: 8 buttons, the zoom value and two separators, measured back from the edge.
+        let rx = win_w - 10.0 - (9.0 * 34.0 + 52.0 + 2.0 * 11.0 - 2.0)
+        x = tip_btn(mut v, mut tip, "zoom_out", "Zoom out", .ZoomOut, false, rx, y, lk, .ZoomTo(zoom * 0.8))
+        let zs = v.style(ui.Style {
+            font: ui.Font { size_pt: 12.5, face: FACE_TEXT, tabular_digits: true }, radius: 7.0, text_align: .Some(.Center), pad: ui.Insets.xy(2.0, 7.0)
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(lk.hover), color: .Some(lk.muted), hover_color: .Some(lk.fg)
+        })
+        let zid = v.scope_id().child("zoom_val")
+        if v.is_hovered(zid) { tip = .Some(Tip { text: "Actual size", x: x + 9.0, y }) }
+        v.button_box("zoom_val", "${(zoom * 100.0).round().to_u64()}%", .Fixed { pt: 50.0 }, .Fixed { pt: 32.0 }, zs, .ZoomActual)
+        x = tip_btn(mut v, mut tip, "zoom_in", "Zoom in", .ZoomIn, false, x + 52.0, y, lk, .ZoomTo(zoom * 1.25))
+        x = tip_btn(mut v, mut tip, "zoom_fit", "Fit to window", .Fit, false, x, y, lk, .ZoomFit)
+        bar_sep(mut v, "s1", lk)
+        x = tip_btn(mut v, mut tip, "copy_btn", "Copy (Ctrl+C)", .Copy, false, x + 11.0, y, lk, .CopyRendered)
+        x = tip_btn(mut v, mut tip, "save_btn", "Save (Ctrl+S)", .Save, false, x, y, lk, .SaveRendered)
+        x = tip_btn(mut v, mut tip, "pin_btn", "Pin to the screen", .Pin, false, x, y, lk, .OpenWindow(.Pin))
+        bar_sep(mut v, "s2", lk)
+        x = tip_btn(mut v, mut tip, "hist_btn", "History", .History, false, x + 11.0, y, lk, .OpenWindow(.History))
+        let _ = tip_btn(mut v, mut tip, "set_btn", "Settings", .Settings, false, x, y, lk, .OpenWindow(.Settings))
+    }
+    hairline(mut v, "top_hl", lk)
+}
+
+priv fn has_stroke(t: anyshot.core.ToolId) -> bool {
+    match t {
+        .Pencil | .Line | .Arrow | .Rect | .Ellipse | .Marker | .Measure | .Number => true
+        _ => false
+    }
+}
+
+/// Settings of the active tool.
+/// Adds an icon segment at `x` and notes its tooltip while hovered. Returns the next x.
+priv fn tip_seg(
+    mut v: ui.View<Msg>, mut tip: Option<Tip>, key: str, label: str, icon: IconId, on: bool, x: f32, y: f32, lk: Look, move msg: Msg,
+) -> f32 {
+    let id = v.scope_id().child(key).child("action")
+    if v.is_hovered(id) { tip = .Some(Tip { text: label.clone(), x: x - 2.0, y }) }
+    seg_icon(mut v, key, label, icon, on, lk, move msg)
+    x + 30.0
+}
+
+/// Options of the active tool, in a bar that starts at `x0`.
+priv fn draw_options(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, x0: f32, y: f32, lk: Look) {
+    let t = s.active_tool
+    let st = v.style(ui.Style { bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 10.0, pad: ui.Insets.xy(10.0, 4.0) })
+    v.row("options", ui.Box { w: .Hug, h: .Fixed { pt: 42.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+        let hint = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+        let x = x0 + 13.0
+        if has_stroke(t) {
+            let word = if t == .Number { "Size" } else { "Stroke" }
+            x += v.measure_text(word, ui.Font.sized(12.5, FACE_TEXT)) + 10.0 + 84.0 + 10.0 + 40.0 + 10.0
+            dial_inline(s, mut v, "stroke", word, "${s.stroke_width}", .Stroke, lk)
+        }
+        if t == .Pencil || t == .Line || t == .Arrow || t == .Rect || t == .Ellipse {
+            let bx = seg_box(mut v, lk)
+            v.row("ls", bx) { mut v =>
+                x = tip_seg(mut v, mut tip, "a", "Solid line", .Line, s.line_style == .Solid, x, y, lk, .SetLineStyle(.Solid))
+                x = tip_seg(mut v, mut tip, "b", "Dashed line", .Dashed, s.line_style == .Dashed, x, y, lk, .SetLineStyle(.Dashed))
+                x = tip_seg(mut v, mut tip, "c", "Dotted line", .Dotted, s.line_style == .Dotted, x, y, lk, .SetLineStyle(.Dotted))
+            }
+            x += 12.0
+        }
+        if t == .Rect || t == .Ellipse {
+            let bx = seg_box(mut v, lk)
+            v.row("fm", bx) { mut v =>
+                x = tip_seg(mut v, mut tip, "a", "Outline", .Rect, s.fill_mode == .Stroke, x, y, lk, .SetFillMode(.Stroke))
+                x = tip_seg(mut v, mut tip, "b", "Outline and fill", .RectBoth, s.fill_mode == .Both, x, y, lk, .SetFillMode(.Both))
+                let _ = tip_seg(mut v, mut tip, "c", "Fill", .RectFill, s.fill_mode == .Fill, x, y, lk, .SetFillMode(.Fill))
+            }
+        }
+        match t {
+            .Select => {
+                if s.store.selected.is_empty() {
+                    v.text("hint", "Click an annotation to select it", hint)
+                } else {
+                    small_icon_btn(mut v, "dup_mark", "Duplicate (Ctrl+D)", .Duplicate, lk, .DuplicateSelected)
+                    small_icon_btn(mut v, "del_mark", "Delete (Del)", .Trash, lk, .DeleteSelected)
+                }
+                if !s.store.doc.annotations.is_empty() { text_btn(mut v, "clr_all", "Clear all", .Ghost, lk, .ClearAnnotations) }
+            }
+            .Text => {
+                dial_inline(s, mut v, "size", "Size", "${s.settings.tools.text_size}", .TextSize, lk)
+                v.text("hint", "Click to type", hint)
+            }
+            .Censor => {
+                let bx = seg_box(mut v, lk)
+                v.row("cm", bx) { mut v =>
+                    seg_item(mut v, "a", "Pixelate", s.censor_mode == .Pixelate, lk, .SetCensorMode(.Pixelate))
+                    seg_item(mut v, "b", "Blur", s.censor_mode == .Blur, lk, .SetCensorMode(.Blur))
+                    seg_item(mut v, "c", "Solid", s.censor_mode == .Solid, lk, .SetCensorMode(.Solid))
+                }
+            }
+            .Spotlight => dial_inline(s, mut v, "dim", "Dim", "${s.settings.tools.spotlight_dim}%", .SpotlightDim, lk)
+            .Magnify => dial_inline(s, mut v, "zoom", "Zoom", tenths(s.settings.tools.magnify_zoom_tenths), .MagnifyZoom, lk)
+            .Picker => v.text("hint", "Click a pixel to use its colour", hint)
+            _ => {}
+        }
+    }
+}
+
+/// Tool strip. Returns the x of the colour, adjust and beautify buttons for their popovers.
+priv fn draw_tool_strip(s: AppState, mut v: ui.View<Msg>, mut tip: Option<Tip>, lk: Look) -> (f32, f32, f32, f32) {
+    let y = TOPBAR_H + 53.0
+    let st = flat_bar_style(mut v, lk)
+    let at_color: f32 = 0.0
+    let at_adjust: f32 = 0.0
+    let at_beautify: f32 = 0.0
+    let right: f32 = 0.0
+    let fx = s.store.doc.effects
+    v.row("tool_rail", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st }) { mut v =>
+        let x: f32 = 15.0
+        let tools = editor_tools()
+        for t in tools {
+            if s.settings.tools.is_tool_enabled(t.tool) || t.tool == s.active_tool {
+                x = tip_btn(mut v, mut tip, t.key, t.tip, t.icon, t.tool == s.active_tool, x, y, lk, .SelectTool(t.tool))
+            }
+        }
+        bar_sep(mut v, "s1", lk)
+        x += 11.0
+        at_color = x
+        v.stack("color", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+            let id = v.scope_id().child("action")
+            if v.is_hovered(id) { tip = .Some(Tip { text: "Colour", x, y }) }
+            let hit = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 7.0
+                bg: .Some(if s.panel == .Colors { lk.press } else { ui.Color.clear() }), hover_bg: .Some(lk.hover)
+            })
+            v.button_box("action", "Colour", .Fill, .Fill, hit, .TogglePanel(.Colors))
+            let pad = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+            v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+                v.decorative()
+                let sw = v.style(ui.Style { corners: .Circle, bg: .Some(hex_to_ui_color(s.color, 1.0)), border_w: 2.0, border: .Some(if lk.dark { ui.Color.srgb(255, 255, 255, 0.85) } else { ui.Color.srgb(0, 0, 0, 0.3) }) })
+                v.rect("dot", ui.Box { w: .Fill, h: .Fill, style: sw })
+            }
+        }
+        x += 34.0
+        x = tip_btn(mut v, mut tip, "undo_btn", "Undo (Ctrl+Z)", .Undo, false, x, y, lk, .Undo)
+        x = tip_btn(mut v, mut tip, "redo_btn", "Redo (Ctrl+Y)", .Redo, false, x, y, lk, .Redo)
+        bar_sep(mut v, "s2", lk)
+        x = tip_btn(mut v, mut tip, "invert", "Invert colours", .Invert, fx.invert, x + 11.0, y, lk, .ToggleInvert)
+        at_adjust = x
+        x = tip_btn(mut v, mut tip, "adjust", "Adjust", .Adjust, s.panel == .Adjust || !anyshot.engine.is_adjust_neutral(fx.adjust), x, y, lk, .TogglePanel(.Adjust))
+        at_beautify = x
+        right = tip_btn(mut v, mut tip, "beautify", "Beautify", .Beautify, s.panel == .Beautify || fx.beautify.enabled, x, y, lk, .TogglePanel(.Beautify))
+    }
+    (at_color, at_adjust, at_beautify, right + 3.0)
+}
+
+priv fn draw_colors_panel(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let presets = anyshot.core.default_preset_colors()
+    v.col("colors", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+        v.col("grid", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+            for r in 0..2u64 {
+                v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                    for c in 0..6u64 {
+                        let ix = r * 6 + c
+                        color_swatch_btn(mut v, "c$c", presets[ix], s.color == presets[ix], lk, .SelectColor(ix))
+                    }
+                }
+            }
+        }
+        hairline(mut v, "hl", lk)
+        v.row("custom", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let ls = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+            v.text("l", "Custom", ls)
+            color_field(mut v, "f", "Custom colour", s.color, .Annotation, lk)
+        }
+    }
+}
+
+priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let vp = v.vp()
+    let win_w = if vp.w > 100.0 { vp.w } else { 1120.0 }
+    let win_h = if vp.h > 100.0 { vp.h } else { 720.0 }
+    // The options bar moves under the tools when the window is too narrow for both.
+    let stacked = win_w < 1140.0
+    let tools_h: f32 = if stacked { 108.0 } else { 58.0 }
+    let canvas_w = win_w.to_f64()
+    let canvas_h = (win_h - TOPBAR_H - tools_h - 1.0).max(120.0).to_f64()
+    let map = s.editor_mapper(canvas_w, canvas_h)
+    let zoom = map.draw_w / map.img_w
+    let tip: Option<Tip> = .None
+    let spots: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+
+    v.stack("editor_outer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let root = v.style(ui.Style { bg: .Some(lk.window), color: .Some(lk.fg), font: ui.Font.sized(13.0, FACE_TEXT) })
+        v.col("editor_root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+            editor_shortcuts(s, mut v, zoom)
+            draw_topbar(s, mut v, mut tip, win_w, zoom, lk)
+            v.col("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let row = v.style(ui.Style { bg: .Some(lk.surface), pad: ui.Insets.xy(10.0, 8.0) })
+                let strip = ui.Box { w: .Fill, h: .Fixed { pt: tools_h }, gap: 8.0, align: .Start, style: row }
+                if stacked {
+                    v.col("tools", strip) { mut v =>
+                        spots = draw_tool_strip(s, mut v, mut tip, lk)
+                        draw_options(s, mut v, mut tip, 10.0, TOPBAR_H + 103.0, lk)
+                    }
+                } else {
+                    v.row("tools", strip) { mut v =>
+                        spots = draw_tool_strip(s, mut v, mut tip, lk)
+                        let (_, _, _, end) = spots
+                        draw_options(s, mut v, mut tip, end + 8.0, TOPBAR_H + 53.0, lk)
+                    }
+                }
+                hairline(mut v, "tools_hl", lk)
+                v.col("canvas_pane", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_canvas(s, mut v, canvas_w, canvas_h, map, lk) }
+            }
+        }
+        if s.panel != .None {
+            let (cx, ax, bx, _) = spots
+            let (x, w): (f32, f32) = match s.panel {
+                .Colors => (cx, 224.0)
+                .Adjust => (ax, 368.0)
+                _ => (bx, 368.0)
+            }
+            let left = (x - 12.0).min(win_w - w - 10.0).max(10.0)
+            let wrap = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top: TOPBAR_H + 58.0, right: 0.0, bottom: 0.0 } })
+            v.col("panel_wrap", ui.Box { w: .Hug, h: .Hug, style: wrap }) { mut v =>
+                let st = v.style(ui.Style {
+                    overlay: true, bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 12.0, pad: ui.Insets.all(12.0)
+                    shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: 0.4, color: .Some(lk.fg)
+                })
+                v.col("panel", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+                    match s.panel {
+                        .Colors => draw_colors_panel(s, mut v, lk)
+                        .Adjust => draw_adjust_panel(s, mut v, lk)
+                        _ => draw_beautify_panel(s, mut v, lk)
+                    }
+                }
+            }
+        }
+        draw_select_menu(s, mut v, lk)
+        draw_color_picker(s, mut v, lk)
+        if s.panel == .None && s.float is .None { draw_tip(mut v, tip, lk) }
+    }
+}
+
+priv fn draw_canvas(s: AppState, mut v: ui.View<Msg>, canvas_w: f64, canvas_h: f64, map: CanvasMapper, lk: Look) {
+    let bg = v.style(ui.Style { bg: .Some(lk.well), clip_children: true })
+    v.stack("canvas_box", ui.Box { w: .Fixed { pt: canvas_w.to_f32() }, h: .Fixed { pt: canvas_h.to_f32() }, style: bg }) { mut v =>
+        if !s.checker_image.is_none() {
+            for r in 0..(canvas_h / CHECKER_PX.to_f64()).ceil().to_u64() {
+                for c in 0..(canvas_w / CHECKER_PX.to_f64()).ceil().to_u64() {
+                    placed(mut v, "ck_${r}_$c", (c * CHECKER_PX).to_f32(), (r * CHECKER_PX).to_f32()) { mut v =>
+                        v.image("i", ui.Size { w: CHECKER_PX.to_f32(), h: CHECKER_PX.to_f32() }, s.checker_image)
+                    }
+                }
+            }
+        }
+        if !s.editor_image.is_none() {
+            let at = v.style(ui.Style { pad: ui.Insets { left: map.origin_x.to_f32(), top: map.origin_y.to_f32(), right: 0.0, bottom: 0.0 } })
+            v.col("img_pos", ui.Box { w: .Fill, h: .Fill, style: at }) { mut v =>
+                v.image("shot_preview", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, s.editor_image)
+            }
+        } else if s.active_frame is .None {
+            v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                let es = text_style(mut v, 14.0, FACE_TEXT_MEDIUM, lk.muted)
+                v.text("empty_title", "No capture open", es)
+                icon_text_btn(mut v, "empty_cap", "New capture", .Capture, .Accent, lk, .RequestNewCapture(.Area))
+            }
+        }
+
+        // Live stroke preview, and pointer and text input over the screenshot.
+        v.canvas("ed_canvas", ui.Size { w: canvas_w.to_f32(), h: canvas_h.to_f32() }) { mut c, _ =>
+            if s.editor_drag is .Draw { start_x, start_y } {
+                paint_live_annotation(
+                    mut c, s.active_tool, anyshot.core.Point.new(start_x, start_y), s.drag_cur, s.drag_path.view_of(),
+                    s.color, s.stroke_width.to_f32(),
+                )
+            }
+        }
+        v.on_input({ move ev =>
+            let cw = if ev.rect.w > 1.0 { ev.rect.w.to_f64() } else { canvas_w }
+            let ch = if ev.rect.h > 1.0 { ev.rect.h.to_f64() } else { canvas_h }
+            match ev.kind {
+                .Down { button, .. } => {
+                    if button == .Left {
+                        .Send(.CanvasPointerDown { x: ev.x.to_f64(), y: ev.y.to_f64(), bw: cw, bh: ch })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Move => .Send(.CanvasPointerMove { x: ev.x.to_f64(), y: ev.y.to_f64(), bw: cw, bh: ch })
+                .Up { button } => {
+                    if button == .Left {
+                        .Send(.CanvasPointerUp { x: ev.x.to_f64(), y: ev.y.to_f64(), bw: cw, bh: ch })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Wheel { dx, dy, .. } => {
+                    if ev.mods.cmd || ev.mods.ctrl {
+                        if dy == 0.0 { .Take } else { .Send(.ZoomTo(map.draw_w / map.img_w * (if dy < 0.0 { 1.25 } else { 0.8 }))) }
+                    } else {
+                        .Send(.PanBy(-dx.round().to_i64(), -dy.round().to_i64()))
+                    }
+                }
+                .Text { text } => {
+                    if s.typing_text { .Send(.CanvasTextInput(text)) } else { .Pass }
+                }
+                .Key { key, .. } => {
+                    if s.typing_text {
+                        match key {
+                            .Backspace => .Send(.CanvasTextBackspace)
+                            .Enter => .Send(.CanvasTextCommit)
+                            .Escape => .Send(.CanvasTextCancel)
+                            .Space => .Send(.CanvasTextInput(" "))
+                            _ => .Pass
+                        }
+                    } else {
+                        .Pass
+                    }
+                }
+                _ => .Pass
+            }
+        })
+
+        if s.typing_text {
+            v.col("ed_txt_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let bar = v.style(ui.Style {
+                    bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.accent), radius: 10.0
+                    pad: ui.Insets { left: 14.0, top: 5.0, right: 5.0, bottom: 5.0 }
+                    shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35
+                })
+                v.row("ed_txt_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: bar }) { mut v =>
+                    let empty = s.text_draft.is_empty()
+                    let ts = text_style(mut v, 13.0, FACE_TEXT, if empty { lk.muted } else { lk.fg })
+                    v.text("ed_txt", if empty { "Type, then press Enter" } else { "${s.text_draft}|" }, ts)
+                    small_icon_btn(mut v, "ed_txt_no", "Cancel", .Close, lk, .CanvasTextCancel)
+                    text_btn(mut v, "ed_txt_ok", "Place", .Accent, lk, .CanvasTextCommit)
+                }
+            }
+        }
+    }
+}
+
+/// Dark round button used on top of images.
+pub fn image_btn<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, icon: IconId, lk: Look, move msg: M) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), corners: .Circle
+            bg: .Some(ui.Color.srgb(24, 24, 27, 0.9)), hover_bg: .Some(lk.accent), pressed_bg: .Some(lk.accent_press)
+        })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        let pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+        v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ => paint_icon(mut c, icon, 14.0, ui.Color.srgb(255, 255, 255, 1.0)) }
+        }
+    }
+}
+
+/// `at` padding box used to place one child over an image.
+pub fn placed<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, body: |mut ui.View<M>| -> ()) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => body(mut v) }
+}
+
+priv fn is_recording(e: anyshot.storage.HistoryEntry) -> bool { e.mode.contains("record") || e.mode == "mp4" || e.mode == "gif" }
+
+priv fn in_filter(s: AppState, ix: u64) -> bool {
+    match s.history_filter {
+        1 => !is_recording(s.history_entries[ix])
+        2 => is_recording(s.history_entries[ix])
+        _ => true
+    }
+}
+
+priv fn draw_history_card(s: AppState, mut v: ui.View<Msg>, idx: u64, w: f32, h: f32, lk: Look) {
+    let e = s.history_entries[idx]
+    let card = v.style(ui.Style { bg: .Some(lk.well), radius: 10.0, clip_children: true, border_w: 1.0, border: .Some(lk.line) })
+    let id = v.scope_id().child("hcard_$idx")
+    let hot = v.hover_within(id)
+    v.stack("hcard_$idx", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: card }) { mut v =>
+        if idx < s.history_thumb_images.len() && !s.history_thumb_images[idx].is_none() {
+            let (tw, th) = if idx < s.history_thumb_dims.len() { s.history_thumb_dims[idx] } else { (std.num.max(e.width, 1), std.num.max(e.height, 1)) }
+            let map = CanvasMapper.fit_centered(tw.to_f64(), th.to_f64(), w.to_f64(), h.to_f64())
+            placed(mut v, "himg_pos", map.origin_x.to_f32(), map.origin_y.to_f32()) { mut v =>
+                v.image("himg", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, s.history_thumb_images[idx])
+            }
+        }
+        let hit = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 10.0
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(0, 0, 0, 0.18))
+            border_w: 2.0, border: .Some(ui.Color.clear()), hover_border: .Some(lk.accent)
+        })
+        v.button_box("hopen_img", "Open in the editor", .Fill, .Fill, hit, .SelectHistoryItem(idx))
+        placed(mut v, "hmeta", 8.0, h - 28.0) { mut v =>
+            v.decorative()
+            let ms = v.style(ui.Style {
+                font: ui.Font.sized(11.0, FACE_TEXT_MEDIUM), color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                bg: .Some(ui.Color.srgb(0, 0, 0, 0.7)), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0)
+            })
+            v.row("mb", ui.Box { w: .Hug, h: .Hug, style: ms }) { mut v =>
+                let ts = text_style(mut v, 11.0, FACE_TEXT_MEDIUM, ui.Color.srgb(255, 255, 255, 1.0))
+                v.text("hdim", "${e.width} × ${e.height}", ts)
+            }
+        }
+        if hot {
+            placed(mut v, "hacts", w - 4.0 * 30.0 - 4.0, 8.0) { mut v =>
+                v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    image_btn(mut v, "h_edit", "Edit", .Edit, lk, .SelectHistoryItem(idx))
+                    image_btn(mut v, "h_copy", "Copy", .Copy, lk, .CopyHistoryItem(idx))
+                    image_btn(mut v, "h_pin", "Pin", .Pin, lk, .PinHistoryItem(idx))
+                    image_btn(mut v, "h_del", "Delete", .Trash, lk, .DeleteHistoryItem(idx))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_history(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let vp = v.vp()
+    let inner = (if vp.w > 200.0 { vp.w } else { 720.0 }) - 40.0
+    let cols = std.num.max(((inner + 14.0) / 214.0).floor().to_u64(), 1)
+    let card_w = ((inner - (cols - 1).to_f32() * 14.0) / cols.to_f32()).floor()
+    let shown: Vec<u64> = []
+    for i in 0..s.history_entries.len() { if in_filter(s, i) { shown.push(i) } }
+
+    let root = v.style(ui.Style { bg: .Some(lk.window), color: .Some(lk.fg), pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 0.0 } })
+    v.col("hist_root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseWindow(.History))
+        v.row("hhdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            let ts = text_style(mut v, 18.0, FACE_TEXT_BOLD, lk.fg)
+            let ms = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+            v.text("htitle", "History", ts)
+            v.text("hcount", if shown.len() == 1 { "1 capture" } else { "${shown.len()} captures" }, ms)
+            v.space()
+            let bx = seg_box(mut v, lk)
+            v.row("hfilter", bx) { mut v =>
+                seg_item(mut v, "a", "All", s.history_filter == 0, lk, .SetHistoryFilter(0))
+                seg_item(mut v, "b", "Screenshots", s.history_filter == 1, lk, .SetHistoryFilter(1))
+                seg_item(mut v, "c", "Recordings", s.history_filter == 2, lk, .SetHistoryFilter(2))
+            }
+            if s.confirm_clear {
+                text_btn(mut v, "hkeep", "Keep", .Plain, lk, .AskClearHistory(false))
+                text_btn(mut v, "hwipe", "Delete all captures", .Danger, lk, .ClearHistory)
+            } else if !s.history_entries.is_empty() {
+                icon_text_btn(mut v, "hclear", "Clear", .Trash, .Plain, lk, .AskClearHistory(true))
+            }
+            icon_text_btn(mut v, "hnew", "New", .Capture, .Plain, lk, .RequestNewCapture(.Area))
+        }
+        if shown.is_empty() {
+            v.col("hempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let ms = text_style(mut v, 13.0, FACE_TEXT, lk.muted)
+                v.text("he_lbl", "Nothing here yet", ms)
+            }
+        } else {
+            v.scroll("hlist", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                let rows = (shown.len() + cols - 1) / cols
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                        for c in 0..cols {
+                            let at = r * cols + c
+                            if at < shown.len() { draw_history_card(s, mut v, shown[at], card_w, (card_w * 0.75).floor(), lk) }
+                        }
+                    }
+                }
+                v.spacer("hend", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+            }
+        }
+    }
+}
+
+priv fn draw_floating(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let vp = v.vp()
+    let map = s.preview_mapper(vp.w.max(100.0).to_f64(), vp.h.max(80.0).to_f64())
+    let card = v.style(ui.Style { bg: .Some(lk.well), radius: 12.0, clip_children: true, border_w: 1.0, border: .Some(lk.field_border) })
+    v.stack("flt_root", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseWindow(.Floating))
+        if !s.floating_image.is_none() {
+            placed(mut v, "flt_img", map.origin_x.to_f32(), map.origin_y.to_f32()) { mut v =>
+                v.image("flt_thumb", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, s.floating_image)
+            }
+        }
+        placed(mut v, "flt_acts", 8.0, 8.0) { mut v =>
+            v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                image_btn(mut v, "f_close", "Dismiss", .Close, lk, .CloseWindow(.Floating))
+                image_btn(mut v, "f_edit", "Edit", .Edit, lk, .OpenWindow(.Editor))
+                image_btn(mut v, "f_copy", "Copy", .Copy, lk, .CopyRendered)
+                image_btn(mut v, "f_save", "Save", .Save, lk, .SaveRendered)
+                image_btn(mut v, "f_pin", "Pin", .Pin, lk, .OpenWindow(.Pin))
+            }
+        }
+    }
+}
+
+priv fn draw_ocr(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let root = v.style(ui.Style { bg: .Some(lk.window), color: .Some(lk.fg), pad: ui.Insets.all(12.0) })
+    v.col("ocr_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseWindow(.Ocr))
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyOcrText)
+        let area = v.style(ui.Style { bg: .Some(lk.field), border_w: 1.0, border: .Some(lk.field_border), radius: 8.0, pad: ui.Insets.all(12.0) })
+        let empty = s.ocr_text.is_empty()
+        v.scroll("ocr_body", ui.Box { w: .Fill, h: .Fill, style: area }) { mut v =>
+            let ts = text_style(mut v, 13.0, FACE_TEXT, if empty { lk.muted } else { lk.fg })
+            v.text_box("ocr_txt", if empty { "No text found" } else { s.ocr_text }, .Fill, .Hug, ts)
+        }
+        v.row("ocr_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let chars: u64 = 0
+            for _c in s.ocr_text.chars() { chars += 1 }
+            let words: u64 = 0
+            let parts = s.ocr_text.replace("\n", " ").split(" ")
+            for i in 0..parts.len() { if !parts[i].is_empty() { words += 1 } }
+            let ms = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+            v.text("ocr_n", "$chars characters · $words words", ms)
+            v.space()
+            icon_text_btn(mut v, "ocr_copy", "Copy", .Copy, .Accent, lk, .CopyOcrText)
+        }
+    }
+}
+
+pub const RECORDER_HUD_W: f64 = 240.0
+pub const RECORDER_HUD_H: f64 = 48.0
+
+priv fn draw_recorder_hud(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let st = v.style(ui.Style { bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 10.0, pad: ui.Insets { left: 14.0, top: 4.0, right: 6.0, bottom: 4.0 } })
+    let mins = s.recording_elapsed_secs / 60
+    let secs = s.recording_elapsed_secs % 60
+    let time = "${if mins < 10 { "0" } else { "" }}$mins:${if secs < 10 { "0" } else { "" }}$secs"
+    v.row("rec_hud", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: st }) { mut v =>
+        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(239, 68, 68, if s.recording_paused { 0.35 } else { 1.0 })) })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot })
+        let ts = v.style(ui.Style { font: ui.Font { size_pt: 13.0, face: FACE_TEXT_MEDIUM, tabular_digits: true }, color: .Some(lk.fg) })
+        v.text("time", if s.recording_paused { "Paused" } else { time }, ts)
+        let ks = text_style(mut v, 12.0, FACE_TEXT, lk.muted)
+        v.text("kind", if s.recording_kind == .Gif { "GIF" } else { "MP4" }, ks)
+        v.space()
+        if s.recording_kind == .Gif {
+            vector_icon_btn(mut v, "rec_pause", if s.recording_paused { "Resume" } else { "Pause" }, if s.recording_paused { .Play } else { .Pause }, false, lk, .TogglePauseRecording)
+        }
+        v.stack("rec_stop", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+            let bs = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 7.0, bg: .Some(lk.danger), hover_bg: .Some(ui.Color.srgb(185, 28, 28, 1.0)) })
+            v.button_box("action", "Stop", .Fill, .Fill, bs, .StopRecording)
+            let pad = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+            v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+                v.decorative()
+                v.canvas("ic", ui.Size { w: 18.0, h: 18.0 }) { mut c, _ => paint_icon(mut c, .Stop, 18.0, ui.Color.srgb(255, 255, 255, 1.0)) }
+            }
+        }
+    }
+}
+
+priv fn draw_pin(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    let vp = v.vp()
+    let win_w = if vp.w > 120.0 { vp.w } else { 470.0 }
+    let win_h = if vp.h > 120.0 { vp.h } else { 360.0 }
+    let bg = v.style(ui.Style { bg: .Some(lk.well) })
+    let root = ui.key("pin_outer")
+    let hot = v.hover_within(root)
+    v.stack("pin_outer", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseWindow(.Pin))
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyRendered)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveRendered)
+        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .OpenWindow(.Editor))
+        if !s.pin_image.is_none() {
+            let map = s.preview_mapper(win_w.to_f64(), win_h.to_f64())
+            placed(mut v, "pin_img_pos", map.origin_x.to_f32(), map.origin_y.to_f32()) { mut v =>
+                v.image("pin_img", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, s.pin_image)
+            }
+        }
+        // Covers the window so hovering anywhere reveals the controls.
+        let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()) })
+        v.button_box("pin_hit", "Pinned capture", .Fill, .Fill, clear, .Noop)
+        if hot {
+            placed(mut v, "pin_acts", 8.0, 8.0) { mut v =>
+                v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    image_btn(mut v, "pin_close", "Unpin (Esc)", .Close, lk, .CloseWindow(.Pin))
+                    image_btn(mut v, "pin_copy", "Copy (Ctrl+C)", .Copy, lk, .CopyRendered)
+                    image_btn(mut v, "pin_save", "Save (Ctrl+S)", .Save, lk, .SaveRendered)
+                    image_btn(mut v, "pin_edit", "Edit (E)", .Edit, lk, .OpenWindow(.Editor))
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches rendering to the active `WinId`.
+pub fn draw_window(win: WinId, s: AppState, mut v: ui.View<Msg>) {
+    match win {
+        .Editor => draw_editor(s, mut v)
+        .Settings => draw_settings_full(s, mut v)
+        .History => draw_history(s, mut v)
+        .Floating => draw_floating(s, mut v)
+        .Ocr => draw_ocr(s, mut v)
+        .RecorderHud => draw_recorder_hud(s, mut v)
+        .Pin => draw_pin(s, mut v)
+    }
+}
+
+/// Declares open windows and IPC wake FDs to `ui.app.Runner`.
+pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    let theme = s.current_theme()
+    if !(std.os.target() is .Windows) {
+        if s.ipc_fd >= 0 {
+            sh.fd(s.ipc_fd, .IpcWake)
+        }
+        if s.tray_fd >= 0 {
+            sh.fd(s.tray_fd, .TrayWake)
+        }
+    }
+    if s.show_editor {
+        sh.window_with(.Editor, "Anyshot Editor", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(860.0, 540.0)) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Editor))
+    }
+    if s.show_floating {
+        sh.window_with(.Floating, "Anyshot Preview", ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(320.0, 230.0), focus: .NonActivating }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Floating))
+    }
+    if s.show_history {
+        sh.window_with(.History, "Anyshot History", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(720.0, 560.0), min: .Some(ui.app.Size.new(560.0, 400.0)) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.History))
+    }
+    if s.show_settings {
+        sh.window_with(.Settings, "Anyshot Settings", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(840.0, 620.0), min: .Some(ui.app.Size.new(720.0, 480.0)) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Settings))
+    }
+    if s.show_ocr {
+        sh.window_with(.Ocr, "Anyshot OCR", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(540.0, 420.0) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Ocr))
+    }
+    if s.show_recorder_hud {
+        sh.window_with(.RecorderHud, "Anyshot Recording", ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(RECORDER_HUD_W.to_f32(), RECORDER_HUD_H.to_f32()), focus: .NonActivating }
+            theme
+            screen_share_private: true
+        })
+        sh.on_close(.StopRecording)
+    }
+    if s.show_pin {
+        let pin_w: f32 = 480.0
+        let pin_h: f32 = 360.0
+        if s.rendered_frame is .Some(rf) {
+            let map = CanvasMapper.fit_centered(rf.width.to_f64(), rf.height.to_f64(), 680.0, 480.0)
+            pin_w = map.draw_w.clamp(260.0, 700.0).to_f32()
+            pin_h = map.draw_h.clamp(200.0, 540.0).to_f32()
+        }
+        sh.window_with(.Pin, "Anyshot Pin", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(pin_w, pin_h), min: .Some(ui.app.Size.new(220.0, 160.0)) }
+            theme
+        })
+        sh.on_close(.CloseWindow(.Pin))
+    }
+}

@@ -72,7 +72,8 @@ export function mountInstall(el: HTMLElement) {
 
   function windowsRows(): string {
     const kind: FileKind = state.arch === 'x64' ? 'win-x64' : 'win-arm64';
-    const file = asset(kind);
+    // From 1.0.0 on, Windows on ARM runs the x64 installer.
+    const file = asset(kind) ?? asset('win-x64');
     const spec = state.arch === 'x64' ? 'Windows 10 and 11, Intel or AMD' : 'Windows 11 on ARM';
     const seg = (['x64', 'arm64'] as const)
       .map(
@@ -127,7 +128,7 @@ export function mountInstall(el: HTMLElement) {
           asset('appimage'),
           (f) => `curl -LO ${f.url} && chmod +x ${f.name} && ./${f.name}`,
         );
-      note.innerHTML = `X11 is the tested path. On Wayland, captures go through your desktop's screen-sharing portal, and you may need to bind <code>anyshot --capture</code> to a shortcut yourself. ${notes}`;
+      note.innerHTML = `Needs Ubuntu 22.04, Debian 12 or newer and a Vulkan driver. On some Wayland desktops you may need to bind <code>anyshot --capture</code> to a shortcut yourself. ${notes}`;
     }
   }
 

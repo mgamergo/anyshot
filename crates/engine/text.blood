@@ -1,0 +1,56 @@
+/// Text for annotations, drawn with the system's fonts.
+namespace anyshot.engine
+
+extern service TextOs {
+    fn line(
+        @ptr mut px: [u8], w: u32, h: u32, @ptr utf8: [u8], len: u32, x: i32, y: i32,
+        size: u32, font: u32, flags: u32, fill: u32, outline_w: u32, outline: u32,
+    ) -> i32 = "anyshot_text_line"
+}
+
+pub const WEIGHT_NORMAL: u32 = 0
+pub const WEIGHT_SEMIBOLD: u32 = 1
+pub const WEIGHT_BOLD: u32 = 4
+priv const ITALIC: u32 = 2
+
+priv fn sixty_fourths(v: f64) -> i32 { (v * 64.0).round().clamp(-2_000_000_000.0, 2_000_000_000.0).to_i32() }
+
+priv fn packed(c: anyshot.core.Rgba8) -> u32 {
+    (c.r.to_u32() << 24) | (c.g.to_u32() << 16) | (c.b.to_u32() << 8) | c.a.to_u32()
+}
+
+priv fn font_ix(f: anyshot.core.TextFont) -> u32 {
+    match f { .Sans => 0, .Serif => 1, .Mono => 2, .Hand => 3 }
+}
+
+pub fn style_flags(s: TextStyle) -> u32 {
+    (if s.bold { WEIGHT_SEMIBOLD } else { WEIGHT_NORMAL }) | (if s.italic { ITALIC } else { 0 })
+}
+
+/// Width of one line of text at a font size, both in pixels.
+pub fn text_width(text: str, size: f64, font: anyshot.core.TextFont, flags: u32) -> f64 needs { anyshot.engine.TextOs } {
+    if text.is_empty() || !(size > 0.0) { return 0.0 }
+    let none: Vec<u8> = [0]
+    let raw = std.bytes.of_str(text)
+    TextOs.line(mut none, 0, 0, raw.view_of(), raw.len().to_u32(), 0, 0, sixty_fourths(size).to_u32(), font_ix(font), flags, 0, 0, 0).to_f64() / 64.0
+}
+
+/// Draws one line whose em box has its top left corner at (`x`, `y`), over an outline when `outline_w` > 0.
+pub fn draw_text(
+    mut frame: RgbaFrame, x: f64, y: f64, text: str, size: f64, font: anyshot.core.TextFont, flags: u32,
+    fill: anyshot.core.Rgba8, outline_w: f64 = 0.0, outline: anyshot.core.Rgba8 = anyshot.core.Rgba8.rgb(0, 0, 0),
+) needs { anyshot.engine.TextOs } {
+    if text.is_empty() || !(size > 0.0) { return }
+    let raw = std.bytes.of_str(text)
+    let w = frame.width.to_u32()
+    let h = frame.height.to_u32()
+    let _ = TextOs.line(
+        mut frame.data, w, h, raw.view_of(), raw.len().to_u32(), sixty_fourths(x), sixty_fourths(y),
+        sixty_fourths(size).to_u32(), font_ix(font), flags, packed(fill), sixty_fourths(outline_w).to_u32(), packed(outline),
+    )
+}
+
+/// Draws a short label in the interface font, centred on (`cx`, `cy`).
+pub fn draw_label(mut frame: RgbaFrame, cx: f64, cy: f64, text: str, size: f64, weight: u32, fill: anyshot.core.Rgba8) needs { anyshot.engine.TextOs } {
+    draw_text(mut frame, cx - text_width(text, size, .Sans, weight) * 0.5, cy - size * 0.5, text, size, .Sans, weight, fill)
+}

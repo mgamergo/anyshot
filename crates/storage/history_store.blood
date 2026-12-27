@@ -1,0 +1,283 @@
+/// Capture history index, PNG/WebP thumbnail storage, `.anyshot` editable projects, and pruning.
+namespace anyshot.storage
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub id: str = ""
+    pub created_at_ms: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub has_project: bool = false
+    pub mode: str = "area"
+    pub saved_path: str = ""
+    pub uploaded_url: str = ""
+}
+
+@derive(std.Json)
+priv struct HistoryIndexFile {
+    entries: Vec<HistoryEntry> = []
+}
+
+/// One entry of the plain list that Electron versions kept in `index.json`.
+@derive(std.Json)
+priv struct ElectronEntry {
+    id: str = ""
+    createdAt: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    kind: str = "image"
+    savedPath: Option<str> = .None
+}
+
+priv fn is_plain_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// Reads an Electron index entry by entry, so one bad entry doesn't lose the others.
+priv fn read_electron_index(dir: str, raw: str) -> Vec<HistoryEntry> needs { std.sys.Fs } fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let list = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<HistoryEntry> = []
+    while list.next_elem()? is .Some(item) {
+        let got: Option<ElectronEntry> = try item.decode<ElectronEntry>()
+        let .Some(e) = got else { continue }
+        if !is_plain_id(e.id) || !(e.createdAt >= 0.0) || !(e.width >= 0.0) || !(e.height >= 0.0) { continue }
+        out.push(HistoryEntry {
+            id: e.id.clone()
+            created_at_ms: e.createdAt.to_u64()
+            width: e.width.to_u64()
+            height: e.height.to_u64()
+            has_project: std.sys.Fs.exists(entry_project_path(dir, e.id)) ?? false
+            mode: if e.kind == "video" { "mp4" } else if e.kind == "gif" { "gif" } else { "area" }
+            saved_path: e.savedPath ?? ""
+        })
+    }
+    out
+}
+
+/// Reads the index. One that can't be read is set aside instead of being replaced by an empty list.
+priv fn read_index(dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let path = index_file_path(dir)
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    if raw.trim().starts_with("[") {
+        if (try read_electron_index(dir, raw)) is .Ok(entries) {
+            keep_original(path, "$path.electron")
+            return entries
+        }
+    } else if (try std.json.decode<HistoryIndexFile>(raw)) is .Ok(parsed) {
+        return parsed.entries
+    }
+    keep_original(path, "$path.unreadable")
+    []
+}
+
+pub fn entry_image_path(history_dir: str, id: str) -> str {
+    std.path.join(history_dir, "$id.png")
+}
+
+pub fn entry_thumb_path(history_dir: str, id: str) -> str {
+    std.path.join(history_dir, "$id.thumb.webp")
+}
+
+pub fn entry_project_path(history_dir: str, id: str) -> str {
+    std.path.join(history_dir, "$id.anyshot")
+}
+
+pub fn index_file_path(history_dir: str) -> str {
+    std.path.join(history_dir, "index.json")
+}
+
+pub struct HistoryStore {
+    pub dir: str
+    pub entries: Vec<HistoryEntry> = []
+    holds: Map<str, u64>
+    seq: u64 = 0
+}
+
+pub fn HistoryStore.open(dir: str) -> HistoryStore needs { std.sys.Fs } {
+    let entries = read_index(dir)
+    HistoryStore { dir: dir.clone(), entries, holds: Map.new() }
+}
+
+pub fn HistoryStore.retain(mut s: HistoryStore, id: str) {
+    let cur = s.holds.lookup(id) ?? 0
+    s.holds.insert(id.clone(), cur + 1)
+}
+
+pub fn HistoryStore.release(mut s: HistoryStore, id: str) {
+    let cur = s.holds.lookup(id) ?? 0
+    if cur <= 1 {
+        let _ = s.holds.remove(id)
+    } else {
+        s.holds.insert(id.clone(), cur - 1)
+    }
+}
+
+priv fn is_held(s: HistoryStore, id: str) -> bool {
+    (s.holds.lookup(id) ?? 0) > 0
+}
+
+priv fn persist_index(s: HistoryStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clone_list: Vec<HistoryEntry> = []
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        clone_list.push(HistoryEntry {
+            id: e.id.clone()
+            created_at_ms: e.created_at_ms
+            width: e.width
+            height: e.height
+            has_project: e.has_project
+            mode: e.mode.clone()
+            saved_path: e.saved_path.clone()
+            uploaded_url: e.uploaded_url.clone()
+        })
+    }
+    let raw = std.json.encode<HistoryIndexFile>(HistoryIndexFile { entries: clone_list })
+    write_text_atomic(index_file_path(s.dir), raw)?
+}
+
+priv fn remove_entry_files(dir: str, id: str) needs { std.sys.Fs } {
+    let p1 = entry_image_path(dir, id)
+    if std.sys.Fs.exists(p1) ?? false { let _ = try std.sys.Fs.remove(p1) }
+    let p2 = entry_thumb_path(dir, id)
+    if std.sys.Fs.exists(p2) ?? false { let _ = try std.sys.Fs.remove(p2) }
+    let p3 = entry_project_path(dir, id)
+    if std.sys.Fs.exists(p3) ?? false { let _ = try std.sys.Fs.remove(p3) }
+}
+
+/// Adds a capture to history (newest first), writes PNG + WebP thumbnail + optional `.anyshot`, and prunes.
+pub fn HistoryStore.record_capture(
+    mut s: HistoryStore,
+    frame: anyshot.engine.RgbaFrame,
+    doc: Option<anyshot.engine.Doc>,
+    mode: str,
+    now_ms: u64,
+    limit: u64,
+) -> HistoryEntry needs { anyshot.engine.TextOs, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if !(std.sys.Fs.exists(s.dir)?) {
+        std.sys.Fs.make_dir_all(s.dir)?
+    }
+    s.seq += 1
+    let id = "cap-$now_ms-${s.seq}"
+    let rendered = match doc {
+        .Some(d) => anyshot.engine.compose_doc(frame, d)
+        .None => frame.clone_frame()
+    }
+    let png_bytes = anyshot.engine.encode_image_bytes(rendered, .Png, 90)?
+    let thumb_bytes = anyshot.engine.encode_thumbnail_webp(rendered, 360)?
+    write_bytes_atomic(entry_image_path(s.dir, id), png_bytes.view_of())?
+    write_bytes_atomic(entry_thumb_path(s.dir, id), thumb_bytes.view_of())?
+    let has_project = match doc {
+        .Some(d) => {
+            let base_png = anyshot.engine.encode_image_bytes(frame, .Png, 90)?
+            let doc_json = anyshot.engine.encode_doc_json(d)
+            let proj = anyshot.core.pack_project(
+                doc_json,
+                move anyshot.core.ProjectImageMeta { mime: "image/png", width: frame.width, height: frame.height },
+                base_png.view_of(),
+            )
+            write_bytes_atomic(entry_project_path(s.dir, id), proj.view_of())?
+            true
+        }
+        .None => false
+    }
+    let entry = HistoryEntry {
+        id: id.clone()
+        created_at_ms: now_ms
+        width: rendered.width
+        height: rendered.height
+        has_project
+        mode: mode.clone()
+    }
+    // Prepend newest entry.
+    let next: Vec<HistoryEntry> = [HistoryEntry {
+        id: entry.id.clone()
+        created_at_ms: entry.created_at_ms
+        width: entry.width
+        height: entry.height
+        has_project: entry.has_project
+        mode: entry.mode.clone()
+        saved_path: ""
+        uploaded_url: ""
+    }]
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        next.push(HistoryEntry {
+            id: e.id.clone()
+            created_at_ms: e.created_at_ms
+            width: e.width
+            height: e.height
+            has_project: e.has_project
+            mode: e.mode.clone()
+            saved_path: e.saved_path.clone()
+            uploaded_url: e.uploaded_url.clone()
+        })
+    }
+    s.entries = next
+    s.prune(limit)?
+    entry
+}
+
+/// Prunes unheld entries beyond `limit`.
+pub fn HistoryStore.prune(mut s: HistoryStore, limit: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep: Vec<HistoryEntry> = []
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        if i < limit || is_held(s, e.id) {
+            keep.push(HistoryEntry {
+                id: e.id.clone()
+                created_at_ms: e.created_at_ms
+                width: e.width
+                height: e.height
+                has_project: e.has_project
+                mode: e.mode.clone()
+                saved_path: e.saved_path.clone()
+                uploaded_url: e.uploaded_url.clone()
+            })
+        } else {
+            remove_entry_files(s.dir, e.id)
+        }
+    }
+    s.entries = keep
+    persist_index(s)?
+}
+
+/// Deletes an entry by id (and its image/thumbnail/project files).
+pub fn HistoryStore.remove(mut s: HistoryStore, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep: Vec<HistoryEntry> = []
+    let removed = false
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        if e.id == id {
+            removed = true
+            remove_entry_files(s.dir, id)
+        } else {
+            keep.push(HistoryEntry {
+                id: e.id.clone()
+                created_at_ms: e.created_at_ms
+                width: e.width
+                height: e.height
+                has_project: e.has_project
+                mode: e.mode.clone()
+                saved_path: e.saved_path.clone()
+                uploaded_url: e.uploaded_url.clone()
+            })
+        }
+    }
+    if removed {
+        s.entries = keep
+        persist_index(s)?
+    }
+    removed
+}
+
+/// Reads the rendered PNG bytes of a history entry.
+pub fn HistoryStore.read_png(s: HistoryStore, id: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(entry_image_path(s.dir, id))?
+}

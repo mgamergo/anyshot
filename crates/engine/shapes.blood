@@ -1,0 +1,336 @@
+/// Geometry, bounds, hit-testing, translation, and drag handles for annotations.
+namespace anyshot.engine
+
+pub const TEXT_LINE_HEIGHT: f64 = 1.25
+
+pub fn marker_width(width: f64) -> f64 {
+    let w = width * 4.0
+    if w < 12.0 { 12.0 } else { w }
+}
+
+pub fn text_padding(size: f64) -> f64 {
+    (size * 0.3).round()
+}
+
+/// The box behind a text annotation, padding included.
+pub fn text_box(t: TextAnnotation) -> anyshot.core.Rect needs { anyshot.engine.TextOs } {
+    let lines = t.text.split("\n")
+    let max_w: f64 = t.size * 0.5
+    let flags = style_flags(t.style)
+    for i in 0..lines.len() {
+        let w = text_width(lines[i], t.size, t.style.font, flags)
+        if w > max_w { max_w = w }
+    }
+    let lean = if t.style.italic { t.size * 0.2 } else { 0.0 }
+    let pad = text_padding(t.size)
+    anyshot.core.Rect {
+        x: t.at.x - pad
+        y: t.at.y - pad
+        width: max_w + lean + pad * 2.0
+        height: lines.len().to_f64() * t.size * TEXT_LINE_HEIGHT + pad * 2.0
+    }
+}
+
+pub fn measure_label(a: SegmentAnnotation) -> str {
+    let px = anyshot.core.distance(a.a, a.b).round().to_u64()
+    "$px px"
+}
+
+/// Axis-aligned bounding box of an annotation in image pixels.
+pub fn annotation_bounds(a: Annotation) -> anyshot.core.Rect needs { anyshot.engine.TextOs } {
+    match a {
+        .Path(p) => {
+            if p.points.is_empty() { return anyshot.core.Rect.new(0.0, 0.0, 0.0, 0.0) }
+            let min_x = p.points[0].x
+            let max_x = min_x
+            let min_y = p.points[0].y
+            let max_y = min_y
+            for i in 1..p.points.len() {
+                let pt = p.points[i]
+                if pt.x < min_x { min_x = pt.x }
+                if pt.x > max_x { max_x = pt.x }
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+            }
+            anyshot.core.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+        }
+        .Segment(s) => anyshot.core.rect_from_points(s.a, s.b)
+        .Box(b) => b.rect
+        .Censor(c) => c.rect
+        .Spotlight(s) => s.rect
+        .Text(t) => text_box(t)
+        .Number(n) => anyshot.core.Rect.new(n.at.x - n.size / 2.0, n.at.y - n.size / 2.0, n.size, n.size)
+        .Magnify(m) => anyshot.core.Rect.new(m.at.x - m.radius, m.at.y - m.radius, m.radius * 2.0, m.radius * 2.0)
+        .Stamp(st) => anyshot.core.Rect.new(st.at.x - st.size / 2.0, st.at.y - st.size / 2.0, st.size, st.size)
+    }
+}
+
+priv fn inset_rect(r: anyshot.core.Rect, d: f64) -> anyshot.core.Rect {
+    anyshot.core.Rect.new(r.x + d, r.y + d, r.width - 2.0 * d, r.height - 2.0 * d)
+}
+
+/// True when `p` hits annotation `a` within `tolerance` image pixels.
+pub fn hit_test(a: Annotation, p: anyshot.core.Point, tolerance: f64) -> bool needs { anyshot.engine.TextOs } {
+    match a {
+        .Path(pa) => {
+            if pa.points.is_empty() { return false }
+            let w = if pa.is_marker { marker_width(pa.stroke.width) } else { pa.stroke.width }
+            let reach = tolerance + w / 2.0
+            if pa.points.len() == 1 {
+                return anyshot.core.distance(p, pa.points[0]) <= reach
+            }
+            for i in 1..pa.points.len() {
+                if anyshot.core.distance_to_segment(p, pa.points[i - 1], pa.points[i]) <= reach {
+                    return true
+                }
+            }
+            false
+        }
+        .Segment(s) => anyshot.core.distance_to_segment(p, s.a, s.b) <= tolerance + s.stroke.width / 2.0
+        .Box(b) => {
+            if !b.is_ellipse {
+                if b.fill != .Stroke { return anyshot.core.point_in_rect(p, b.rect, tolerance) }
+                let edge = tolerance + b.stroke.width / 2.0
+                return anyshot.core.point_in_rect(p, b.rect, edge)
+                    && !anyshot.core.point_in_rect(p, inset_rect(b.rect, edge), 0.0)
+            }
+            let rx = b.rect.width / 2.0
+            let ry = b.rect.height / 2.0
+            if rx < 1.0 || ry < 1.0 { return anyshot.core.point_in_rect(p, b.rect, tolerance) }
+            let nx = (p.x - (b.rect.x + rx)) / rx
+            let ny = (p.y - (b.rect.y + ry)) / ry
+            let dist = nx.hypot(ny)
+            let min_r = rx.min(ry)
+            if b.fill != .Stroke { return dist <= 1.0 + tolerance / min_r }
+            let band = (tolerance + b.stroke.width / 2.0) / min_r
+            anyshot.core.f64_abs(dist - 1.0) <= band
+        }
+        .Censor(c) => anyshot.core.point_in_rect(p, c.rect, tolerance)
+        .Spotlight(s) => anyshot.core.point_in_rect(p, s.rect, tolerance)
+        .Text(t) => anyshot.core.point_in_rect(p, text_box(t), tolerance)
+        .Number(n) => anyshot.core.distance(p, n.at) <= n.size / 2.0 + tolerance
+        .Stamp(st) => anyshot.core.distance(p, st.at) <= st.size / 2.0 + tolerance
+        .Magnify(m) => anyshot.core.distance(p, m.at) <= m.radius + tolerance
+    }
+}
+
+/// Returns the index of the topmost annotation under `p`, scanning from last drawn.
+pub fn topmost_index_at(annotations: [Annotation], p: anyshot.core.Point, tolerance: f64) -> Option<u64> needs { anyshot.engine.TextOs } {
+    let n = annotations.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if hit_test(annotations[i], p, tolerance) { return .Some(i) }
+    }
+    .None
+}
+
+/// Translates an annotation by `(dx, dy)`.
+pub fn translate_annotation(a: Annotation, dx: f64, dy: f64) -> Annotation {
+    match a {
+        .Path(x) => {
+            let pts: Vec<anyshot.core.Point> = []
+            for i in 0..x.points.len() { pts.push(anyshot.core.Point.new(x.points[i].x + dx, x.points[i].y + dy)) }
+            .Path(PathAnnotation {
+                id: x.id.clone()
+                is_marker: x.is_marker
+                points: pts
+                stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+            })
+        }
+        .Segment(x) => .Segment(SegmentAnnotation {
+            id: x.id.clone()
+            kind: x.kind
+            a: anyshot.core.Point.new(x.a.x + dx, x.a.y + dy)
+            b: anyshot.core.Point.new(x.b.x + dx, x.b.y + dy)
+            stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+        })
+        .Box(x) => .Box(BoxAnnotation {
+            id: x.id.clone()
+            is_ellipse: x.is_ellipse
+            rect: anyshot.core.Rect.new(x.rect.x + dx, x.rect.y + dy, x.rect.width, x.rect.height)
+            stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+            fill: x.fill
+            radius: x.radius
+        })
+        .Text(x) => .Text(TextAnnotation {
+            id: x.id.clone()
+            at: anyshot.core.Point.new(x.at.x + dx, x.at.y + dy)
+            text: x.text.clone()
+            size: x.size
+            color: x.color.clone()
+            background: x.background
+            style: x.style
+        })
+        .Number(x) => .Number(NumberAnnotation {
+            id: x.id.clone()
+            at: anyshot.core.Point.new(x.at.x + dx, x.at.y + dy)
+            value: x.value
+            size: x.size
+            color: x.color.clone()
+        })
+        .Censor(x) => .Censor(CensorAnnotation {
+            id: x.id.clone()
+            rect: anyshot.core.Rect.new(x.rect.x + dx, x.rect.y + dy, x.rect.width, x.rect.height)
+            mode: x.mode
+        })
+        .Spotlight(x) => .Spotlight(SpotlightAnnotation {
+            id: x.id.clone()
+            rect: anyshot.core.Rect.new(x.rect.x + dx, x.rect.y + dy, x.rect.width, x.rect.height)
+            dim: x.dim
+        })
+        .Magnify(x) => .Magnify(MagnifyAnnotation {
+            id: x.id.clone()
+            at: anyshot.core.Point.new(x.at.x + dx, x.at.y + dy)
+            radius: x.radius
+            zoom: x.zoom
+            color: x.color.clone()
+        })
+        .Stamp(x) => .Stamp(StampAnnotation {
+            id: x.id.clone()
+            at: anyshot.core.Point.new(x.at.x + dx, x.at.y + dy)
+            label: x.label.clone()
+            size: x.size
+        })
+    }
+}
+
+priv fn scale_point(p: anyshot.core.Point, k: f64) -> anyshot.core.Point {
+    anyshot.core.Point.new(p.x * k, p.y * k)
+}
+
+priv fn scale_box(r: anyshot.core.Rect, k: f64) -> anyshot.core.Rect {
+    anyshot.core.Rect.new(r.x * k, r.y * k, r.width * k, r.height * k)
+}
+
+priv fn scale_stroke(s: Stroke, k: f64) -> Stroke {
+    Stroke { color: s.color.clone(), width: s.width * k, style: s.style }
+}
+
+/// Scales geometry, stroke widths and text sizes by `k`.
+pub fn scale_annotation(a: Annotation, k: f64) -> Annotation {
+    match a {
+        .Path(x) => {
+            let points: Vec<anyshot.core.Point> = []
+            for i in 0..x.points.len() { points.push(scale_point(x.points[i], k)) }
+            .Path(PathAnnotation { id: x.id.clone(), is_marker: x.is_marker, points, stroke: scale_stroke(x.stroke, k) })
+        }
+        .Segment(x) => .Segment(SegmentAnnotation {
+            id: x.id.clone(), kind: x.kind, a: scale_point(x.a, k), b: scale_point(x.b, k), stroke: scale_stroke(x.stroke, k)
+        })
+        .Box(x) => .Box(BoxAnnotation {
+            id: x.id.clone(), is_ellipse: x.is_ellipse, rect: scale_box(x.rect, k)
+            stroke: scale_stroke(x.stroke, k), fill: x.fill, radius: x.radius * k
+        })
+        .Text(x) => .Text(TextAnnotation {
+            id: x.id.clone(), at: scale_point(x.at, k), text: x.text.clone(), size: x.size * k
+            color: x.color.clone(), background: x.background, style: x.style
+        })
+        .Number(x) => .Number(NumberAnnotation {
+            id: x.id.clone(), at: scale_point(x.at, k), value: x.value, size: x.size * k, color: x.color.clone()
+        })
+        .Censor(x) => .Censor(CensorAnnotation { id: x.id.clone(), rect: scale_box(x.rect, k), mode: x.mode })
+        .Spotlight(x) => .Spotlight(SpotlightAnnotation { id: x.id.clone(), rect: scale_box(x.rect, k), dim: x.dim })
+        .Magnify(x) => .Magnify(MagnifyAnnotation {
+            id: x.id.clone(), at: scale_point(x.at, k), radius: x.radius * k, zoom: x.zoom, color: x.color.clone()
+        })
+        .Stamp(x) => .Stamp(StampAnnotation { id: x.id.clone(), at: scale_point(x.at, k), label: x.label.clone(), size: x.size * k })
+    }
+}
+
+/// Copies `doc` for composing onto a base image shrunk by `k`.
+pub fn scale_doc(doc: Doc, k: f64) -> Doc {
+    let out = empty_doc(doc.unit * k)
+    for i in 0..doc.annotations.len() { out.annotations.push(scale_annotation(doc.annotations[i], k)) }
+    out.effects = doc.effects.clone_val()
+    if doc.crop is .Some(r) { out.crop = .Some(scale_box(r, k)) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandleId {
+    Start
+    End
+    Nw
+    Ne
+    Sw
+    Se
+    Radius
+}
+
+@derive(Copy, Show)
+pub struct Handle {
+    pub id: HandleId
+    pub at: anyshot.core.Point
+}
+
+pub fn annotation_handles(a: Annotation) -> Vec<Handle> {
+    match a {
+        .Segment(s) => [Handle { id: .Start, at: s.a }, Handle { id: .End, at: s.b }]
+        .Box(b) => rect_handles(b.rect)
+        .Censor(c) => rect_handles(c.rect)
+        .Spotlight(s) => rect_handles(s.rect)
+        .Magnify(m) => [Handle { id: .Radius, at: anyshot.core.Point.new(m.at.x + m.radius, m.at.y) }]
+        _ => []
+    }
+}
+
+priv fn rect_handles(r: anyshot.core.Rect) -> Vec<Handle> {
+    [
+        Handle { id: .Nw, at: anyshot.core.Point.new(r.x, r.y) },
+        Handle { id: .Ne, at: anyshot.core.Point.new(r.x + r.width, r.y) },
+        Handle { id: .Sw, at: anyshot.core.Point.new(r.x, r.y + r.height) },
+        Handle { id: .Se, at: anyshot.core.Point.new(r.x + r.width, r.y + r.height) },
+    ]
+}
+
+priv fn drag_rect_handle(r: anyshot.core.Rect, id: HandleId, p: anyshot.core.Point) -> anyshot.core.Rect {
+    let anchor = match id {
+        .Nw => anyshot.core.Point.new(r.x + r.width, r.y + r.height)
+        .Ne => anyshot.core.Point.new(r.x, r.y + r.height)
+        .Sw => anyshot.core.Point.new(r.x + r.width, r.y)
+        .Se => anyshot.core.Point.new(r.x, r.y)
+        _ => return r
+    }
+    anyshot.core.rect_from_points(anchor, p)
+}
+
+/// Applies a drag of handle `id` to point `p`.
+pub fn drag_handle(a: Annotation, id: HandleId, p: anyshot.core.Point) -> Annotation {
+    match a {
+        .Segment(s) => {
+            let next_a = if id == .Start { p } else { s.a }
+            let next_b = if id == .End { p } else { s.b }
+            .Segment(SegmentAnnotation {
+                id: s.id.clone()
+                kind: s.kind
+                a: next_a
+                b: next_b
+                stroke: Stroke { color: s.stroke.color.clone(), width: s.stroke.width, style: s.stroke.style }
+            })
+        }
+        .Box(b) => .Box(BoxAnnotation {
+            id: b.id.clone()
+            is_ellipse: b.is_ellipse
+            rect: drag_rect_handle(b.rect, id, p)
+            stroke: Stroke { color: b.stroke.color.clone(), width: b.stroke.width, style: b.stroke.style }
+            fill: b.fill
+            radius: b.radius
+        })
+        .Censor(c) => .Censor(CensorAnnotation {
+            id: c.id.clone()
+            rect: drag_rect_handle(c.rect, id, p)
+            mode: c.mode
+        })
+        .Spotlight(s) => .Spotlight(SpotlightAnnotation {
+            id: s.id.clone()
+            rect: drag_rect_handle(s.rect, id, p)
+            dim: s.dim
+        })
+        .Magnify(m) => {
+            let r = if id == .Radius { anyshot.core.distance(m.at, p).max(12.0) } else { m.radius }
+            .Magnify(MagnifyAnnotation { id: m.id.clone(), at: m.at, radius: r, zoom: m.zoom, color: m.color.clone() })
+        }
+        _ => a.clone_item()
+    }
+}

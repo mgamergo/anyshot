@@ -31,7 +31,7 @@ jobs:
   build:
     # After a Release run, only rebuild if it succeeded.
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
     defaults:
       run:
         working-directory: site
@@ -57,7 +57,7 @@ jobs:
   deploy:
     needs: build
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
     permissions:
       pages: write
       id-token: write

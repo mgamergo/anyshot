@@ -1,0 +1,330 @@
+/// Linux/Windows desktop session detection (Wayland, Hyprland/Omarchy, Niri, Sway, GNOME, Plasma, X11),
+/// multi-monitor & visible-window parsing, and fast zero-dependency PPM (P6) / BGRA -> RGBA8 decoders.
+namespace anyshot.platform
+
+@derive(Copy, Eq, Show)
+pub enum DesktopSession {
+    WaylandHyprland
+    WaylandSway
+    WaylandNiri
+    WaylandGnome
+    WaylandPlasma
+    WaylandOther
+    X11
+    Windows
+    Headless
+}
+
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub name: str
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: u64 = 1920
+    pub height: u64 = 1080
+    pub scale: f64 = 1.0
+    pub transform: i64 = 0
+    pub active_workspace_id: i64 = -1
+    pub focused: bool = true
+}
+
+pub fn MonitorInfo.clone_info(m: MonitorInfo) -> MonitorInfo {
+    MonitorInfo {
+        name: m.name.clone()
+        x: m.x
+        y: m.y
+        width: m.width
+        height: m.height
+        scale: m.scale
+        transform: m.transform
+        active_workspace_id: m.active_workspace_id
+        focused: m.focused
+    }
+}
+
+/// Logical width of the monitor in compositor coordinates (accounting for scale and rotation).
+pub fn MonitorInfo.logical_width(m: MonitorInfo) -> f64 {
+    let sc = if m.scale > 0.0 { m.scale } else { 1.0 }
+    if m.transform == 1 || m.transform == 3 || m.transform == 5 || m.transform == 7 {
+        (m.height.to_f64() / sc + 0.001).floor().max(1.0)
+    } else {
+        (m.width.to_f64() / sc + 0.001).floor().max(1.0)
+    }
+}
+
+/// Logical height of the monitor in compositor coordinates (accounting for scale and rotation).
+pub fn MonitorInfo.logical_height(m: MonitorInfo) -> f64 {
+    let sc = if m.scale > 0.0 { m.scale } else { 1.0 }
+    if m.transform == 1 || m.transform == 3 || m.transform == 5 || m.transform == 7 {
+        (m.width.to_f64() / sc + 0.001).floor().max(1.0)
+    } else {
+        (m.height.to_f64() / sc + 0.001).floor().max(1.0)
+    }
+}
+
+/// Top left corner in the units panels are placed in.
+pub fn MonitorInfo.origin(m: MonitorInfo) -> anyshot.core.Point {
+    let k = if std.os.target() is .Windows { m.scale.max(0.5) } else { 1.0 }
+    anyshot.core.Point.new(m.x.to_f64() / k, m.y.to_f64() / k)
+}
+
+/// Detects the active desktop session from environment variables.
+pub fn detect_session() -> DesktopSession needs { std.sys.Env } {
+    if std.os.target() is .Windows { return .Windows }
+    // See prepare_display: the desktop still owns the screen when our windows use XWayland.
+    let wayland_disp = std.sys.Env.var("ANYSHOT_WAYLAND_DISPLAY") ?? std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let xdg_type = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
+    let hypr = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    let sway = std.sys.Env.var("SWAYSOCK") ?? ""
+    let niri = std.sys.Env.var("NIRI_SOCKET") ?? ""
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    let x11_disp = std.sys.Env.var("DISPLAY") ?? ""
+    classify_session(wayland_disp, xdg_type, hypr, sway, niri, desktop, x11_disp)
+}
+
+/// Pure session classifier (tested directly without mutating env).
+pub fn classify_session(
+    wayland_disp: str,
+    xdg_type: str,
+    hypr_sig: str,
+    sway_sock: str,
+    niri_sock: str,
+    xdg_desktop: str,
+    x11_disp: str,
+) -> DesktopSession {
+    let is_wayland = !wayland_disp.is_empty() || xdg_type == "wayland"
+    if is_wayland {
+        if !hypr_sig.is_empty() || xdg_desktop.contains("Hyprland") || xdg_desktop.contains("Omarchy") {
+            return .WaylandHyprland
+        }
+        if !niri_sock.is_empty() || xdg_desktop.contains("niri") { return .WaylandNiri }
+        if !sway_sock.is_empty() || xdg_desktop.contains("sway") { return .WaylandSway }
+        if xdg_desktop.contains("GNOME") { return .WaylandGnome }
+        if xdg_desktop.contains("KDE") || xdg_desktop.contains("Plasma") { return .WaylandPlasma }
+        return .WaylandOther
+    }
+    if !x11_disp.is_empty() || xdg_type == "x11" { return .X11 }
+    .Headless
+}
+
+/// True when the session supports wlroots `grim` silent screen-copy (Hyprland/Omarchy, Sway, Niri).
+pub fn prefers_grim(s: DesktopSession) -> bool {
+    s is .WaylandHyprland | .WaylandSway | .WaylandNiri
+}
+
+/// Decodes binary PPM (`P6`) bytes (as emitted by `grim -t ppm`) directly into an `RgbaFrame`.
+pub fn ppm_to_rgba(bytes: [u8]) -> anyshot.engine.RgbaFrame fails { std.Malformed } {
+    if bytes.len() < 11 || bytes[0] != 'P' || bytes[1] != '6' { fail std.Malformed { at: 0 } }
+    let pos: u64 = 2
+    let vals: Vec<u64> = []
+    while vals.len() < 3 {
+        while pos < bytes.len() {
+            let c = bytes[pos]
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                pos += 1
+            } else if c == '#' {
+                while pos < bytes.len() && bytes[pos] != '\n' { pos += 1 }
+            } else {
+                break
+            }
+        }
+        if pos >= bytes.len() { fail std.Malformed { at: pos } }
+        let v: u64 = 0
+        let digits: u64 = 0
+        while pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            v = v * 10 + (bytes[pos] - '0').to_u64()
+            pos += 1
+            digits += 1
+        }
+        if digits == 0 { fail std.Malformed { at: pos } }
+        vals.push(v)
+    }
+    if pos >= bytes.len() { fail std.Malformed { at: pos } }
+    pos += 1
+    let w = vals[0]
+    let h = vals[1]
+    let maxval = vals[2]
+    if w == 0 || h == 0 || maxval != 255 { fail std.Malformed { at: pos } }
+    let pixels = w * h
+    if pos + pixels * 3 > bytes.len() { fail std.Malformed { at: pos } }
+    let out = anyshot.engine.RgbaFrame.new(w, h)
+    for i in 0..pixels {
+        let s = pos + i * 3
+        let d = i * 4
+        out.data[d] = bytes[s]
+        out.data[d + 1] = bytes[s + 1]
+        out.data[d + 2] = bytes[s + 2]
+        out.data[d + 3] = 255
+    }
+    out
+}
+
+/// Converts BGRA8/BGRX8 pixel buffer to opaque RGBA8.
+pub fn bgra_to_rgba(bgra: [u8], width: u64, height: u64) -> anyshot.engine.RgbaFrame {
+    let pixels = width * height
+    let out = anyshot.engine.RgbaFrame.new(width, height)
+    if bgra.len() < pixels * 4 { return out }
+    for i in 0..pixels {
+        let o = i * 4
+        out.data[o] = bgra[o + 2]
+        out.data[o + 1] = bgra[o + 1]
+        out.data[o + 2] = bgra[o]
+        out.data[o + 3] = 255
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct HyprWorkspaceRef {
+    id: i64 = -1
+}
+
+@derive(std.Json)
+priv struct HyprMonitorJson {
+    name: str = ""
+    x: i64 = 0
+    y: i64 = 0
+    width: u64 = 1920
+    height: u64 = 1080
+    scale: f64 = 1.0
+    transform: i64 = 0
+    activeWorkspace: HyprWorkspaceRef = HyprWorkspaceRef {}
+    focused: bool = false
+    disabled: bool = false
+}
+
+/// Parses `hyprctl monitors -j` JSON output (Hyprland / Omarchy multi-monitor support).
+pub fn parse_hyprland_monitors(json_text: str) -> Vec<MonitorInfo> {
+    let parsed = std.json.decode<Vec<HyprMonitorJson>>(json_text) catch { _ => return [] }
+    let out: Vec<MonitorInfo> = []
+    for i in 0..parsed.len() {
+        let m = parsed[i]
+        if m.disabled { continue }
+        out.push(MonitorInfo {
+            name: m.name.clone()
+            x: m.x
+            y: m.y
+            width: m.width
+            height: m.height
+            scale: if m.scale > 0.0 { m.scale } else { 1.0 }
+            transform: m.transform
+            active_workspace_id: m.activeWorkspace.id
+            focused: m.focused
+        })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SwayRect {
+    x: i64 = 0
+    y: i64 = 0
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct SwayOutput {
+    name: str = ""
+    active: bool = true
+    focused: bool = false
+    scale: f64 = 1.0
+    rect: SwayRect = SwayRect {}
+}
+
+/// Reads `swaymsg -t get_outputs`. Its rectangles are already rotated and scaled.
+pub fn parse_sway_outputs(json_text: str) -> Vec<MonitorInfo> {
+    let parsed = std.json.decode<Vec<SwayOutput>>(json_text) catch { _ => return [] }
+    let out: Vec<MonitorInfo> = []
+    for i in 0..parsed.len() {
+        let o = parsed[i]
+        if o.active && o.rect.width > 0.0 { out.push(logical_monitor(o.name, o.rect, o.scale, o.focused)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct NiriLogical {
+    x: i64 = 0
+    y: i64 = 0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    scale: f64 = 1.0
+}
+
+@derive(std.Json)
+priv struct NiriOutput {
+    name: str = ""
+    logical: Option<NiriLogical> = .None
+}
+
+/// Reads `niri msg --json focused-output`.
+pub fn parse_niri_output(json_text: str) -> Vec<MonitorInfo> {
+    let parsed = std.json.decode<NiriOutput>(json_text) catch { _ => return [] }
+    let .Some(l) = parsed.logical else { return [] }
+    [logical_monitor(parsed.name, SwayRect { x: l.x, y: l.y, width: l.width, height: l.height }, l.scale, true)]
+}
+
+priv fn logical_monitor(name: str, r: SwayRect, scale: f64, focused: bool) -> MonitorInfo {
+    let k = if scale > 0.0 { scale } else { 1.0 }
+    MonitorInfo {
+        name: name.clone()
+        x: r.x
+        y: r.y
+        width: (r.width * k).round().to_u64()
+        height: (r.height * k).round().to_u64()
+        scale: k
+        focused
+    }
+}
+
+@derive(std.Json)
+priv struct HyprClientJson {
+    at: Vec<i64> = []
+    size: Vec<i64> = []
+    workspace: HyprWorkspaceRef = HyprWorkspaceRef {}
+    hidden: bool = false
+    mapped: bool = true
+}
+
+/// Parses `hyprctl clients -j` into monitor-local logical window rectangles for smart window snapping.
+pub fn parse_hyprland_clients(json_text: str, mon: MonitorInfo) -> Vec<anyshot.core.Rect> {
+    let parsed = std.json.decode<Vec<HyprClientJson>>(json_text) catch { _ => return [] }
+    let bounds = anyshot.core.Size.new(mon.logical_width(), mon.logical_height())
+    let out: Vec<anyshot.core.Rect> = []
+    for i in 0..parsed.len() {
+        let c = parsed[i]
+        if c.hidden || !c.mapped { continue }
+        if mon.active_workspace_id >= 0 && c.workspace.id != mon.active_workspace_id { continue }
+        if c.at.len() < 2 || c.size.len() < 2 { continue }
+        if c.size[0] < 12 || c.size[1] < 12 { continue }
+        let local = anyshot.core.Rect.new(
+            (c.at[0] - mon.x).to_f64(),
+            (c.at[1] - mon.y).to_f64(),
+            c.size[0].to_f64(),
+            c.size[1].to_f64(),
+        )
+        let clamped = anyshot.core.clamp_rect(local, bounds)
+        if clamped.width >= 12.0 && clamped.height >= 12.0 {
+            out.push(clamped)
+        }
+    }
+    out
+}
+
+/// Returns the smallest candidate window rectangle containing `(x, y)` (matches Omarchy smart capture).
+pub fn resolve_window_at(rects: [anyshot.core.Rect], x: f64, y: f64) -> Option<anyshot.core.Rect> {
+    let best: Option<anyshot.core.Rect> = .None
+    let best_area: f64 = 1e18
+    for i in 0..rects.len() {
+        let r = rects[i]
+        if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
+            let area = r.width * r.height
+            if area < best_area {
+                best_area = area
+                best = .Some(r)
+            }
+        }
+    }
+    best
+}

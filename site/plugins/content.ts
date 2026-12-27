@@ -18,7 +18,7 @@ export const FEATURES: [string, string][] = [
   ],
   [
     'Annotate in place',
-    'Pencil, lines, arrows, shapes, highlighter, text, numbered badges, stamps, spotlight, magnifier, measuring and a colour picker, with full undo and redo.',
+    'Pencil, lines, arrows, shapes, highlighter, text, numbered badges, spotlight, magnifier, measuring and a colour picker, with full undo and redo.',
   ],
   [
     'Hide what matters',
@@ -30,11 +30,11 @@ export const FEATURES: [string, string][] = [
   ],
   [
     'Share it your way',
-    'Copy, save as PNG, JPEG or WebP, pin it on screen, drag it into another app, or upload to your own server or S3-compatible storage.',
+    'Copy, save as PNG, JPEG or WebP, pin it on screen, or upload to your own server or S3-compatible storage.',
   ],
   [
     'Record your screen',
-    'Save an area as MP4 or GIF, with your microphone (and system audio on Windows).',
+    'Save an area as MP4 or GIF, with your microphone and system audio on Linux.',
   ],
   ['Scrolling capture', 'Scroll through a long page and get one stitched image.'],
   ['Read text from images', 'Offline OCR copies the text out of any capture.'],
@@ -63,7 +63,7 @@ export const FAQ: [string, string][] = [
   ],
   [
     'Which operating systems does anyshot support?',
-    'Windows 10 and 11 (x64 and ARM64) and Linux (a .deb package for Debian and Ubuntu, and an AppImage for other distributions).',
+    'Windows 10 and 11, including Windows 11 on ARM, and Linux (a .deb package for Debian and Ubuntu, and an AppImage for other distributions).',
   ],
   [
     'Is anyshot a Snipping Tool alternative?',
@@ -79,7 +79,7 @@ export const FAQ: [string, string][] = [
   ],
   [
     'Can anyshot record my screen?',
-    'Yes. Press Alt+Shift+R, select an area and anyshot records it to MP4 or GIF, with your microphone and, on Windows, system audio.',
+    'Yes. Press Alt+Shift+R, select an area and anyshot records it to MP4 or GIF. On Linux, MP4 recordings can include your microphone and system audio.',
   ],
   [
     'Does anyshot work offline?',

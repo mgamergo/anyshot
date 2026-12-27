@@ -1,0 +1,21 @@
+Package {
+    name: "anyshot.engine"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "anyshot.core" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["anyshot_text_*"]
+        linux: Link {
+            c_sources: ["native/text_linux.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
+            libs: ["harfbuzz", "fontconfig", "freetype", "m", "pthread"]
+        }
+        windows: Link {
+            c_sources: ["native/text_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "gdi32"]
+        }
+    } }
+}

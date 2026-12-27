@@ -1,0 +1,151 @@
+/// Colour picker popover: saturation and value square, hue strip, hex field and presets.
+namespace anyshot
+
+const PICK_W: u64 = 216
+const PICK_SV_H: u64 = 132
+const PICK_GAP: u64 = 12
+const PICK_HUE_H: u64 = 14
+const PANEL_PAD: f32 = 12.0
+
+/// Pixels behind the picker: the square for `hue` above the hue strip, with rounded corners.
+pub fn render_picker(hue: f64) -> anyshot.engine.RgbaFrame {
+    let f = anyshot.engine.RgbaFrame.new(PICK_W, PICK_SV_H + PICK_GAP + PICK_HUE_H)
+    for y in 0..f.height {
+        let in_square = y < PICK_SV_H
+        if !in_square && y < PICK_SV_H + PICK_GAP { continue }
+        let (top, h, r): (u64, u64, f64) = if in_square { (0u64, PICK_SV_H, 6.0) } else { (PICK_SV_H + PICK_GAP, PICK_HUE_H, 7.0) }
+        for x in 0..PICK_W {
+            let u = x.to_f64() / (PICK_W - 1).to_f64()
+            let c = if in_square {
+                anyshot.core.hsv_to_rgb(hue, u, 1.0 - y.to_f64() / (PICK_SV_H - 1).to_f64())
+            } else {
+                anyshot.core.hsv_to_rgb(u * 359.9, 1.0, 1.0)
+            }
+            let px = x.to_f64() + 0.5
+            let py = (y - top).to_f64() + 0.5
+            let dx = (r - px).max(px - (PICK_W.to_f64() - r)).max(0.0)
+            let dy = (r - py).max(py - (h.to_f64() - r)).max(0.0)
+            let cover = (r - dx.hypot(dy) + 0.5).clamp(0.0, 1.0)
+            let o = (y * PICK_W + x) * 4
+            f.data[o] = c.r
+            f.data[o + 1] = c.g
+            f.data[o + 2] = c.b
+            f.data[o + 3] = (cover * 255.0).to_u64().to_u8()
+        }
+    }
+    f
+}
+
+/// Colour swatch that opens the picker for `target`.
+pub fn color_well(mut v: ui.View<Msg>, key: str, label: str, hex: str, target: PickTarget, lk: Look) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
+        radius: 7.0
+        bg: .Some(hex_to_ui_color(hex, 1.0))
+        border_w: 1.0
+        border: .Some(lk.field_border)
+        hover_border: .Some(lk.muted)
+    })
+    v.button_box(key, "$label, $hex", .Fixed { pt: 40.0 }, .Fixed { pt: 28.0 }, st, .OpenFloat(.Picker(target), Anchor { x: 200.0, y: 200.0, w: 40.0, h: 28.0 }))
+    v.on_drag({ ev =>
+        if ev.kind is .End {
+            .Some(.OpenFloat(.Picker(target), Anchor { x: ev.rect.x, y: ev.rect.y, w: ev.rect.w, h: ev.rect.h }))
+        } else {
+            .None
+        }
+    })
+}
+
+/// Swatch plus a hex field that edits the same colour without opening the picker.
+pub fn color_field(mut v: ui.View<Msg>, key: str, label: str, hex: str, target: PickTarget, lk: Look) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        color_well(mut v, "well", label, hex, target, lk)
+        let hs = text_style(mut v, 12.5, ui.FACE_MONO, lk.muted)
+        v.text("hex", hex, hs)
+    }
+}
+
+priv fn knob(mut v: ui.View<Msg>, key: str, x: f32, y: f32, fill: ui.Color) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: pad }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style {
+            corners: .Circle, bg: .Some(fill), border_w: 2.5, border: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+            shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.5
+        })
+        v.rect("k", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st })
+    }
+}
+
+priv fn permille(x: f32) -> u64 { (ui.clamp01(x) * 1000.0).round().to_u64() }
+
+/// Draws the open picker, if any, above the rest of the window.
+pub fn draw_color_picker(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let .Picker(target) = s.float else { return }
+    let vp = v.vp()
+    let pw = PICK_W.to_f32()
+    let sv_h = PICK_SV_H.to_f32()
+    let hue_y = (PICK_SV_H + PICK_GAP).to_f32()
+    let img_h = hue_y + PICK_HUE_H.to_f32()
+    let w = pw + PANEL_PAD * 2.0 + 2.0
+    let at = s.float_at
+    let (x, y) = popover_origin(ui.Rect { x: at.x, y: at.y, w: at.w, h: at.h }, w, 290.0, vp.w, vp.h)
+    let now = picker_source(s, target)
+    popover_backdrop(mut v, "pick_back", .CloseFloat)
+    let wrap = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col("pick_wrap", ui.Box { w: .Hug, h: .Hug, style: wrap }) { mut v =>
+        let panel = v.style(ui.Style {
+            overlay: true
+            bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.field_border), radius: 12.0, pad: ui.Insets.all(PANEL_PAD)
+            shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: 0.4
+        })
+        v.col("pick", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 12.0, style: panel }) { mut v =>
+            v.stack("area", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: img_h } }) { mut v =>
+                if !s.picker_image.is_none() { v.image("img", ui.Size { w: pw, h: img_h }, s.picker_image) }
+                let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+                let sat = permille(s.pick_sat.to_f32())
+                let val = permille(s.pick_val.to_f32())
+                let hue = s.pick_hue.round().to_i64()
+                v.col("hits", ui.Box { w: .Fill, h: .Fill, gap: PICK_GAP.to_f32() }) { mut v =>
+                    v.button_box("sv", "Saturation and brightness", .Fill, .Fixed { pt: sv_h }, clear, .Noop)
+                    v.on_drag({ ev =>
+                        if ev.kind is .Cancel { return .Some(.PickSatVal(sat, val, true)) }
+                        .Some(.PickSatVal(permille(ev.ratio_x()), permille(1.0 - ev.ratio_y()), ev.kind is .End))
+                    })
+                    v.on_key(.Left, ui.Mods {}, .PickSatVal(if sat > 20 { sat - 20 } else { 0 }, val, true))
+                    v.on_key(.Right, ui.Mods {}, .PickSatVal(std.num.min(sat + 20, 1000), val, true))
+                    v.on_key(.Down, ui.Mods {}, .PickSatVal(sat, if val > 20 { val - 20 } else { 0 }, true))
+                    v.on_key(.Up, ui.Mods {}, .PickSatVal(sat, std.num.min(val + 20, 1000), true))
+                    v.button_box("hue", "Hue", .Fill, .Fixed { pt: PICK_HUE_H.to_f32() }, clear, .Noop)
+                    v.on_drag({ ev =>
+                        if ev.kind is .Cancel { return .Some(.PickHue(hue, true)) }
+                        .Some(.PickHue((ev.ratio_x() * 359.0).round().to_i64(), ev.kind is .End))
+                    })
+                    v.on_key(.Left, ui.Mods {}, .PickHue(std.num.max(hue - 4, 0), true))
+                    v.on_key(.Right, ui.Mods {}, .PickHue(std.num.min(hue + 4, 359), true))
+                }
+                knob(mut v, "k_sv", (s.pick_sat.to_f32() * pw - 8.0).clamp(-4.0, pw - 12.0), ((1.0 - s.pick_val.to_f32()) * sv_h - 8.0).clamp(-4.0, sv_h - 12.0), hex_to_ui_color(now, 1.0))
+                let hc = anyshot.core.hsv_to_rgb(s.pick_hue, 1.0, 1.0)
+                knob(mut v, "k_h", (s.pick_hue.to_f32() / 360.0 * pw - 8.0).clamp(0.0, pw - 16.0), hue_y - 1.0, ui.Color.srgb(hc.r, hc.g, hc.b, 1.0))
+            }
+            v.row("hexrow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let sw = v.style(ui.Style { radius: 7.0, bg: .Some(hex_to_ui_color(now, 1.0)), border_w: 1.0, border: .Some(lk.field_border) })
+                v.rect("now", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: sw })
+                let st = field_style(mut v, lk, s.pick_hex.is_empty())
+                v.field("hex", "Hex colour", s.pick_hex, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)), style: st }, { move txt => .PickHex(move txt) })
+            }
+            let presets = anyshot.core.default_preset_colors()
+            v.col("presets", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for r in 0..2u64 {
+                    v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 9.6 }) { mut v =>
+                        for c in 0..6u64 {
+                            let hex = presets[r * 6 + c].clone()
+                            color_swatch_btn(mut v, "p$c", hex, now == hex, lk, .PickPreset(hex.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

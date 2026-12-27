@@ -1,0 +1,40 @@
+pkgname=anyshot
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Fast native screenshot, annotation, OCR, and screen-recording app written in Blood'
+arch=('x86_64')
+url='https://github.com/mgamergo/anyshot'
+license=('MIT')
+depends=('wayland' 'libxcb' 'libxkbcommon' 'freetype2' 'harfbuzz' 'fontconfig' 'dbus' 'vulkan-icd-loader')
+optdepends=(
+  'grim: silent Wayland screen capture on Hyprland/Omarchy/Sway/Niri'
+  'wl-clipboard: Wayland clipboard integration'
+  'ffmpeg: MP4 screen recording (GIF is built-in)'
+  'tesseract: offline OCR text extraction'
+  'tesseract-data-eng: English OCR language data'
+)
+makedepends=('clang' 'lld' 'patchelf' 'libpipewire')
+
+build() {
+  cd "$startdir/../.."
+  blood pkg fetch
+  BLOOD_CC="$PWD/packaging/linux/blood-cc.sh" blood build anyshot.main -o "$srcdir/anyshot"
+  strip --strip-unneeded "$srcdir/anyshot" || true
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "$srcdir/anyshot" "$pkgdir/usr/lib/anyshot/anyshot"
+  if [ -f /usr/local/lib/libwgpu_native.so ]; then
+    install -Dm755 /usr/local/lib/libwgpu_native.so "$pkgdir/usr/lib/anyshot/libwgpu_native.so"
+  fi
+  patchelf --set-rpath '$ORIGIN' "$pkgdir/usr/lib/anyshot/anyshot"
+  install -Dm644 resources/icon-256.png "$pkgdir/usr/lib/anyshot/anyshot.png"
+  install -dm755 "$pkgdir/usr/bin"
+  ln -s /usr/lib/anyshot/anyshot "$pkgdir/usr/bin/anyshot"
+  install -Dm644 packaging/linux/anyshot.desktop "$pkgdir/usr/share/applications/anyshot.desktop"
+  if [ -f resources/icon-256.png ]; then
+    install -Dm644 resources/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/anyshot.png"
+  fi
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

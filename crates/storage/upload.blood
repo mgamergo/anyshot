@@ -1,0 +1,176 @@
+/// HTTP multipart and S3-compatible uploaders using system curl (OS TLS, zero installer bloat).
+namespace anyshot.storage
+
+@derive(Eq, Show)
+pub enum UploadError {
+    InvalidUrl { pub message: str }
+    MissingConfig { pub message: str }
+    HttpFailed { pub status: u64, pub body: str }
+    MissingResponseUrl { pub path: str }
+    Io { pub message: str }
+}
+
+/// Validates that an upload URL uses HTTPS (or HTTP strictly on loopback 127.0.0.1 / [::1]).
+pub fn validate_upload_url(url: str) -> str fails { UploadError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail .MissingConfig { message: "Set an upload URL in Settings -> Uploads." }
+    }
+    if trimmed.starts_with("https://") { return trimmed }
+    if trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://[::1]") {
+        return trimmed
+    }
+    fail .InvalidUrl { message: "Uploads require HTTPS (except HTTP on 127.0.0.1 or [::1])." }
+}
+
+/// Extracts `host` and `path` from an `http(s)://host[:port]/path` URL.
+pub fn split_url_host_path(url: str) -> (str, str) {
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    let rest_v: view str = url[start..]
+    let rest = rest_v.to_owned()
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let host_v: view str = rest[0..slash]
+    let host = host_v.to_owned()
+    let path = if slash < rest.len() {
+        let pv: view str = rest[slash..]
+        pv.to_owned()
+    } else {
+        "/"
+    }
+    (host, path)
+}
+
+/// Uploads a local file via HTTP multipart POST using system `curl`.
+pub fn upload_http_file(
+    cfg: anyshot.core.HttpUploadSettings,
+    file_path: str,
+    authorization: Option<str>,
+) -> str needs { std.sys.Process } fails { UploadError } {
+    let endpoint = validate_upload_url(cfg.url)?
+    let field = if cfg.file_field.is_empty() { "file" } else { cfg.file_field.clone() }
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-sS")
+    cmd.args.push("--max-time")
+    cmd.args.push("30")
+    cmd.args.push("-w")
+    cmd.args.push("\n%{http_code}")
+    cmd.args.push("-F")
+    cmd.args.push("$field=@$file_path")
+    if authorization is .Some(auth) {
+        if !auth.is_empty() {
+            cmd.args.push("-H")
+            cmd.args.push("Authorization: $auth")
+        }
+    }
+    cmd.args.push(endpoint)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .Io { message: "curl failed to launch" }
+        std.sys.Nonzero { .. } => fail .Io { message: "curl exited with non-zero status" }
+    }
+    let (body, status) = split_curl_status(out.stdout)
+    if status < 200 || status >= 300 {
+        fail .HttpFailed { status, body }
+    }
+    if pick_json_path(body, cfg.response_url_path) is .Some(u) {
+        if u.starts_with("https://") || u.starts_with("http://") { return u }
+    }
+    let trimmed = body.trim()
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") { return trimmed }
+    fail .MissingResponseUrl { path: cfg.response_url_path.clone() }
+}
+
+/// Uploads bytes to an S3-compatible bucket with AWS SigV4 PUT via system `curl`.
+pub fn upload_s3_file(
+    cfg: anyshot.core.S3UploadSettings,
+    file_path: str,
+    file_bytes: [u8],
+    object_name: str,
+    mime: str,
+    access_key_id: str,
+    secret_access_key: str,
+    amz_date: str,
+    dt: anyshot.core.DateTimeParts,
+) -> str needs { std.sys.Process } fails { UploadError } {
+    if cfg.bucket.is_empty() {
+        fail .MissingConfig { message: "Set S3 bucket and endpoint in Settings -> Uploads." }
+    }
+    let endpoint_raw = validate_upload_url(cfg.endpoint)?
+    let endpoint = strip_trailing_slash(endpoint_raw)
+    let prefix = if cfg.path_prefix.is_empty() { "" } else { anyshot.core.expand_template(cfg.path_prefix, dt, 0) }
+    let key = if prefix.is_empty() { object_name.clone() } else { "$prefix/$object_name" }
+    let encoded_key = aws_encode(key, true)
+    let full_url = "$endpoint/${cfg.bucket}/$encoded_key"
+    let (host, req_path) = split_url_host_path(full_url)
+    let payload_hash = sha256_hex(file_bytes)
+    let sig = sign_v4(SigV4Input {
+        method: "PUT"
+        host
+        path: req_path
+        content_type: mime.clone()
+        payload_hash: payload_hash.clone()
+        public_read: cfg.public_read
+        r#region: if cfg.r#region.is_empty() { "auto" } else { cfg.r#region.clone() }
+        access_key_id: access_key_id.clone()
+        secret_access_key: secret_access_key.clone()
+        amz_date: amz_date.clone()
+    })
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-sS")
+    cmd.args.push("--max-time")
+    cmd.args.push("60")
+    cmd.args.push("-X")
+    cmd.args.push("PUT")
+    cmd.args.push("-w")
+    cmd.args.push("\n%{http_code}")
+    cmd.args.push("-H")
+    cmd.args.push("Content-Type: $mime")
+    cmd.args.push("-H")
+    cmd.args.push("x-amz-content-sha256: $payload_hash")
+    cmd.args.push("-H")
+    cmd.args.push("x-amz-date: ${sig.amz_date}")
+    if cfg.public_read {
+        cmd.args.push("-H")
+        cmd.args.push("x-amz-acl: public-read")
+    }
+    cmd.args.push("-H")
+    cmd.args.push("Authorization: ${sig.authorization}")
+    cmd.args.push("--data-binary")
+    cmd.args.push("@$file_path")
+    cmd.args.push(full_url)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .Io { message: "S3 curl failed to launch" }
+        std.sys.Nonzero { .. } => fail .Io { message: "S3 curl exited with non-zero status" }
+    }
+    let (body, status) = split_curl_status(out.stdout)
+    if status < 200 || status >= 300 {
+        fail .HttpFailed { status, body }
+    }
+    let pub_base = if cfg.public_url_base.is_empty() {
+        "$endpoint/${cfg.bucket}"
+    } else {
+        strip_trailing_slash(cfg.public_url_base)
+    }
+    "$pub_base/$encoded_key"
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn split_curl_status(raw: str) -> (str, u64) {
+    let trimmed = raw.trim()
+    let lines = trimmed.lines()
+    if lines.is_empty() { return ("", 0) }
+    let last = lines[lines.len() - 1].trim()
+    let code = std.num.parse_u64(last) catch { _ => 0 }
+    if lines.len() == 1 { return ("", code) }
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..(lines.len() - 1) {
+        if i > 0 { b.push_byte('\n') }
+        b.push_str(lines[i])
+    }
+    (b.to_str() ?? "", code)
+}

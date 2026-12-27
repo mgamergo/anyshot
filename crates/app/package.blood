@@ -1,0 +1,14 @@
+Package {
+    name: "anyshot"
+    version: "1.0.0"
+    entry: "anyshot.main"
+    deps: [
+        Dep { name: "anyshot.core" }
+        Dep { name: "anyshot.engine", allow_ffi: true }
+        Dep { name: "anyshot.storage", allow_ffi: true }
+        Dep { name: "anyshot.platform", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

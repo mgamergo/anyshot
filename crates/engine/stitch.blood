@@ -1,0 +1,478 @@
+/// Scroll-capture stitching: 48-bucket row luma profiles, sticky header/footer
+/// detection, shift search, pointer-mask exclusion, and dirty-region repair.
+namespace anyshot.engine
+
+pub struct RgbaFrame {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+}
+
+pub fn RgbaFrame.new(width: u64, height: u64) -> RgbaFrame {
+    let n = width * height * 4
+    RgbaFrame { width, height, data: Vec.filled<u8>(n, 0) }
+}
+
+pub fn RgbaFrame.clone_frame(f: RgbaFrame) -> RgbaFrame {
+    let b = std.bytes.Bytes.with_capacity(f.data.len())
+    b.push_bytes(f.data.view_of())
+    RgbaFrame { width: f.width, height: f.height, data: std.bytes.Bytes.into_vec(move b) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PixelArea {
+    pub top: i64
+    pub bottom: i64
+    pub left: i64
+    pub right: i64
+}
+
+priv const BUCKETS: u64 = 48
+priv const ROW_TOLERANCE: f64 = 2.5
+priv const BUCKET_TOLERANCE: u64 = 12
+priv const MIN_OVERLAP: i64 = 24
+priv const MIN_MATCH: f64 = 0.85
+priv const MIN_CHECKED: u64 = 4
+priv const SAMPLES: u64 = 64
+priv const FINALISTS: u64 = 4
+
+/// Computes pointer bounding boxes around recent cursor hot spots in frame pixels.
+pub fn pointer_areas(spots: [anyshot.core.Point], scale: f64, width: u64, height: u64) -> Vec<PixelArea> {
+    let out: Vec<PixelArea> = []
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    for i in 0..spots.len() {
+        let s = spots[i]
+        let top = std.num.max((s.y - 12.0 * scale).floor().to_i64(), 0)
+        let bottom = std.num.min((s.y + 44.0 * scale).ceil().to_i64(), hi)
+        let left = std.num.max((s.x - 12.0 * scale).floor().to_i64(), 0)
+        let right = std.num.min((s.x + 36.0 * scale).ceil().to_i64(), wi)
+        if top < bottom && left < right {
+            out.push(PixelArea { top, bottom, left, right })
+        }
+    }
+    out
+}
+
+pub struct FrameProfile {
+    pub rows: Vec<u8>
+    pub hidden: Vec<u8>
+    pub has_hidden: bool
+}
+
+/// Computes per-row luma averaged into 48 column buckets (`height * 48` bytes).
+pub fn compute_row_profiles(frame: RgbaFrame) -> Vec<u8> {
+    let w = frame.width
+    let h = frame.height
+    let out = Vec.filled<u8>(h * BUCKETS, 0)
+    if w == 0 || h == 0 { return out }
+    let sums = Vec.filled<u64>(BUCKETS, 0)
+    let counts = Vec.filled<u64>(BUCKETS, 0)
+    let row_bytes = w * 4
+    for y in 0..h {
+        for b in 0..BUCKETS {
+            sums[b] = 0
+            counts[b] = 0
+        }
+        let base = y * row_bytes
+        for x in 0..w {
+            let i = base + x * 4
+            let b_raw = (x * BUCKETS) / w
+            let b = if b_raw >= BUCKETS { BUCKETS - 1 } else { b_raw }
+            // Integer luma approximation: (77*R + 150*G + 29*B + 128) >> 8
+            let luma = (77 * frame.data[i].to_u64() + 150 * frame.data[i + 1].to_u64() + 29 * frame.data[i + 2].to_u64() + 128) >> 8
+            sums[b] += luma
+            counts[b] += 1
+        }
+        let ob = y * BUCKETS
+        for b in 0..BUCKETS {
+            let c = if counts[b] == 0 { 1 } else { counts[b] }
+            out[ob + b] = ((sums[b] + c / 2) / c).to_u8()
+        }
+    }
+    out
+}
+
+pub fn profile_of(frame: RgbaFrame, pointer: [PixelArea]) -> FrameProfile {
+    let rows = compute_row_profiles(frame)
+    let h = frame.height
+    let w = frame.width
+    if pointer.is_empty() || w == 0 || h == 0 {
+        return FrameProfile { rows, hidden: [], has_hidden: false }
+    }
+    let hidden = Vec.filled<u8>(h * BUCKETS, 0)
+    let any_hidden = false
+    for idx in 0..pointer.len() {
+        let a = pointer[idx]
+        let top = std.num.min(std.num.max(a.top, 0), h.to_i64()).to_u64()
+        let bottom = std.num.min(std.num.max(a.bottom, 0), h.to_i64()).to_u64()
+        let left = std.num.min(std.num.max(a.left, 0), w.to_i64()).to_u64()
+        let right = std.num.min(std.num.max(a.right, 0), w.to_i64()).to_u64()
+        if top >= bottom || left >= right { continue }
+        any_hidden = true
+        let b0_raw = (left * BUCKETS) / w
+        let b1_raw = ((right - 1) * BUCKETS) / w
+        let b0 = if b0_raw >= BUCKETS { BUCKETS - 1 } else { b0_raw }
+        let b1 = if b1_raw >= BUCKETS { BUCKETS - 1 } else { b1_raw }
+        for y in top..bottom {
+            let row_off = y * BUCKETS
+            for b in b0..=b1 {
+                hidden[row_off + b] = 1
+            }
+        }
+    }
+    FrameProfile { rows, hidden, has_hidden: any_hidden }
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+@derive(Copy)
+priv struct RowCmp {
+    mean: f64
+    worst: u64
+}
+
+priv fn compare_rows(a: FrameProfile, ai: u64, b: FrameProfile, bi: u64) -> Option<RowCmp> {
+    let total: u64 = 0
+    let worst: u64 = 0
+    let compared: u64 = 0
+    let ra = ai * BUCKETS
+    let rb = bi * BUCKETS
+    for k in 0..BUCKETS {
+        if (a.has_hidden && a.hidden[ra + k] == 1) || (b.has_hidden && b.hidden[rb + k] == 1) {
+            continue
+        }
+        let d = abs_diff_u8(a.rows[ra + k], b.rows[rb + k])
+        total += d
+        if d > worst { worst = d }
+        compared += 1
+    }
+    if compared < BUCKETS / 2 { return .None }
+    .Some(RowCmp { mean: total.to_f64() / compared.to_f64(), worst })
+}
+
+priv fn rows_match(a: FrameProfile, ai: u64, b: FrameProfile, bi: u64) -> bool {
+    match compare_rows(a, ai, b, bi) {
+        .Some(c) => c.worst <= BUCKET_TOLERANCE && c.mean <= ROW_TOLERANCE
+        .None => false
+    }
+}
+
+priv fn is_distinctive(p: FrameProfile, i: u64) -> bool {
+    let min_v: u8 = 255
+    let max_v: u8 = 0
+    let seen: u64 = 0
+    let base = i * BUCKETS
+    for k in 0..BUCKETS {
+        if p.has_hidden && p.hidden[base + k] == 1 { continue }
+        let v = p.rows[base + k]
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+        seen += 1
+    }
+    seen >= BUCKETS / 2 && (max_v - min_v) > 8
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShiftResult {
+    pub shift: i64
+    pub fixed_top: u64
+    pub fixed_bottom: u64
+}
+
+@derive(Copy)
+priv struct RankedShift {
+    d: i64
+    mean: f64
+}
+
+@derive(Copy)
+priv struct ScoreRes {
+    checked: u64
+    ratio: f64
+    mean: f64
+}
+
+priv fn score_shift(prev: FrameProfile, next: FrameProfile, start: i64, end: i64, d: i64) -> ScoreRes {
+    let checked: u64 = 0
+    let matched: u64 = 0
+    let total: f64 = 0.0
+    let lo = std.num.max(start, start - d)
+    let hi = std.num.min(end, end - d)
+    let i = lo
+    while i < hi {
+        let iu = i.to_u64()
+        if is_distinctive(next, iu) {
+            if compare_rows(next, iu, prev, (i + d).to_u64()) is .Some(c) {
+                checked += 1
+                total += c.mean
+                if c.worst <= BUCKET_TOLERANCE && c.mean <= ROW_TOLERANCE {
+                    matched += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if checked == 0 {
+        return ScoreRes { checked: 0, ratio: 0.0, mean: 1e9 }
+    }
+    ScoreRes {
+        checked
+        ratio: matched.to_f64() / checked.to_f64()
+        mean: total / checked.to_f64()
+    }
+}
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn search_shift(prev: FrameProfile, next: FrameProfile, start: i64, end: i64) -> Option<i64> {
+    let band = end - start
+    if band < MIN_OVERLAP * 2 { return .None }
+    let rows: Vec<i64> = []
+    let ri = start
+    while ri < end {
+        if is_distinctive(next, ri.to_u64()) { rows.push(ri) }
+        ri += 1
+    }
+    if rows.len() < MIN_CHECKED { return .None }
+    let step = std.num.max(rows.len() / SAMPLES, 1)
+    let sample: Vec<i64> = []
+    let idx: u64 = 0
+    while idx < rows.len() {
+        sample.push(rows[idx])
+        idx += step
+    }
+    let limit = band - MIN_OVERLAP
+    let min_n = if MIN_CHECKED < sample.len() { MIN_CHECKED } else { sample.len() }
+    let ranked: Vec<RankedShift> = []
+    let d = -limit
+    while d <= limit {
+        let total: f64 = 0.0
+        let n: u64 = 0
+        for s_idx in 0..sample.len() {
+            let i = sample[s_idx]
+            let j = i + d
+            if j < start || j >= end { continue }
+            if compare_rows(next, i.to_u64(), prev, j.to_u64()) is .Some(c) {
+                total += c.mean.min(32.0)
+                n += 1
+            }
+        }
+        if n >= min_n {
+            ranked.push(RankedShift { d, mean: total / n.to_f64() })
+        }
+        d += 1
+    }
+    if ranked.is_empty() { return .None }
+    ranked.sort_by { a, b =>
+        if a.mean < b.mean { return .Less }
+        if a.mean > b.mean { return .Greater }
+        let aa = abs_i64(a.d)
+        let ab = abs_i64(b.d)
+        if aa < ab { .Less } else if aa > ab { .Greater } else { .Equal }
+    }
+    let best_d: Option<i64> = .None
+    let best_mean: f64 = 1e9
+    let lim = if ranked.len() < FINALISTS { ranked.len() } else { FINALISTS }
+    for fi in 0..lim {
+        let cand = ranked[fi].d
+        let s = score_shift(prev, next, start, end, cand)
+        if s.checked < MIN_CHECKED || s.ratio < MIN_MATCH { continue }
+        let better = match best_d {
+            .None => true
+            .Some(bd) => s.mean < best_mean || (s.mean == best_mean && abs_i64(cand) < abs_i64(bd))
+        }
+        if better {
+            best_d = .Some(cand)
+            best_mean = s.mean
+        }
+    }
+    best_d
+}
+
+/// Finds how far the content scrolled between `prev` and `next`.
+pub fn find_shift(prev: FrameProfile, next: FrameProfile, height: u64) -> Option<ShiftResult> {
+    let top: u64 = 0
+    while top < height && rows_match(prev, top, next, top) { top += 1 }
+    if top == height {
+        return .Some(ShiftResult { shift: 0, fixed_top: 0, fixed_bottom: 0 })
+    }
+    let bottom: u64 = 0
+    while bottom < height - top && rows_match(prev, height - 1 - bottom, next, height - 1 - bottom) {
+        bottom += 1
+    }
+    if search_shift(prev, next, top.to_i64(), (height - bottom).to_i64()) is .Some(s) {
+        return .Some(ShiftResult { shift: s, fixed_top: top, fixed_bottom: bottom })
+    }
+    if search_shift(prev, next, 0, height.to_i64()) is .Some(s2) {
+        return .Some(ShiftResult { shift: s2, fixed_top: 0, fixed_bottom: 0 })
+    }
+    .None
+}
+
+/// Accumulates scrolled RGBA frames into one tall stitched image.
+pub struct Stitcher {
+    pub width: u64
+    pub frame_height: u64
+    pub max_height: u64
+    /// Columns on the right that matching ignores: a scrollbar moves against the page.
+    pub scrollbar: u64 = 0
+    out: Vec<u8> = []
+    rows: u64 = 0
+    last_frame: Option<RgbaFrame> = .None
+    last_profile: Option<FrameProfile> = .None
+    offset: i64 = 0
+    footer: u64 = 0
+    dirty: Vec<PixelArea> = []
+}
+
+pub fn Stitcher.new(width: u64, frame_height: u64, max_height: u64) -> Stitcher {
+    Stitcher { width, frame_height, max_height }
+}
+
+pub fn Stitcher.height(s: Stitcher) -> u64 { s.rows + s.footer }
+pub fn Stitcher.is_full(s: Stitcher) -> bool { s.height() >= s.max_height }
+pub fn Stitcher.dirty_count(s: Stitcher) -> u64 { s.dirty.len() }
+
+priv fn append_rows(mut s: Stitcher, frame: RgbaFrame, from: u64, count: u64) {
+    if count == 0 { return }
+    let row_bytes = s.width * 4
+    let start_byte = from * row_bytes
+    let byte_count = count * row_bytes
+    for i in 0..byte_count {
+        s.out.push(frame.data[start_byte + i])
+    }
+    s.rows += count
+}
+
+priv fn mark_dirty(mut s: Stitcher, pointer: [PixelArea], from: u64, to: u64) {
+    let fi = from.to_i64()
+    let ti = to.to_i64()
+    let wi = s.width.to_i64()
+    for i in 0..pointer.len() {
+        let a = pointer[i]
+        let top = std.num.max(a.top, fi)
+        let bottom = std.num.min(a.bottom, ti)
+        let left = std.num.max(a.left, 0)
+        let right = std.num.min(a.right, wi)
+        if top < bottom && left < right {
+            s.dirty.push(PixelArea {
+                top: top + s.offset
+                bottom: bottom + s.offset
+                left
+                right
+            })
+        }
+    }
+}
+
+priv fn repair_dirty(mut s: Stitcher, frame: RgbaFrame, pointer: [PixelArea], content_top: i64, content_end: i64) {
+    if s.dirty.is_empty() { return }
+    let row_bytes = s.width * 4
+    let next_dirty: Vec<PixelArea> = []
+    for di in 0..s.dirty.len() {
+        let area = s.dirty[di]
+        let run_active = false
+        let run_top: i64 = 0
+        let run_bottom: i64 = 0
+        let row = area.top
+        while row < area.bottom {
+            let y = row - s.offset
+            let blocked = false
+            for pi in 0..pointer.len() {
+                let p = pointer[pi]
+                if area.left < p.right && area.right > p.left && y >= p.top && y < p.bottom {
+                    blocked = true
+                    break
+                }
+            }
+            let visible = y >= content_top && y < content_end && !blocked
+            if visible && row >= 0 && row.to_u64() < s.rows {
+                let src_base = y.to_u64() * row_bytes + area.left.to_u64() * 4
+                let dst_base = row.to_u64() * row_bytes + area.left.to_u64() * 4
+                let span = (area.right - area.left).to_u64() * 4
+                for bi in 0..span {
+                    s.out[dst_base + bi] = frame.data[src_base + bi]
+                }
+                if run_active {
+                    next_dirty.push(PixelArea { top: run_top, bottom: run_bottom, left: area.left, right: area.right })
+                    run_active = false
+                }
+            } else if run_active {
+                run_bottom = row + 1
+            } else {
+                run_active = true
+                run_top = row
+                run_bottom = row + 1
+            }
+            row += 1
+        }
+        if run_active {
+            next_dirty.push(PixelArea { top: run_top, bottom: run_bottom, left: area.left, right: area.right })
+        }
+    }
+    s.dirty = next_dirty
+}
+
+/// Pushes a frame into the stitcher; returns rows added or `.None` on lost overlap.
+pub fn Stitcher.push(mut s: Stitcher, frame: RgbaFrame, pointer: [PixelArea]) -> Option<u64> {
+    if frame.width != s.width || frame.height != s.frame_height { return .None }
+    let ignored: Vec<PixelArea> = []
+    for i in 0..pointer.len() { ignored.push(pointer[i]) }
+    if s.scrollbar > 0 && s.scrollbar < s.width {
+        ignored.push(PixelArea { top: 0, bottom: frame.height.to_i64(), left: (s.width - s.scrollbar).to_i64(), right: s.width.to_i64() })
+    }
+    let prof = profile_of(frame, ignored.view_of())
+    if s.last_profile is .None {
+        let take = if frame.height < s.max_height { frame.height } else { s.max_height }
+        append_rows(mut s, frame, 0, take)
+        mark_dirty(mut s, pointer, 0, take)
+        s.last_frame = .Some(frame.clone_frame())
+        s.last_profile = .Some(move prof)
+        return .Some(take)
+    }
+    let found_opt: Option<ShiftResult> = match s.last_profile {
+        .Some(prev) => find_shift(prev, prof, frame.height)
+        .None => .None
+    }
+    let .Some(found) = found_opt else {
+        return if s.is_full() { .Some(0) } else { .None }
+    }
+    if found.shift > 0 && s.footer == 0 && found.fixed_bottom > 0 {
+        let keep = if s.rows > found.fixed_bottom { s.rows - found.fixed_bottom } else { 0 }
+        s.out.truncate(keep * s.width * 4)
+        s.rows = keep
+        s.footer = found.fixed_bottom
+    }
+    let end = frame.height - s.footer
+    s.offset += found.shift
+    let from_i = s.rows.to_i64() - s.offset
+    let from: u64 = if from_i > 0 { from_i.to_u64() } else { 0 }
+    let avail = if end > from { end - from } else { 0 }
+    let room = if s.max_height > s.height() { s.max_height - s.height() } else { 0 }
+    let take = if avail < room { avail } else { room }
+    append_rows(mut s, frame, from, take)
+    mark_dirty(mut s, pointer, from, from + take)
+    repair_dirty(mut s, frame, pointer, found.fixed_top.to_i64(), end.to_i64())
+    s.last_frame = .Some(frame.clone_frame())
+    s.last_profile = .Some(move prof)
+    .Some(take)
+}
+
+/// Materializes the stitched RGBA image including any sticky footer from the last frame.
+pub fn Stitcher.result(s: Stitcher) -> RgbaFrame {
+    let total_h = s.height()
+    let row_bytes = s.width * 4
+    let out = std.bytes.Bytes.with_capacity(total_h * row_bytes)
+    out.push_bytes(s.out.view_of()[0..(s.rows * row_bytes)])
+    if s.footer > 0 {
+        if s.last_frame is .Some(lf) {
+            let start = (lf.height - s.footer) * row_bytes
+            let end = lf.height * row_bytes
+            out.push_bytes(lf.data.view_of()[start..end])
+        }
+    }
+    RgbaFrame { width: s.width, height: total_h, data: std.bytes.Bytes.into_vec(move out) }
+}

@@ -1,0 +1,809 @@
+/// Full 8-tab Settings UI matching the original Electron Anyshot settings window:
+/// General, Capture, Output, Shortcuts, Tools, Recording, Uploads, and About.
+namespace anyshot
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsBool {
+    LaunchAtLogin
+    CheckForUpdates
+    InstantPreview
+    OpenEditorAfterQuick
+    AutoBeautifyEnabled
+    AutoBeautifyArea
+    AutoBeautifyLast
+    AutoBeautifyScreen
+    AutoBeautifyScroll
+    InstantCapture
+    DoubleClickToCopy
+    DimOutside
+    HideInstructions
+    RememberLastTool
+    ShowThumbnail
+    CopyPathAfterSave
+    TextBold
+    TextItalic
+    TextUnderline
+    TextOutline
+    RecordingSystemAudio
+    RecordingMicrophone
+    RecordingShowControls
+    UploadsConfirmBefore
+    UploadsAllowWeakSecrets
+    S3PublicRead
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsNum {
+    AutoBeautifyPadding
+    AutoBeautifyRadius
+    AutoBeautifyShadow
+    CaptureDelay
+    ThumbnailDismiss
+    ImageQuality
+    HistorySize
+    ToolStrokeWidth
+    ToolTextSize
+    ToolSpotlightDim
+    ToolMagnifyZoom
+    ScrollMaxHeight
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsStr {
+    OutputSaveDir
+    OutputFilenameTemplate
+    RecordingSaveDir
+    RecordingFilenameTemplate
+    HttpUrl
+    HttpFileField
+    HttpResponseUrlPath
+    S3Endpoint
+    S3Region
+    S3Bucket
+    S3PublicUrlBase
+    S3PathPrefix
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsChoice {
+    ThemeSystem
+    ThemeDark
+    ThemeLight
+    QuickCopy
+    QuickSave
+    QuickCopySave
+    QuickSaveCopyPath
+    QuickNone
+    BeautifyPreset(u64)
+    CornerBottomRight
+    CornerBottomLeft
+    CornerTopRight
+    CornerTopLeft
+    StackStack
+    StackReplace
+    PinOriginal
+    PinCenter
+    OcrWindowCopy
+    OcrWindow
+    OcrCopy
+    SaveDefaultFolder
+    SaveAsk
+    FormatPng
+    FormatJpeg
+    FormatWebp
+    FontSans
+    FontSerif
+    FontMono
+    FontHand
+    RecFps15
+    RecFps24
+    RecFps30
+    RecFps60
+    RecQualityCompact
+    RecQualityStandard
+    RecQualityHigh
+    RecQualityUltra
+    RecWhenReveal
+    RecWhenOpen
+    RecWhenCopyPath
+    UploadNone
+    UploadHttp
+    UploadS3
+}
+
+/// Every dropdown in the app.
+@derive(Copy, Eq, Hash, Show)
+pub enum SelectId {
+    QuickAction
+    PreviewCorner
+    PreviewStacking
+    PinPlacement
+    OcrAction
+    SaveAction
+    ImageFormat
+    TextFont
+    RecordingFps
+    RecordingQuality
+    RecordingWhenDone
+    UploadProvider
+    GradType
+    GradPattern
+    GradBlend
+}
+
+/// One menu entry: its text and the message it sends.
+pub struct SelectOption {
+    pub label: str
+    msg: Msg
+}
+
+pub fn option_msg(o: SelectOption) -> Msg { o.msg.clone() }
+
+priv fn opt(label: str, c: SettingsChoice) -> SelectOption { SelectOption { label: label.clone(), msg: .SetChoice(c) } }
+
+pub fn select_options(id: SelectId) -> Vec<SelectOption> {
+    match id {
+        .QuickAction => [opt("Copy", .QuickCopy), opt("Save", .QuickSave), opt("Save and copy", .QuickCopySave), opt("Save and copy path", .QuickSaveCopyPath), opt("Do nothing", .QuickNone)]
+        .PreviewCorner => [opt("Bottom right", .CornerBottomRight), opt("Bottom left", .CornerBottomLeft), opt("Top right", .CornerTopRight), opt("Top left", .CornerTopLeft)]
+        .PreviewStacking => [opt("Stack them", .StackStack), opt("Replace the last one", .StackReplace)]
+        .PinPlacement => [opt("Where it was captured", .PinOriginal), opt("Centre of the screen", .PinCenter)]
+        .OcrAction => [opt("Show and copy", .OcrWindowCopy), opt("Show in a window", .OcrWindow), opt("Copy only", .OcrCopy)]
+        .SaveAction => [opt("Save to the default folder", .SaveDefaultFolder), opt("Ask every time", .SaveAsk)]
+        .ImageFormat => [opt("PNG", .FormatPng), opt("JPEG", .FormatJpeg), opt("WebP", .FormatWebp)]
+        .TextFont => [opt("Sans", .FontSans), opt("Serif", .FontSerif), opt("Mono", .FontMono), opt("Hand", .FontHand)]
+        .RecordingFps => [opt("15 fps", .RecFps15), opt("24 fps", .RecFps24), opt("30 fps", .RecFps30), opt("60 fps", .RecFps60)]
+        .RecordingQuality => [opt("Compact", .RecQualityCompact), opt("Standard", .RecQualityStandard), opt("High", .RecQualityHigh), opt("Ultra", .RecQualityUltra)]
+        .RecordingWhenDone => [opt("Show in folder", .RecWhenReveal), opt("Open the video", .RecWhenOpen), opt("Copy the path", .RecWhenCopyPath)]
+        .UploadProvider => [opt("None", .UploadNone), opt("HTTP endpoint", .UploadHttp), opt("S3, R2 or MinIO", .UploadS3)]
+        .GradType => [
+            SelectOption { label: "Linear", msg: .SetGradType(.Linear) }
+            SelectOption { label: "Radial", msg: .SetGradType(.Radial) }
+            SelectOption { label: "Conic", msg: .SetGradType(.Conic) }
+            SelectOption { label: "Mesh", msg: .SetGradType(.Mesh) }
+        ]
+        .GradPattern => [
+            SelectOption { label: "None", msg: .SetGradPattern(.None) }
+            SelectOption { label: "Dots", msg: .SetGradPattern(.Dots) }
+            SelectOption { label: "Grid", msg: .SetGradPattern(.Grid) }
+            SelectOption { label: "Stripes", msg: .SetGradPattern(.Stripes) }
+            SelectOption { label: "Waves", msg: .SetGradPattern(.Waves) }
+            SelectOption { label: "Diamonds", msg: .SetGradPattern(.Diamonds) }
+        ]
+        .GradBlend => [
+            SelectOption { label: "Normal", msg: .SetGradBlend(.Normal) }
+            SelectOption { label: "Soft light", msg: .SetGradBlend(.SoftLight) }
+            SelectOption { label: "Overlay", msg: .SetGradBlend(.Overlay) }
+            SelectOption { label: "Multiply", msg: .SetGradBlend(.Multiply) }
+            SelectOption { label: "Screen", msg: .SetGradBlend(.Screen) }
+        ]
+    }
+}
+
+priv fn pos_of(cur: str, all: [str]) -> u64 {
+    for i in 0..all.len() {
+        if all[i] == cur { return i }
+    }
+    0
+}
+
+/// Index of the option of `id` that is in effect.
+pub fn select_index(s: AppState, id: SelectId) -> u64 {
+    let c = s.settings
+    match id {
+        .QuickAction => pos_of(c.capture.quick_action, ["copy", "save", "copy+save", "save+copyPath", "none"])
+        .PreviewCorner => pos_of(c.capture.thumbnail_corner, ["bottom-right", "bottom-left", "top-right", "top-left"])
+        .PreviewStacking => pos_of(c.capture.thumbnail_stacking, ["stack", "replace"])
+        .PinPlacement => pos_of(c.capture.pin_placement, ["original", "center"])
+        .OcrAction => pos_of(c.capture.ocr_action, ["window+copy", "window", "copy"])
+        .SaveAction => pos_of(c.output.save_action, ["default-folder", "ask"])
+        .ImageFormat => pos_of(c.output.image_format, ["png", "jpeg", "webp"])
+        .TextFont => pos_of(c.tools.text_font, ["sans", "serif", "mono", "hand"])
+        .RecordingFps => pos_of("${c.recording.fps}", ["15", "24", "30", "60"])
+        .RecordingQuality => pos_of(c.recording.quality, ["compact", "standard", "high", "ultra"])
+        .RecordingWhenDone => pos_of(c.recording.when_done, ["reveal", "open", "copyPath"])
+        .UploadProvider => pos_of(c.uploads.provider, ["none", "http", "s3"])
+        .GradType => match s.custom_grad.kind {
+            .Linear => 0
+            .Radial => 1
+            .Conic => 2
+            .Mesh => 3
+        }
+        .GradPattern => match s.custom_grad.pattern.kind {
+            .None => 0
+            .Dots => 1
+            .Grid => 2
+            .Stripes => 3
+            .Waves => 4
+            .Diamonds => 5
+        }
+        .GradBlend => match s.custom_grad.pattern.blend {
+            .Normal => 0
+            .SoftLight => 1
+            .Overlay => 2
+            .Multiply => 3
+            .Screen => 4
+        }
+    }
+}
+
+pub fn select_box(s: AppState, mut v: ui.View<Msg>, key: str, label: str, id: SelectId, width: f32, lk: Look) {
+    let opts = select_options(id)
+    let cur = select_index(s, id)
+    select_trigger(mut v, key, label, opts[cur].label, width, lk, { r =>
+        .OpenFloat(.Menu(id), Anchor { x: r.x, y: r.y, w: r.w, h: r.h })
+    }, .PickOption(id, (cur + 1) % opts.len()))
+}
+
+/// Draws the open dropdown menu, if any, above the rest of the window.
+pub fn draw_select_menu(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let .Menu(id) = s.float else { return }
+    let opts = select_options(id)
+    let cur = select_index(s, id)
+    let vp = v.vp()
+    let at = s.float_at
+    let w = at.w.max(120.0)
+    let h = opts.len().to_f32() * 30.0 + 8.0
+    let (x, y) = popover_origin(ui.Rect { x: at.x, y: at.y, w: at.w, h: at.h }, w, h, vp.w, vp.h)
+    popover_backdrop(mut v, "menu_back", .CloseFloat)
+    let wrap = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.col("menu_wrap", ui.Box { w: .Hug, h: .Hug, style: wrap }) { mut v =>
+        let panel = v.style(ui.Style {
+            overlay: true
+            bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.field_border), radius: 9.0, pad: ui.Insets.all(4.0)
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35
+        })
+        v.col("menu", ui.Box { w: .Fixed { pt: w }, h: .Hug, style: panel }) { mut v =>
+            for i in 0..opts.len() {
+                let on = i == cur
+                v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } }) { mut v =>
+                    let st = v.style(ui.Style {
+                        font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 6.0
+                        bg: .Some(ui.Color.clear()), hover_bg: .Some(lk.hover), pressed_bg: .Some(lk.press)
+                    })
+                    v.button_box("action", opts[i].label, .Fill, .Fill, st, .PickOption(id, i))
+                    let pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+                    v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, style: pad }) { mut v =>
+                        v.decorative()
+                        let ts = text_style(mut v, 13.0, if on { FACE_TEXT_MEDIUM } else { FACE_TEXT }, lk.fg)
+                        v.text("t", opts[i].label, ts)
+                        v.space()
+                        if on { v.canvas("ic", ui.Size { w: 13.0, h: 13.0 }) { mut c, _ => paint_icon(mut c, .Check, 13.0, lk.accent) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `(lowest, highest, step)` of a numeric setting.
+pub fn num_range(which: SettingsNum) -> (i64, i64, i64) {
+    match which {
+        .AutoBeautifyPadding => (16, 96, 1)
+        .AutoBeautifyRadius => (0, 30, 1)
+        .AutoBeautifyShadow => (0, 100, 1)
+        .CaptureDelay => (0, 30, 1)
+        .ThumbnailDismiss => (0, 60, 1)
+        .ImageQuality => (10, 100, 1)
+        .HistorySize => (0, 1000, 10)
+        .ToolStrokeWidth => (1, 30, 1)
+        .ToolTextSize => (8, 200, 1)
+        .ToolSpotlightDim => (10, 95, 1)
+        .ToolMagnifyZoom => (11, 60, 1)
+        .ScrollMaxHeight => (1000, 100_000, 1000)
+    }
+}
+
+/// One settings line: label and hint on the left, control on the right, hairline below.
+priv fn line(mut v: ui.View<Msg>, key: str, label: str, hint: str, lk: Look, control: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 10.0) })
+        v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, style: pad }) { mut v =>
+            v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                let ls = text_style(mut v, 13.0, FACE_TEXT, lk.fg)
+                v.text_box("t", label, .Fill, .Hug, ls)
+                if !hint.is_empty() {
+                    let hs = text_style(mut v, 12.0, FACE_TEXT, lk.muted)
+                    v.text_box("h", hint, .Fill, .Hug, hs)
+                }
+            }
+            control(mut v)
+        }
+        hairline(mut v, "hl", lk)
+    }
+}
+
+priv fn line_check(mut v: ui.View<Msg>, key: str, label: str, hint: str, on: bool, which: SettingsBool, lk: Look) {
+    line(mut v, key, label, hint, lk) { mut v => check_box(mut v, "sw", label, on, lk, .SetBool(which)) }
+}
+
+priv fn line_select(s: AppState, mut v: ui.View<Msg>, key: str, label: str, hint: str, id: SelectId, lk: Look) {
+    line(mut v, key, label, hint, lk) { mut v => select_box(s, mut v, "sel", label, id, 220.0, lk) }
+}
+
+priv fn line_field(mut v: ui.View<Msg>, key: str, label: str, hint: str, value: str, which: SettingsStr, lk: Look) {
+    line(mut v, key, label, hint, lk) { mut v =>
+        let st = field_style(mut v, lk, value.is_empty())
+        v.field("fld", if value.is_empty() { "Default" } else { label }, value, ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 32.0 }, font: .Some(ui.Font.sized(13.0, FACE_TEXT)), style: st }, { move txt => .SetStr(which, move txt) })
+    }
+}
+
+/// Number with − and + buttons, for settings without a natural slider range.
+priv fn line_number(mut v: ui.View<Msg>, key: str, label: str, hint: str, shown: str, value: u64, which: SettingsNum, lk: Look) {
+    let (lo, hi, step) = num_range(which)
+    let cur = value.to_i64()
+    line(mut v, key, label, hint, lk) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lk.field), border_w: 1.0, border: .Some(lk.field_border), radius: 8.0, pad: ui.Insets.all(2.0) })
+        v.row("num", ui.Box { w: .Fixed { pt: 132.0 }, h: .Hug, align: .Center, style: st }) { mut v =>
+            small_icon_btn(mut v, "dec", "Less", .Minus, lk, .SetNum(which, std.num.max(cur - step, lo), true))
+            let ts = v.style(ui.Style { font: ui.Font { size_pt: 13.0, face: FACE_TEXT, tabular_digits: true }, color: .Some(lk.fg), text_align: .Some(.Center) })
+            v.text_box("val", shown, .Fill, .Hug, ts)
+            small_icon_btn(mut v, "inc", "More", .Plus, lk, .SetNum(which, std.num.min(cur + step, hi), true))
+        }
+    }
+}
+
+priv fn num_slider(mut v: ui.View<Msg>, key: str, label: str, shown: str, value: u64, which: SettingsNum, label_w: f32, width: f32, lk: Look) {
+    let (lo, hi, step) = num_range(which)
+    slider_row(mut v, key, label, shown, value.to_i64(), lo, hi, step, label_w, width, lk, { x, done => .SetNum(which, x, done) })
+}
+
+priv fn line_slider(mut v: ui.View<Msg>, key: str, label: str, hint: str, shown: str, value: u64, which: SettingsNum, lk: Look) {
+    line(mut v, key, label, hint, lk) { mut v => num_slider(mut v, "s", "", shown, value, which, 0.0, 170.0, lk) }
+}
+
+/// The key press a shortcut box received, or `.None` for input it leaves to the window.
+priv fn hotkey_press_of(kind: ui.InputKind, mods: ui.Mods) -> Option<HotkeyPress> {
+    let named: Option<str> = match kind {
+        .Blur => return .Some(.Cancel)
+        .Mods => return .Some(.Held(anyshot.core.chord_prefix(mods.cmd, mods.opt, mods.shift, mods.ctrl)))
+        // Alt with a letter arrives as text on Linux.
+        .Text { text } => if text.is_empty() { .None } else { anyshot.core.key_name_of_char(std.text.decode_char(text, 0).c) }
+        .Key { key, .. } => match key {
+            .Escape => return .Some(.Cancel)
+            .Char { ch } => anyshot.core.key_name_of_char(ch)
+            .F { n } => .Some("F$n")
+            .Tab => .Some("Tab")
+            .Enter => .Some("Enter")
+            .Backspace => .Some("Backspace")
+            .Space => .Some("Space")
+            .Insert => .Some("Insert")
+            .Delete => .Some("Delete")
+            .Home => .Some("Home")
+            .End => .Some("End")
+            .PageUp => .Some("PageUp")
+            .PageDown => .Some("PageDown")
+            .Left => .Some("Left")
+            .Right => .Some("Right")
+            .Up => .Some("Up")
+            .Down => .Some("Down")
+            .Hotkey { .. } => .None
+        }
+        _ => return .None
+    }
+    let .Some(name) = named else { return .None }
+    .Some(.Chord(anyshot.core.Chord { ctrl: mods.cmd, alt: mods.opt, shift: mods.shift, meta: mods.ctrl, key: name }))
+}
+
+/// Why the shortcut of action `ix` does nothing, or empty when it works.
+priv fn hotkey_problem(s: AppState, ix: u64) -> str {
+    let value = anyshot.core.hotkey_value(s.settings.hotkeys, ix)
+    if value.is_empty() { return "" }
+    if anyshot.core.parse_chord(value) is .None { return "Not a shortcut anyshot can use" }
+    if anyshot.core.hotkey_conflict(s.settings.hotkeys, ix) is .Some(other) {
+        return "Already used by ${anyshot.core.hotkey_label(other)}"
+    }
+    if (s.hotkeys_refused >> ix.to_u32()) & 1 == 1 { return if std.os.target() is .Windows { "Windows or another app is using this shortcut" } else { "Your Hyprland config already uses this shortcut" } }
+    ""
+}
+
+/// Shortcut box: click it, press the keys, done. Esc or clicking elsewhere keeps the old shortcut.
+priv fn line_hotkey(s: AppState, mut v: ui.View<Msg>, ix: u64, lk: Look) {
+    let label = anyshot.core.hotkey_label(ix)
+    let value = anyshot.core.hotkey_value(s.settings.hotkeys, ix)
+    let recording = s.hotkey_recording == .Some(ix)
+    let problem = if recording { s.hotkey_note.clone() } else { hotkey_problem(s, ix) }
+    let hint = if s.hotkeys_managed { "" } else { "anyshot ${anyshot.core.hotkey_flag(ix)}" }
+    let shown = if recording {
+        if s.hotkey_held.is_empty() { "Press keys…" } else { "${s.hotkey_held}…" }
+    } else if value.is_empty() {
+        "Not set"
+    } else if anyshot.core.parse_chord(value) is .Some(c) {
+        c.text()
+    } else {
+        value.clone()
+    }
+    line(mut v, "hk_$ix", label, hint, lk) { mut v =>
+        v.col("hkc", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .End }) { mut v =>
+            v.row("hkr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(12.5, FACE_TEXT_MEDIUM), text_align: .Some(.Center), radius: 7.0, border_w: 1.0, pad: ui.Insets.xy(9.0, 6.0)
+                    bg: .Some(lk.field), hover_bg: .Some(lk.hover)
+                    border: .Some(if recording { lk.accent } else if problem.is_empty() { lk.field_border } else { lk.danger })
+                    color: .Some(if recording { lk.accent } else if value.is_empty() { lk.muted } else { lk.fg })
+                })
+                v.button_box("rec", shown.replace("Super", super_key_name()), .Fixed { pt: 170.0 }, .Fixed { pt: 32.0 }, st, .RecordHotkey(ix))
+                v.on_input({ move ev =>
+                    if !recording {
+                        .Pass
+                    } else if hotkey_press_of(ev.kind, ev.mods) is .Some(press) {
+                        .Send(.HotkeyPress(move press))
+                    } else if ev.kind is .Key { .. } {
+                        .Take
+                    } else {
+                        .Pass
+                    }
+                })
+                if value.is_empty() {
+                    v.spacer("nc", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 })
+                } else {
+                    small_icon_btn(mut v, "clr", "Clear $label", .Close, lk, .ClearHotkey(ix))
+                }
+            }
+            if !problem.is_empty() {
+                let ps = text_style(mut v, 12.0, FACE_TEXT, lk.danger)
+                v.text("why", problem, ps)
+            }
+        }
+    }
+}
+
+priv fn tab_label(tab: SettingsTab) -> str {
+    match tab {
+        .General => "General"
+        .Capture => "Capture"
+        .Output => "Output"
+        .Hotkeys => "Shortcuts"
+        .Tools => "Tools"
+        .Recording => "Recording"
+        .Uploads => "Uploads"
+        .About => "About"
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, key: str, tab: SettingsTab, active: SettingsTab, lk: Look) {
+    let on = tab == active
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, FACE_TEXT_MEDIUM)
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 8.0
+        text_align: .Some(.Left)
+        bg: .Some(if on { lk.accent } else { ui.Color.clear() })
+        hover_bg: .Some(if on { lk.accent_hover } else { lk.hover })
+        color: .Some(if on { lk.on_accent } else { lk.fg })
+    })
+    v.button_box(key, tab_label(tab), .Fill, .Fixed { pt: 34.0 }, st, .SelectSettingsTab(tab))
+}
+
+pub fn tool_display_name(t: anyshot.core.ToolId) -> str {
+    match t {
+        .Select => "Select and move"
+        .Pencil => "Pencil"
+        .Line => "Line"
+        .Arrow => "Arrow"
+        .Rect => "Rectangle"
+        .Ellipse => "Ellipse"
+        .Marker => "Marker"
+        .Text => "Text"
+        .Number => "Number"
+        .Censor => "Censor"
+        .Spotlight => "Spotlight"
+        .Magnify => "Magnifier"
+        .Stamp => "Stamp"
+        .Picker => "Colour picker"
+        .Measure => "Measure"
+    }
+}
+
+priv fn theme_item(mut v: ui.View<Msg>, key: str, label: str, icon: IconId, on: bool, lk: Look, choice: SettingsChoice) {
+    let ink = if on { lk.on_accent } else { lk.muted }
+    let font = ui.Font.sized(13.0, FACE_TEXT_MEDIUM)
+    let w = v.measure_text(label, font) + 46.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 6.0
+            bg: .Some(if on { lk.accent } else { ui.Color.clear() })
+            hover_bg: .Some(if on { lk.accent_hover } else { lk.hover })
+        })
+        v.button_box("action", label, .Fill, .Fill, st, .SetChoice(choice))
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: pad }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon(mut c, icon, 16.0, ink) }
+            let ts = v.style(ui.Style { font, color: .Some(ink) })
+            v.text("t", label, ts)
+        }
+    }
+}
+
+const ACCENTS: [str; 6] = ["#14b8a6", "#007aff", "#af52de", "#ff2d55", "#ff9500", "#34c759"]
+
+priv fn page_general(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let g = s.settings.general
+    line_check(mut v, "g_login", "Launch at login", "Start Anyshot in the top bar when you sign in", g.launch_at_login, .LaunchAtLogin, lk)
+    line_check(mut v, "g_upd", "Check for updates automatically", "Looks for a new release at startup", g.check_for_updates, .CheckForUpdates, lk)
+    line(mut v, "g_theme", "Appearance", "Windows and toolbars", lk) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lk.field), border_w: 1.0, border: .Some(lk.field_border), radius: 9.0, pad: ui.Insets.all(3.0) })
+        v.row("seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st }) { mut v =>
+            theme_item(mut v, "th_sys", "System", .Monitor, g.toolbar_theme == "system", lk, .ThemeSystem)
+            theme_item(mut v, "th_drk", "Dark", .Moon, g.toolbar_theme == "dark", lk, .ThemeDark)
+            theme_item(mut v, "th_lgt", "Light", .Sun, g.toolbar_theme == "light", lk, .ThemeLight)
+        }
+    }
+    line(mut v, "g_acc", "Accent colour", "Buttons, highlights and the capture outline", lk) { mut v =>
+        v.row("sw", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..ACCENTS.len() {
+                color_swatch_btn(mut v, "ac_$i", ACCENTS[i], g.accent == ACCENTS[i], lk, .SetAccent(ACCENTS[i].clone()))
+            }
+            let gap = v.style(ui.Style { pad: ui.Insets.xy(3.0, 0.0) })
+            v.row("gap", ui.Box { w: .Hug, h: .Hug, style: gap }) { mut v => color_well(mut v, "custom", "Custom accent colour", g.accent, .Accent, lk) }
+        }
+    }
+}
+
+priv fn page_capture(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let c = s.settings.capture
+    line_select(s, mut v, "c_quick", "Enter and quick capture", "What happens when you finish a selection", .QuickAction, lk)
+    line_check(mut v, "c_inst_prev", "Edit tools on the selection", "Show the toolbar before the capture is taken", c.instant_preview, .InstantPreview, lk)
+    line_check(mut v, "c_open_ed", "Open in the editor after quick capture", "", c.open_editor_after_quick, .OpenEditorAfterQuick, lk)
+    line_check(mut v, "c_ab_on", "Automatic beautify", "Frame new screenshots with a background", c.auto_beautify_enabled, .AutoBeautifyEnabled, lk)
+    if c.auto_beautify_enabled {
+        let st = v.style(ui.Style { bg: .Some(lk.surface), radius: 10.0, pad: ui.Insets.all(14.0) })
+        v.col("c_ab_box", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: st }) { mut v =>
+            v.row("ab_modes", ui.Box { w: .Hug, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                let ml = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+                v.text_box("ab_ml", "Apply to", .Fixed { pt: 80.0 }, .Hug, ml)
+                check_row(mut v, "ab_m1", "Area", c.auto_beautify_area, lk, .SetBool(.AutoBeautifyArea))
+                check_row(mut v, "ab_m2", "Last area", c.auto_beautify_last, lk, .SetBool(.AutoBeautifyLast))
+                check_row(mut v, "ab_m3", "Screen", c.auto_beautify_screen, lk, .SetBool(.AutoBeautifyScreen))
+                check_row(mut v, "ab_m4", "Scroll", c.auto_beautify_scroll, lk, .SetBool(.AutoBeautifyScroll))
+            }
+            num_slider(mut v, "ab_pad", "Padding", "${c.auto_beautify_padding}", c.auto_beautify_padding, .AutoBeautifyPadding, 86.0, 220.0, lk)
+            num_slider(mut v, "ab_rad", "Corners", "${c.auto_beautify_radius}", c.auto_beautify_radius, .AutoBeautifyRadius, 86.0, 220.0, lk)
+            num_slider(mut v, "ab_shd", "Shadow", "${c.auto_beautify_shadow}", c.auto_beautify_shadow, .AutoBeautifyShadow, 86.0, 220.0, lk)
+            v.row("ab_bg", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let ml = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+                v.text_box("ab_bl", "Background", .Fixed { pt: 90.0 }, .Hug, ml)
+                for i in 0..8u64 {
+                    let img = if i < s.settings_preset_images.len() { s.settings_preset_images[i] } else { ui.ImageId.none() }
+                    let on = c.auto_beautify_custom.is_empty() && c.auto_beautify_preset == i
+                    background_tile(mut v, "ab_p$i", "Background ${i + 1}", img, on, lk, .SetChoice(.BeautifyPreset(i)))
+                }
+                if !c.auto_beautify_custom.is_empty() {
+                    v.text("ab_cus", "Custom gradient", ml)
+                }
+            }
+        }
+    }
+    line_check(mut v, "c_inst", "Instant capture", "Freeze the screen as soon as capture starts", c.instant_capture, .InstantCapture, lk)
+    line_check(mut v, "c_dbl", "Double-click the selection to copy", "", c.double_click_to_copy, .DoubleClickToCopy, lk)
+    line_check(mut v, "c_dim", "Dim outside the selection", "", c.dim_outside, .DimOutside, lk)
+    line_check(mut v, "c_hide", "Hide capture instructions", "", c.hide_instructions, .HideInstructions, lk)
+    line_check(mut v, "c_rem", "Remember the last tool", "", c.remember_last_tool, .RememberLastTool, lk)
+    line_number(mut v, "c_del", "Capture delay", "", "${c.delay_seconds} s", c.delay_seconds, .CaptureDelay, lk)
+    line_check(mut v, "c_thumb", "Floating preview after capture", "", c.show_thumbnail, .ShowThumbnail, lk)
+    line_number(mut v, "c_dism", "Preview closes after", "0 keeps it open until you dismiss it", "${c.thumbnail_dismiss_seconds} s", c.thumbnail_dismiss_seconds, .ThumbnailDismiss, lk)
+    line_select(s, mut v, "c_corn", "Preview corner", "", .PreviewCorner, lk)
+    line_select(s, mut v, "c_stk", "Several previews", "", .PreviewStacking, lk)
+    line_select(s, mut v, "c_pin", "Pins appear", "", .PinPlacement, lk)
+    line_select(s, mut v, "c_ocr", "Text capture", "", .OcrAction, lk)
+}
+
+priv fn page_output(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let o = s.settings.output
+    line_select(s, mut v, "o_act", "Save", "", .SaveAction, lk)
+    line_field(mut v, "o_dir", "Save folder", "Empty uses ${s.paths.default_save_dir}", o.save_dir, .OutputSaveDir, lk)
+    line_field(mut v, "o_tpl", "File name", "{date} {time} {yyyy} {MM} {dd} {HH} {mm} {ss} {unix} {random}", o.filename_template, .OutputFilenameTemplate, lk)
+    line_select(s, mut v, "o_fmt", "Image format", "", .ImageFormat, lk)
+    if o.image_format != "png" {
+        line_slider(mut v, "o_qual", "Quality", "", "${o.image_quality}%", o.image_quality, .ImageQuality, lk)
+    }
+    line_check(mut v, "o_cpath", "Copy the file path after saving", "", o.copy_path_after_save, .CopyPathAfterSave, lk)
+    line_number(mut v, "o_hist", "History size", "0 turns history off", "${o.history_size}", o.history_size, .HistorySize, lk)
+}
+
+priv fn page_hotkeys(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let note = if std.os.target() is .Windows {
+        "Click a shortcut, then press the new keys. Esc cancels. To use Print Screen on its own, first turn off \"Use the Print screen key to open screen capture\" in Windows Settings, under Accessibility, Keyboard."
+    } else if s.hotkeys_managed {
+        "Click a shortcut, then press the new keys. Esc cancels. Shortcuts work while Anyshot is running."
+    } else {
+        "Your desktop owns global shortcuts on Linux. Bind the command under each action in your desktop's settings; the keys here are a record of what you chose."
+    }
+    let ns = v.style(ui.Style { font: ui.Font.sized(12.0, FACE_TEXT), color: .Some(lk.muted), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } })
+    v.text_box("hk_note", note, .Fill, .Hug, ns)
+    for ix in 0..anyshot.core.HOTKEY_COUNT {
+        line_hotkey(s, mut v, ix, lk)
+    }
+}
+
+priv fn page_tools(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let t = s.settings.tools
+    v.row("tl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let hs = text_style(mut v, 12.0, FACE_TEXT, lk.muted)
+        v.text("tl_hint", "Tools shown in the toolbars", hs)
+        v.space()
+        text_btn(mut v, "tl_rst", "Reset to defaults", .Plain, lk, .ResetEnabledTools)
+    }
+    let all = anyshot.core.all_tool_ids()
+    let gp = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 14.0 } })
+    v.col("tl_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: gp }) { mut v =>
+        for r in 0..5u64 {
+            v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                for c in 0..3u64 {
+                    let ix = r * 3 + c
+                    if ix < all.len() {
+                        let tid = all[ix]
+                        v.row_ix(c, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            check_row(mut v, "tsw", tool_display_name(tid), t.is_tool_enabled(tid), lk, .ToggleEnabledTool(tid))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hairline(mut v, "tl_hl", lk)
+    line_slider(mut v, "tl_sw", "Stroke width", "", "${t.stroke_width}", t.stroke_width, .ToolStrokeWidth, lk)
+    line_slider(mut v, "tl_ts", "Text size", "", "${t.text_size}", t.text_size, .ToolTextSize, lk)
+    line_select(s, mut v, "tl_tf", "Text font", "", .TextFont, lk)
+    line(mut v, "tl_st", "Text style", "", lk) { mut v =>
+        v.row("st", ui.Box { w: .Hug, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+            check_row(mut v, "tl_tb", "Bold", t.text_bold, lk, .SetBool(.TextBold))
+            check_row(mut v, "tl_ti", "Italic", t.text_italic, lk, .SetBool(.TextItalic))
+            check_row(mut v, "tl_tu", "Underline", t.text_underline, lk, .SetBool(.TextUnderline))
+            check_row(mut v, "tl_to", "Outline", t.text_outline, lk, .SetBool(.TextOutline))
+        }
+    }
+    line_slider(mut v, "tl_sp", "Spotlight dim", "", "${t.spotlight_dim}%", t.spotlight_dim, .ToolSpotlightDim, lk)
+    line_slider(mut v, "tl_mg", "Magnifier zoom", "", tenths(t.magnify_zoom_tenths), t.magnify_zoom_tenths, .ToolMagnifyZoom, lk)
+}
+
+pub fn tenths(n: u64) -> str { "${n / 10}.${n % 10}×" }
+
+priv fn page_recording(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let r = s.settings.recording
+    line_select(s, mut v, "r_fps", "Frame rate", "", .RecordingFps, lk)
+    line_select(s, mut v, "r_qual", "Video quality", "", .RecordingQuality, lk)
+    if anyshot.platform.records_sound() {
+        line_check(mut v, "r_sys", "Record computer audio", "", r.system_audio, .RecordingSystemAudio, lk)
+        line_check(mut v, "r_mic", "Record the microphone", "", r.microphone, .RecordingMicrophone, lk)
+    }
+    line_field(mut v, "r_dir", "Recording folder", "Empty uses the anyshot folder in your videos", r.save_dir, .RecordingSaveDir, lk)
+    line_field(mut v, "r_tpl", "File name", "", r.filename_template, .RecordingFilenameTemplate, lk)
+    line_check(mut v, "r_ctl", "Show recording controls", "Timer and stop button. GIFs always show them", r.show_controls, .RecordingShowControls, lk)
+    line_select(s, mut v, "r_done", "When done", "", .RecordingWhenDone, lk)
+    line_number(mut v, "r_scr", "Scroll capture limit", "Tallest scrolling capture", "${s.settings.scroll_max_height} px", s.settings.scroll_max_height, .ScrollMaxHeight, lk)
+}
+
+priv fn page_uploads(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let u = s.settings.uploads
+    line_select(s, mut v, "u_prov", "Upload to", "", .UploadProvider, lk)
+    line_check(mut v, "u_cfm", "Confirm before uploading", "", u.confirm_before_upload, .UploadsConfirmBefore, lk)
+    line_check(mut v, "u_wk", "Allow fallback secret storage", "For Linux sessions without a keyring", u.allow_weak_secret_storage, .UploadsAllowWeakSecrets, lk)
+    if u.provider == "http" {
+        line_field(mut v, "uh_url", "Endpoint URL", "Receives a multipart POST", u.http.url, .HttpUrl, lk)
+        line_field(mut v, "uh_fld", "File field name", "Usually file", u.http.file_field, .HttpFileField, lk)
+        line_field(mut v, "uh_pth", "Link in the response", "Dotted JSON path, such as data.url", u.http.response_url_path, .HttpResponseUrlPath, lk)
+    }
+    if u.provider == "s3" {
+        line_field(mut v, "us_ep", "Endpoint", "S3-compatible endpoint URL", u.s3.endpoint, .S3Endpoint, lk)
+        line_field(mut v, "us_rg", "Region", "Such as auto or us-east-1", u.s3.r#region, .S3Region, lk)
+        line_field(mut v, "us_bk", "Bucket", "", u.s3.bucket, .S3Bucket, lk)
+        line_field(mut v, "us_pu", "Public URL base", "Start of the copied link. Empty uses the endpoint", u.s3.public_url_base, .S3PublicUrlBase, lk)
+        line_field(mut v, "us_px", "Path prefix", "Supports {yyyy} and {MM}", u.s3.path_prefix, .S3PathPrefix, lk)
+        line_check(mut v, "us_acl", "Public-read ACL", "Needed for AWS S3, Spaces, MinIO and B2, not for R2", u.s3.public_read, .S3PublicRead, lk)
+    }
+}
+
+priv fn about_line(mut v: ui.View<Msg>, key: str, name: str, value: str, lk: Look) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let ks = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+        let vs = text_style(mut v, 12.0, ui.FACE_MONO, lk.fg)
+        v.text_box("k", name, .Fixed { pt: 90.0 }, .Hug, ks)
+        v.text_box("v", value, .Fill, .Hug, vs)
+    }
+}
+
+priv fn about_update(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let none: Vec<str> = []
+    let (version, notes, by_hand) = match s.update_release {
+        .Some(r) => (r.version.clone(), r.notes.clone(), r.asset.is_empty())
+        .None => ("", none, true)
+    }
+    let note = match s.update_phase {
+        .Idle => ""
+        .Checking => "Checking for updates..."
+        .Latest => "You have the latest version."
+        .Available => "Version $version is available."
+        .Downloading => "Downloading and installing version $version. Anyshot restarts when it is done."
+        .Failed => s.update_error.clone()
+    }
+    let busy = s.update_phase is .Checking | .Downloading
+    let offer = !version.is_empty() && s.update_phase is .Available | .Failed
+    v.col("ab_upd", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        if !note.is_empty() {
+            let ns = text_style(mut v, 13.0, FACE_TEXT_MEDIUM, if s.update_phase is .Failed { lk.muted } else { lk.fg })
+            v.text_box("ab_note", note, .Fill, .Hug, ns)
+        }
+        if offer {
+            let ls = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+            for i in 0..notes.len() { v.text_box("ab_n$i", "•  ${notes[i]}", .Fill, .Hug, ls) }
+        }
+        if !busy {
+            v.row("ab_ub", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                if offer {
+                    if !by_hand { icon_text_btn(mut v, "ab_go", "Update and restart", .Save, .Accent, lk, .InstallUpdate) }
+                    icon_text_btn(mut v, "ab_page", "Release page", .Monitor, .Plain, lk, .OpenReleasePage)
+                } else {
+                    icon_text_btn(mut v, "ab_chk", "Check for updates", .Redo, .Plain, lk, .CheckUpdates)
+                }
+            }
+        }
+    }
+}
+
+priv fn page_about(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    v.col("ab_card", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.col("ab_id", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            let ns = text_style(mut v, 18.0, FACE_TEXT_BOLD, lk.fg)
+            let ms = text_style(mut v, 13.0, FACE_TEXT, lk.muted)
+            v.text("ab_name", "anyshot", ns)
+            v.text("ab_ver", "Version ${anyshot.core.APP_VERSION}", ms)
+        }
+        about_update(s, mut v, lk)
+        let st = v.style(ui.Style { bg: .Some(lk.field), border_w: 1.0, border: .Some(lk.field_border), radius: 8.0, pad: ui.Insets.xy(14.0, 12.0) })
+        v.col("ab_dl", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
+            about_line(mut v, "d1", "Blood", "0.0.25", lk)
+            about_line(mut v, "d2", "Session", s.session_label, lk)
+            about_line(mut v, "d3", "Renderer", "Vulkan, wgpu-native 29", lk)
+            about_line(mut v, "d4", "Settings", s.paths.settings_file, lk)
+            about_line(mut v, "d5", "Captures", s.paths.default_save_dir, lk)
+        }
+        v.row("ab_acts", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            icon_text_btn(mut v, "ab_cpy", "Copy details", .Copy, .Plain, lk, .CopyAboutDetails)
+        }
+    }
+}
+
+/// Settings window: sidebar, one scrolling page per tab, and the floating menu or colour picker.
+pub fn draw_settings_full(s: AppState, mut v: ui.View<Msg>) {
+    let lk = s.look()
+    v.stack("settings_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, if s.float is .None { .CloseWindow(.Settings) } else { .CloseFloat })
+        let root = v.style(ui.Style { bg: .Some(lk.window), color: .Some(lk.fg), font: ui.Font.sized(13.0, FACE_TEXT) })
+        v.row("s_layout", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+            let nav = v.style(ui.Style { pad: ui.Insets.xy(10.0, 16.0) })
+            v.col("s_nav", ui.Box { w: .Fixed { pt: 170.0 }, h: .Fill, gap: 2.0, style: nav }) { mut v =>
+                nav_item(mut v, "tab_gen", .General, s.settings_tab, lk)
+                nav_item(mut v, "tab_cap", .Capture, s.settings_tab, lk)
+                nav_item(mut v, "tab_out", .Output, s.settings_tab, lk)
+                nav_item(mut v, "tab_hk", .Hotkeys, s.settings_tab, lk)
+                nav_item(mut v, "tab_tls", .Tools, s.settings_tab, lk)
+                nav_item(mut v, "tab_rec", .Recording, s.settings_tab, lk)
+                nav_item(mut v, "tab_up", .Uploads, s.settings_tab, lk)
+                nav_item(mut v, "tab_abt", .About, s.settings_tab, lk)
+            }
+            let edge = v.style(ui.Style { bg: .Some(lk.line) })
+            v.rect("s_edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge })
+            v.scroll("s_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let page = v.style(ui.Style { pad: ui.Insets { left: 28.0, top: 20.0, right: 28.0, bottom: 30.0 } })
+                // Keyed per tab, so each page keeps its own field and focus identity.
+                v.col("page_${tab_label(s.settings_tab)}", ui.Box { w: .Fill, h: .Hug, style: page }) { mut v =>
+                    let hs = v.style(ui.Style { font: ui.Font.sized(20.0, FACE_TEXT_BOLD), color: .Some(lk.fg), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } })
+                    v.col("hw", ui.Box { w: .Fill, h: .Hug, style: hs }) { mut v => v.text("s_title", tab_label(s.settings_tab), hs) }
+                    match s.settings_tab {
+                        .General => page_general(s, mut v, lk)
+                        .Capture => page_capture(s, mut v, lk)
+                        .Output => page_output(s, mut v, lk)
+                        .Hotkeys => page_hotkeys(s, mut v, lk)
+                        .Tools => page_tools(s, mut v, lk)
+                        .Recording => page_recording(s, mut v, lk)
+                        .Uploads => page_uploads(s, mut v, lk)
+                        .About => page_about(s, mut v, lk)
+                    }
+                }
+            }
+        }
+        draw_select_menu(s, mut v, lk)
+        draw_color_picker(s, mut v, lk)
+    }
+}

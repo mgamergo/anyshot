@@ -1,12 +1,17 @@
-# Personal agent instructions stay local
-AGENTS.md
-CLAUDE.md
-.claude/
-
-# build output and local state
 node_modules/
 out/
 dist/
+target/
+build/
+.blood/
 test-results/
 playwright-report/
 *.log
+.intersects-out/
+/anyshot
+/anyshot.exe
+
+# Local agent files
+AGENTS.md
+CLAUDE.md
+.claude/

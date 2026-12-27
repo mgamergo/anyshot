@@ -1,0 +1,229 @@
+/// Global shortcuts: which actions have one, and how `Ctrl+Alt+X` text maps to keys.
+namespace anyshot.core
+
+/// Actions that can have a global shortcut, in the order Settings lists them. The index is also
+/// the id the platform layer reports back (plus one, because Win32 hotkey ids start at 1).
+pub const HOTKEY_COUNT: u64 = 10
+
+pub fn hotkey_label(ix: u64) -> str {
+    match ix {
+        0 => "Capture area"
+        1 => "Capture screen"
+        2 => "Capture text"
+        3 => "Quick capture"
+        4 => "Capture last area"
+        5 => "Scroll capture"
+        6 => "Record area"
+        7 => "Record GIF"
+        8 => "History"
+        _ => "Pin from clipboard"
+    }
+}
+
+/// Command-line flag that runs the action.
+pub fn hotkey_flag(ix: u64) -> str {
+    match ix {
+        0 => "--capture"
+        1 => "--capture-screen"
+        2 => "--capture-ocr"
+        3 => "--quick-capture"
+        4 => "--capture-last"
+        5 => "--scroll-capture"
+        6 => "--record"
+        7 => "--record-gif"
+        8 => "--history"
+        _ => "--pin-clipboard"
+    }
+}
+
+pub fn hotkey_value(h: HotkeySettings, ix: u64) -> str {
+    match ix {
+        0 => h.capture_area.clone()
+        1 => h.capture_screen.clone()
+        2 => h.capture_ocr.clone()
+        3 => h.quick_capture.clone()
+        4 => h.capture_last_area.clone()
+        5 => h.scroll_capture.clone()
+        6 => h.record_area.clone()
+        7 => h.record_gif.clone()
+        8 => h.history.clone()
+        _ => h.pin_clipboard.clone()
+    }
+}
+
+pub fn set_hotkey_value(mut h: HotkeySettings, ix: u64, move value: str) {
+    match ix {
+        0 => h.capture_area = value
+        1 => h.capture_screen = value
+        2 => h.capture_ocr = value
+        3 => h.quick_capture = value
+        4 => h.capture_last_area = value
+        5 => h.scroll_capture = value
+        6 => h.record_area = value
+        7 => h.record_gif = value
+        8 => h.history = value
+        _ => h.pin_clipboard = value
+    }
+}
+
+/// A key with its modifiers. `key` is the name shown to people: `X`, `F5`, `PageUp`, `PrintScreen`.
+@derive(Eq, Show)
+pub struct Chord {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+    pub key: str = ""
+}
+
+/// `Ctrl+Alt+Shift+Super+`, or empty when nothing is held.
+pub fn chord_prefix(ctrl: bool, alt: bool, shift: bool, meta: bool) -> str {
+    let out = ""
+    if ctrl { out.push("Ctrl+") }
+    if alt { out.push("Alt+") }
+    if shift { out.push("Shift+") }
+    if meta { out.push("Super+") }
+    out
+}
+
+pub fn Chord.text(c: Chord) -> str {
+    let out = chord_prefix(c.ctrl, c.alt, c.shift, c.meta)
+    out.push(c.key)
+    out
+}
+
+/// Function keys and Print Screen may stand alone. Everything else needs Ctrl, Alt or Super,
+/// otherwise the shortcut would swallow ordinary typing.
+pub fn Chord.is_usable(c: Chord) -> bool {
+    c.ctrl || c.alt || c.meta || c.key == "PrintScreen" || function_key(c.key) is .Some(_)
+}
+
+priv fn function_key(name: str) -> Option<u32> {
+    if name.len() < 2 || name.len() > 3 || !name.starts_with("F") { return .None }
+    let n: u32 = 0
+    for i in 1..name.len() {
+        let d = name.byte(i)
+        if d < '0' || d > '9' { return .None }
+        n = n * 10 + (d - '0').to_u32()
+    }
+    if n >= 1 && n <= 24 { .Some(n) } else { .None }
+}
+
+/// `(name, Win32 virtual-key code)` of the keys that are not letters, digits or function keys.
+priv fn named_keys() -> [(str, u32); 28] {
+    [
+        ("Backspace", 0x08), ("Tab", 0x09), ("Enter", 0x0D), ("Escape", 0x1B), ("Space", 0x20)
+        ("PageUp", 0x21), ("PageDown", 0x22), ("End", 0x23), ("Home", 0x24), ("Left", 0x25)
+        ("Up", 0x26), ("Right", 0x27), ("Down", 0x28), ("PrintScreen", 0x2C), ("Insert", 0x2D)
+        ("Delete", 0x2E), (";", 0xBA), ("=", 0xBB), (",", 0xBC), ("Minus", 0xBD), (".", 0xBE)
+        ("/", 0xBF), ("`", 0xC0), ("[", 0xDB), ("\\", 0xDC), ("]", 0xDD), ("'", 0xDE), ("Plus", 0xBB)
+    ]
+}
+
+/// Win32 virtual-key code of the chord's key, or `.None` for a key anyshot does not know.
+pub fn Chord.virtual_key(c: Chord) -> Option<u32> {
+    if c.key.len() == 1 {
+        let b = c.key.byte(0)
+        if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { return .Some(b.to_u32()) }
+    }
+    if function_key(c.key) is .Some(n) { return .Some(0x6F + n) }
+    let named = named_keys()
+    for i in 0..named.len() {
+        if named[i].0 == c.key { return .Some(named[i].1) }
+    }
+    .None
+}
+
+/// Win32 `MOD_*` bits.
+pub fn Chord.modifier_bits(c: Chord) -> u32 {
+    (if c.alt { 1u32 } else { 0u32 })
+        + (if c.ctrl { 2u32 } else { 0u32 })
+        + (if c.shift { 4u32 } else { 0u32 })
+        + (if c.meta { 8u32 } else { 0u32 })
+}
+
+/// Reads shortcut text, including the spellings the Electron version saved
+/// (`CommandOrControl+Shift+X`, `Return`). `.None` when it is empty or not a shortcut.
+pub fn parse_chord(text: str) -> Option<Chord> {
+    let c = Chord {}
+    let parts = text.split("+")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        let low = ascii_lower_str(part)
+        if i + 1 < parts.len() {
+            match low {
+                "ctrl" | "control" | "cmdorctrl" | "commandorcontrol" => c.ctrl = true
+                "alt" | "option" => c.alt = true
+                "shift" => c.shift = true
+                "super" | "meta" | "win" | "cmd" | "command" => c.meta = true
+                _ => return .None
+            }
+            continue
+        }
+        if low == "return" { c.key = "Enter"; return .Some(c) }
+        if low == "-" { c.key = "Minus"; return .Some(c) }
+        let upper = std.bytes.Bytes.with_capacity(part.len())
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            upper.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        c.key = upper.to_str() ?? ""
+        let named = named_keys()
+        for j in 0..named.len() {
+            if ascii_lower_str(named[j].0) == low { c.key = named[j].0.clone() }
+        }
+    }
+    if c.virtual_key() is .None { return .None }
+    .Some(c)
+}
+
+/// Name of the key that types `ch`. Shifted symbols of the US layout give their base key, because
+/// some hosts report the character with Shift already applied.
+pub fn key_name_of_char(ch: u32) -> Option<str> {
+    if ch >= 'a' && ch <= 'z' { return .Some(byte_text(ch - 32)) }
+    if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') { return .Some(byte_text(ch)) }
+    let shifted = ")!@#$%^&*("
+    for i in 0..shifted.len() {
+        if shifted.byte(i).to_u32() == ch { return .Some(byte_text('0' + i.to_u32())) }
+    }
+    let marks = ":;<,>.?/~`{[|\\}]\"'+="
+    let i: u64 = 0
+    while i < marks.len() {
+        if marks.byte(i).to_u32() == ch || marks.byte(i + 1).to_u32() == ch {
+            return .Some(byte_text(marks.byte(i + 1).to_u32()))
+        }
+        i += 2
+    }
+    if ch == '-' || ch == '_' { return .Some("Minus") }
+    if ch == ' ' { return .Some("Space") }
+    .None
+}
+
+priv fn byte_text(b: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(b.to_u8())
+    out.to_str() ?? ""
+}
+
+/// Earlier action that already uses the shortcut of action `ix`.
+pub fn hotkey_conflict(h: HotkeySettings, ix: u64) -> Option<u64> {
+    let .Some(mine) = parse_chord(hotkey_value(h, ix)) else { return .None }
+    for i in 0..ix {
+        if parse_chord(hotkey_value(h, i)) is .Some(other) {
+            if mine.modifier_bits() == other.modifier_bits() && mine.virtual_key() == other.virtual_key() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Shortcuts to register, one `id modifiers virtual-key text` line each.
+pub fn hotkey_table(h: HotkeySettings) -> str {
+    let out = ""
+    for i in 0..HOTKEY_COUNT {
+        if !(hotkey_conflict(h, i) is .None) { continue }
+        if parse_chord(hotkey_value(h, i)) is .Some(c) {
+            if c.virtual_key() is .Some(vk) { out.push("${i + 1} ${c.modifier_bits()} $vk ${c.text()}\n") }
+        }
+    }
+    out
+}

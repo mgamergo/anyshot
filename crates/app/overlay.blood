@@ -1,0 +1,977 @@
+/// Fullscreen Wayland layer-shell (`zwlr_layer_shell_v1`) Capture Overlay with X11/Windows fallback.
+/// Combines Omarchy's glitch-free per-monitor smart window capture with Electron Anyshot's exact
+/// selection, 8-handle resize, inline annotation, color swatches, Beautify toggle, and floating action bar.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum OverlayMode {
+    Area
+    Ocr
+    RecordMp4
+    RecordGif
+    Scroll
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayFinish {
+    None
+    Cancelled
+    Copy
+    Save
+    Edit
+    Ocr
+    Pin
+    RecordMp4
+    RecordGif
+    Scroll
+    OpenSettings
+    OpenHistory
+}
+
+@derive(Copy, Show)
+pub enum OverlayDrag {
+    None
+    NewSelection { start_x: f64, start_y: f64 }
+    MoveSelection { start_x: f64, start_y: f64, origin: anyshot.core.Rect }
+    ResizeSelection { handle: SelectionHandle, origin: anyshot.core.Rect }
+    DrawAnnotation { start_x: f64, start_y: f64 }
+}
+
+@derive(Eq, Show)
+pub enum OverlayMsg {
+    Noop
+    Cancel
+    PointerDown { x: f64, y: f64, clicks: u32, vw: f64, vh: f64 }
+    PointerMove { x: f64, y: f64, vw: f64, vh: f64 }
+    PointerUp { x: f64, y: f64, vw: f64, vh: f64 }
+    KeyFullMonitor
+    KeyLastSelection
+    SelectTool(anyshot.core.ToolId)
+    SelectColor(str)
+    SetStroke(i64)
+    SetCensorMode(anyshot.core.CensorMode)
+    ToggleBeautify
+    Undo
+    Redo
+    TextInput(str)
+    TextBackspace
+    TextCommit
+    TextCancel
+    Finish(OverlayFinish)
+}
+
+pub enum OverlayOutcome {
+    Cancelled
+    Copy {
+        pub frame: anyshot.engine.RgbaFrame
+        pub doc: anyshot.engine.Doc
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    Save {
+        pub frame: anyshot.engine.RgbaFrame
+        pub doc: anyshot.engine.Doc
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    Edit {
+        pub frame: anyshot.engine.RgbaFrame
+        pub doc: anyshot.engine.Doc
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    Ocr {
+        pub frame: anyshot.engine.RgbaFrame
+        pub doc: anyshot.engine.Doc
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    Pin {
+        pub frame: anyshot.engine.RgbaFrame
+        pub doc: anyshot.engine.Doc
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    RecordMp4 {
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    RecordGif {
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+    }
+    Scroll {
+        pub monitor: anyshot.platform.MonitorInfo
+        pub selection_local: anyshot.core.Rect
+        /// The selection in pixels of `monitor`, and what it showed when the overlay froze it.
+        pub crop: anyshot.core.Rect
+        pub frame: anyshot.engine.RgbaFrame
+    }
+    OpenSettings
+    OpenHistory
+}
+
+pub struct OverlayState {
+    pub mode: OverlayMode
+    pub monitor: anyshot.platform.MonitorInfo
+    pub base_frame: anyshot.engine.RgbaFrame
+    pub display_frame: anyshot.engine.RgbaFrame
+    pub tex_dirty: bool = false
+    pub bg_image: ui.ImageId = ui.ImageId.none()
+    pub windows: Vec<anyshot.core.Rect> = []
+    pub last_selection: Option<anyshot.core.Rect> = .None
+    pub selection: Option<anyshot.core.Rect> = .None
+    pub hover_window: Option<anyshot.core.Rect> = .None
+    pub cursor: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub drag: OverlayDrag = .None
+    pub drag_cur: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub drag_path: Vec<anyshot.core.Point> = []
+    pub view_w: f64 = 1920.0
+    pub view_h: f64 = 1080.0
+    pub dim_outside: bool = true
+    pub double_click_to_copy: bool = true
+    pub instant_preview: bool = false
+    pub hide_instructions: bool = false
+    pub look: Look
+    pub enabled_tools: anyshot.core.ToolSettings
+    pub active_tool: anyshot.core.ToolId = .Select
+    pub color: str = "#ff3b30"
+    pub stroke_width: u64 = 4
+    pub line_style: anyshot.core.LineStyle = .Solid
+    pub fill_mode: anyshot.core.FillMode = .Stroke
+    pub censor_mode: anyshot.core.CensorMode = .Pixelate
+    pub spotlight_dim: f64 = 0.55
+    pub text_size: f64 = 28.0
+    pub text_style: anyshot.engine.TextStyle = anyshot.engine.TextStyle {}
+    pub magnify_zoom: f64 = 2.0
+    pub beautify_enabled: bool = false
+    pub store: anyshot.engine.DocStore
+    pub next_number: u64 = 1
+    pub typing_text: bool = false
+    pub text_anchor: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub text_draft: str = ""
+    pub finished: OverlayFinish = .None
+}
+
+pub fn OverlayState.new(
+    mode: OverlayMode,
+    move monitor: anyshot.platform.MonitorInfo,
+    move frame: anyshot.engine.RgbaFrame,
+    move windows: Vec<anyshot.core.Rect>,
+    settings: anyshot.core.Settings,
+    last_selection: Option<anyshot.core.Rect>,
+) -> OverlayState {
+    let vw = monitor.logical_width()
+    let vh = monitor.logical_height()
+    let copy_frame = frame.clone_frame()
+    let tools = anyshot.core.ToolSettings { enabled_tools: settings.tools.enabled_tools.clone() }
+    let doc = anyshot.engine.empty_doc(1.0)
+    let st = OverlayState {
+        mode
+        monitor
+        base_frame: frame
+        display_frame: copy_frame
+        windows
+        last_selection
+        view_w: vw
+        view_h: vh
+        dim_outside: settings.capture.dim_outside
+        double_click_to_copy: settings.capture.double_click_to_copy
+        instant_preview: settings.capture.instant_preview
+        hide_instructions: settings.capture.hide_instructions
+        look: Look.of(theme_of(settings), settings.general.accent)
+        enabled_tools: tools
+        color: settings.tools.color.clone()
+        stroke_width: settings.tools.stroke_width
+        line_style: anyshot.core.LineStyle.parse(settings.tools.line_style) ?? .Solid
+        fill_mode: anyshot.core.FillMode.parse(settings.tools.fill) ?? .Stroke
+        censor_mode: anyshot.core.CensorMode.parse(settings.tools.censor_mode) ?? .Pixelate
+        spotlight_dim: settings.tools.spotlight_dim.to_f64() / 100.0
+        text_size: settings.tools.text_size.to_f64()
+        text_style: text_style_of(settings.tools)
+        magnify_zoom: settings.tools.magnify_zoom_tenths.to_f64() / 10.0
+        beautify_enabled: settings.capture.auto_beautify_enabled && settings.capture.auto_beautify_area
+        store: anyshot.engine.DocStore.new(move doc)
+    }
+    st
+}
+
+pub fn OverlayState.mapper(s: OverlayState) -> CanvasMapper {
+    CanvasMapper.identity(s.view_w, s.view_h, s.base_frame.width.to_f64(), s.base_frame.height.to_f64())
+}
+
+pub fn OverlayState.recompose_display(mut s: OverlayState) needs { anyshot.engine.TextOs } {
+    if anyshot.engine.is_blank_doc(s.store.doc) {
+        s.display_frame = s.base_frame.clone_frame()
+    } else {
+        // Render annotations directly over the frozen monitor image without beautify padding
+        // (Beautify padding is applied cleanly to the cropped selection on export).
+        let preview_doc = anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(s.store.doc))
+        preview_doc.effects.beautify.enabled = false
+        s.display_frame = anyshot.engine.compose_doc(s.base_frame, preview_doc)
+    }
+    s.tex_dirty = true
+}
+
+pub fn translate_doc_for_crop(doc: anyshot.engine.Doc, dx: f64, dy: f64, beautify_on: bool, settings: anyshot.core.Settings) -> anyshot.engine.Doc {
+    let out = anyshot.engine.empty_doc(doc.unit)
+    out.effects = doc.effects.clone_val()
+    if beautify_on {
+        out.effects.beautify.enabled = true
+        out.effects.beautify.background = default_frame_background(settings.capture)
+        out.effects.beautify.padding = settings.capture.auto_beautify_padding.to_f64()
+        out.effects.beautify.radius = settings.capture.auto_beautify_radius.to_f64()
+        out.effects.beautify.shadow = settings.capture.auto_beautify_shadow.to_f64()
+    }
+    for i in 0..doc.annotations.len() {
+        out.annotations.push(anyshot.engine.translate_annotation(doc.annotations[i], dx, dy))
+    }
+    out
+}
+
+pub fn default_finish_for_mode(mode: OverlayMode, quick_action: str) -> OverlayFinish {
+    match mode {
+        .Ocr => .Ocr
+        .RecordMp4 => .RecordMp4
+        .RecordGif => .RecordGif
+        .Scroll => .Scroll
+        .Area => {
+            if quick_action == "save" || quick_action == "save+copyPath" {
+                .Save
+            } else {
+                .Copy
+            }
+        }
+    }
+}
+
+/// Pure state reducer for the Capture Overlay (shared between live layer-shell window and headless tests).
+pub fn on_overlay_msg(
+    mut s: OverlayState,
+    move msg: OverlayMsg,
+    move cmds: ui.Cmds<OverlayMsg>,
+    quick_action: str,
+) -> ui.Cmds<OverlayMsg> needs { anyshot.engine.TextOs } {
+    match msg {
+        .Noop => {}
+        .Cancel => {
+            if s.typing_text {
+                s.typing_text = false
+                s.text_draft = ""
+            } else if s.active_tool != .Select {
+                s.active_tool = .Select
+            } else {
+                s.finished = .Cancelled
+                cmds.quit()
+            }
+        }
+        .KeyFullMonitor => {
+            if s.selection is .None {
+                s.selection = .Some(anyshot.core.Rect.new(0.0, 0.0, s.view_w, s.view_h))
+                if s.mode == .Ocr || (s.mode == .Area && !s.instant_preview) {
+                    s.finished = default_finish_for_mode(s.mode, quick_action)
+                    cmds.quit()
+                }
+            }
+        }
+        .KeyLastSelection => {
+            if s.selection is .None {
+                if s.last_selection is .Some(r) {
+                    s.selection = .Some(anyshot.core.clamp_rect(r, anyshot.core.Size.new(s.view_w, s.view_h)))
+                }
+            }
+        }
+        .SelectTool(t) => {
+            s.typing_text = false
+            s.text_draft = ""
+            s.active_tool = if s.active_tool == t && t != .Select { .Select } else { t }
+        }
+        .SelectColor(hex) => s.color = hex
+        .SetStroke(x) => s.stroke_width = std.num.clamp(x, 1, 30).to_u64()
+        .SetCensorMode(m) => s.censor_mode = m
+        .ToggleBeautify => s.beautify_enabled = !s.beautify_enabled
+        .Undo => {
+            if s.store.undo() { s.recompose_display() }
+        }
+        .Redo => {
+            if s.store.redo() { s.recompose_display() }
+        }
+        .TextInput(t) => {
+            if s.typing_text { s.text_draft = "${s.text_draft}$t" }
+        }
+        .TextBackspace => {
+            if s.typing_text && !s.text_draft.is_empty() {
+                let bytes = std.bytes.of_str(s.text_draft)
+                let n = bytes.len()
+                if n > 0 {
+                    let cut = n - 1
+                    while cut > 0 && (bytes[cut] & 0xC0u8) == 0x80u8 { cut -= 1 }
+                    if (try std.text.from_utf8_slice(bytes.view_of()[0..cut])) is .Ok(shorter) {
+                        s.text_draft = shorter
+                    }
+                }
+            }
+        }
+        .TextCommit => {
+            if s.typing_text {
+                let txt = s.text_draft.trim()
+                if !txt.is_empty() {
+                    let map = s.mapper()
+                    let img_pt = map.to_image(s.text_anchor.x, s.text_anchor.y)
+                    let id = s.store.gen_id()
+                    s.store.add(.Text(anyshot.engine.TextAnnotation {
+                        id
+                        at: img_pt
+                        text: txt
+                        size: s.text_size * map.scale_x()
+                        color: s.color.clone()
+                        style: s.text_style
+                    }))
+                    s.recompose_display()
+                }
+                s.typing_text = false
+                s.text_draft = ""
+            }
+        }
+        .TextCancel => {
+            s.typing_text = false
+            s.text_draft = ""
+        }
+        .Finish(kind) => {
+            if s.selection is .None && kind != .Cancelled && kind != .OpenSettings && kind != .OpenHistory {
+                s.selection = .Some(anyshot.core.Rect.new(0.0, 0.0, s.view_w, s.view_h))
+            }
+            s.finished = kind
+            cmds.quit()
+        }
+        .PointerDown { x, y, clicks, vw, vh } => {
+            s.view_w = vw.max(1.0)
+            s.view_h = vh.max(1.0)
+            s.cursor = anyshot.core.Point.new(x, y)
+            if s.selection is .Some(sel) {
+                let inside = anyshot.core.point_in_rect(s.cursor, sel, 0.0)
+                // If an annotation tool is active and user clicks inside selection: draw/stamp directly!
+                if s.active_tool != .Select && inside {
+                    if s.active_tool == .Text {
+                        s.typing_text = true
+                        s.text_anchor = s.cursor
+                        s.text_draft = ""
+                        return move cmds
+                    }
+                    if s.active_tool == .Number || s.active_tool == .Stamp {
+                        let map = s.mapper()
+                        let p_img = map.to_image(x, y)
+                        let id = s.store.gen_id()
+                        let num = s.next_number
+                        if s.active_tool == .Number { s.next_number += 1 }
+                        let ann_opt = build_annotation_from_drag(
+                            id, s.active_tool, p_img, p_img, [],
+                            s.color, s.stroke_width.to_f64() * map.scale_x(),
+                            s.line_style, s.fill_mode, s.censor_mode, s.spotlight_dim, s.magnify_zoom, num,
+                        )
+                        if ann_opt is .Some(ann) {
+                            s.store.add(move ann)
+                            s.recompose_display()
+                        }
+                        return move cmds
+                    }
+                    s.drag = .DrawAnnotation { start_x: x, start_y: y }
+                    s.drag_cur = s.cursor
+                    s.drag_path = [s.cursor]
+                    return move cmds
+                }
+                // Check 8 resize handles first
+                if hit_selection_handle(x, y, sel) is .Some(h) {
+                    s.drag = .ResizeSelection { handle: h, origin: sel }
+                    s.drag_cur = s.cursor
+                    return move cmds
+                }
+                if inside {
+                    if clicks >= 2 && s.double_click_to_copy && s.mode == .Area {
+                        s.finished = .Copy
+                        cmds.quit()
+                        return move cmds
+                    }
+                    s.drag = .MoveSelection { start_x: x, start_y: y, origin: sel }
+                    s.drag_cur = s.cursor
+                    return move cmds
+                }
+                // Click outside selection starts a brand-new selection cleanly
+                s.selection = .None
+                s.active_tool = .Select
+                s.drag = .NewSelection { start_x: x, start_y: y }
+                s.drag_cur = s.cursor
+                return move cmds
+            }
+            // Idle phase: start new drag selection
+            s.drag = .NewSelection { start_x: x, start_y: y }
+            s.drag_cur = s.cursor
+        }
+        .PointerMove { x, y, vw, vh } => {
+            s.view_w = vw.max(1.0)
+            s.view_h = vh.max(1.0)
+            s.cursor = anyshot.core.Point.new(x, y)
+            s.drag_cur = s.cursor
+            let bounds = anyshot.core.Size.new(s.view_w, s.view_h)
+            match s.drag {
+                .None => {
+                    if s.selection is .None {
+                        s.hover_window = anyshot.platform.resolve_window_at(s.windows.view_of(), x, y)
+                    }
+                }
+                .NewSelection { start_x, start_y } => {
+                    let r = anyshot.core.rect_from_points(anyshot.core.Point.new(start_x, start_y), s.cursor)
+                    if r.width >= 6.0 || r.height >= 6.0 {
+                        s.selection = .Some(anyshot.core.clamp_rect(r, bounds))
+                    }
+                }
+                .MoveSelection { start_x, start_y, origin } => {
+                    s.selection = .Some(move_selection_rect(origin, x - start_x, y - start_y, bounds))
+                }
+                .ResizeSelection { handle, origin } => {
+                    s.selection = .Some(resize_selection_rect(origin, handle, x, y, bounds))
+                }
+                .DrawAnnotation { .. } => {
+                    if s.active_tool == .Pencil || s.active_tool == .Marker {
+                        s.drag_path.push(s.cursor)
+                    }
+                }
+            }
+        }
+        .PointerUp { x, y, vw, vh } => {
+            s.view_w = vw.max(1.0)
+            s.view_h = vh.max(1.0)
+            s.cursor = anyshot.core.Point.new(x, y)
+            let prev_drag = s.drag
+            s.drag = .None
+            match prev_drag {
+                .NewSelection { start_x, start_y } => {
+                    let r = anyshot.core.rect_from_points(anyshot.core.Point.new(start_x, start_y), s.cursor)
+                    if r.width * r.height < 36.0 {
+                        // Bare click -> snap to hovered window or full focused monitor (exact Omarchy smart capture!)
+                        if anyshot.platform.resolve_window_at(s.windows.view_of(), x, y) is .Some(win_r) {
+                            s.selection = .Some(win_r)
+                        } else {
+                            s.selection = .Some(anyshot.core.Rect.new(0.0, 0.0, s.view_w, s.view_h))
+                        }
+                    } else {
+                        s.selection = .Some(anyshot.core.clamp_rect(r, anyshot.core.Size.new(s.view_w, s.view_h)))
+                    }
+                    if s.mode == .Ocr {
+                        s.finished = .Ocr
+                        cmds.quit()
+                    } else if s.mode == .Area && !s.instant_preview {
+                        s.finished = default_finish_for_mode(s.mode, quick_action)
+                        cmds.quit()
+                    }
+                }
+                .DrawAnnotation { start_x, start_y } => {
+                    let map = s.mapper()
+                    let a_img = map.to_image(start_x, start_y)
+                    let b_img = map.to_image(x, y)
+                    let path_img: Vec<anyshot.core.Point> = []
+                    for i in 0..s.drag_path.len() {
+                        path_img.push(map.to_image(s.drag_path[i].x, s.drag_path[i].y))
+                    }
+                    let id = s.store.gen_id()
+                    let num = s.next_number
+                    let ann_opt = build_annotation_from_drag(
+                        id, s.active_tool, a_img, b_img, path_img.view_of(),
+                        s.color, s.stroke_width.to_f64() * map.scale_x(),
+                        s.line_style, s.fill_mode, s.censor_mode, s.spotlight_dim, s.magnify_zoom, num,
+                    )
+                    s.drag_path = []
+                    if ann_opt is .Some(ann) {
+                        s.store.add(move ann)
+                        s.recompose_display()
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = quick_action
+    move cmds
+}
+
+/// Tooltip of the hovered overlay button and the button's position.
+struct OvTip {
+    text: str
+    x: f32
+    y: f32
+    side: bool
+}
+
+priv fn ov_btn(
+    mut v: ui.View<OverlayMsg>, mut tip: Option<OvTip>, key: str, label: str, icon: IconId, on: bool,
+    x: f32, y: f32, side: bool, lk: Look, move msg: OverlayMsg,
+) {
+    let id = v.scope_id().child(key).child("action")
+    if v.is_hovered(id) { tip = .Some(OvTip { text: label.clone(), x, y, side }) }
+    vector_icon_btn(mut v, key, label, icon, on, lk, move msg)
+}
+
+struct OvTool {
+    tool: anyshot.core.ToolId
+    icon: IconId
+    key: str
+    tip: str
+}
+
+priv fn overlay_tools(s: OverlayState) -> Vec<OvTool> {
+    let all: Vec<OvTool> = [
+        OvTool { tool: .Select, icon: .Select, key: "ot_sel", tip: "Select and move (V)" }
+        OvTool { tool: .Pencil, icon: .Pencil, key: "ot_pen", tip: "Pencil" }
+        OvTool { tool: .Line, icon: .Line, key: "ot_lin", tip: "Line" }
+        OvTool { tool: .Arrow, icon: .Arrow, key: "ot_arr", tip: "Arrow (A)" }
+        OvTool { tool: .Rect, icon: .Rect, key: "ot_rct", tip: "Rectangle (R)" }
+        OvTool { tool: .Ellipse, icon: .Ellipse, key: "ot_ell", tip: "Ellipse" }
+        OvTool { tool: .Marker, icon: .Marker, key: "ot_mrk", tip: "Marker" }
+        OvTool { tool: .Text, icon: .Text, key: "ot_txt", tip: "Text (T)" }
+        OvTool { tool: .Number, icon: .Number, key: "ot_num", tip: "Number (N)" }
+        OvTool { tool: .Censor, icon: .Censor, key: "ot_cen", tip: "Censor (X)" }
+        OvTool { tool: .Spotlight, icon: .Spotlight, key: "ot_spt", tip: "Spotlight" }
+        OvTool { tool: .Magnify, icon: .Magnify, key: "ot_mag", tip: "Magnifier" }
+        OvTool { tool: .Measure, icon: .Measure, key: "ot_mea", tip: "Measure" }
+    ]
+    all.filter { t => s.enabled_tools.is_tool_enabled(t.tool) || t.tool == s.active_tool }
+}
+
+priv fn overlay_uses_color(t: anyshot.core.ToolId) -> bool {
+    match t {
+        .Select | .Censor | .Spotlight | .Picker | .Stamp => false
+        _ => true
+    }
+}
+
+/// Colour, stroke and censor choices of the active overlay tool.
+priv fn draw_overlay_options(s: OverlayState, mut v: ui.View<OverlayMsg>, lk: Look) {
+    let bar = bar_style(mut v, lk, 4.0)
+    v.row("ov_opt_row", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: bar }) { mut v =>
+        if s.active_tool == .Censor {
+            let bx = seg_box(mut v, lk)
+            v.row("cm", bx) { mut v =>
+                seg_item(mut v, "a", "Pixelate", s.censor_mode == .Pixelate, lk, .SetCensorMode(.Pixelate))
+                seg_item(mut v, "b", "Blur", s.censor_mode == .Blur, lk, .SetCensorMode(.Blur))
+                seg_item(mut v, "c", "Solid", s.censor_mode == .Solid, lk, .SetCensorMode(.Solid))
+            }
+        } else {
+            let presets = anyshot.core.default_preset_colors()
+            let known = false
+            for i in 0..presets.len() {
+                if presets[i] == s.color { known = true }
+                color_swatch_btn(mut v, "oc_$i", presets[i], presets[i] == s.color, lk, .SelectColor(presets[i].clone()))
+            }
+            if !known { color_swatch_btn(mut v, "oc_mine", s.color, true, lk, .SelectColor(s.color.clone())) }
+            bar_sep(mut v, "sep", lk)
+            slider_row(mut v, "stroke", "", "${s.stroke_width}", s.stroke_width.to_i64(), 1, 30, 1, 0.0, 96.0, lk, { x, _ => .SetStroke(x) })
+        }
+    }
+}
+
+/// Renders the fullscreen capture overlay (frozen screenshot + GPU selection canvas + floating pill bar).
+pub fn draw_overlay_stage(s: OverlayState, mut v: ui.View<OverlayMsg>, quick_action: str) {
+    let vp = v.vp()
+    let vw = if vp.w > 1.0 { vp.w } else { s.view_w.to_f32() }
+    let vh = if vp.h > 1.0 { vp.h } else { s.view_h.to_f32() }
+    let lk = s.look
+    let tip: Option<OvTip> = .None
+
+    v.stack("ov_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Keyboard shortcuts (work immediately with layer-shell keyboard: .Exclusive)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, if s.typing_text {
+            .TextCommit
+        } else {
+            .Finish(default_finish_for_mode(s.mode, quick_action))
+        })
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .Finish(.Copy))
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Finish(.Save))
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+        v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods { cmd: true }, .Redo)
+        if !s.typing_text {
+            if s.selection is .None {
+                v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .KeyFullMonitor)
+                v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .KeyLastSelection)
+            } else {
+                v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .Finish(.Edit))
+                v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .Finish(.Pin))
+                v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods {}, .SelectTool(.Select))
+                v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, .SelectTool(.Arrow))
+                v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .SelectTool(.Rect))
+                v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, .SelectTool(.Censor))
+                v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .SelectTool(.Text))
+                v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .SelectTool(.Number))
+                v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .ToggleBeautify)
+            }
+        }
+
+        // Layer 0: Frozen monitor screenshot edge-to-edge
+        if !s.bg_image.is_none() {
+            v.image("ov_bg", ui.Size { w: vw, h: vh }, s.bg_image)
+        }
+
+        // Layer 1: Fullscreen GPU canvas for dimming, hover window box, selection, handles & live drag strokes
+        v.canvas("ov_canvas", ui.Size { w: vw, h: vh }) { mut c, _ =>
+            let dragging_sel = s.drag is .NewSelection | .MoveSelection | .ResizeSelection
+            paint_overlay_chrome(
+                mut c,
+                vw,
+                vh,
+                s.selection,
+                s.hover_window,
+                s.cursor,
+                s.dim_outside,
+                !dragging_sel && s.active_tool == .Select,
+                lk.accent,
+            )
+            if s.drag is .DrawAnnotation { start_x, start_y } {
+                paint_live_annotation(
+                    mut c,
+                    s.active_tool,
+                    anyshot.core.Point.new(start_x, start_y),
+                    s.drag_cur,
+                    s.drag_path.view_of(),
+                    s.color,
+                    s.stroke_width.to_f32(),
+                )
+            }
+        }
+        v.on_input({ move ev =>
+            let cw = if ev.rect.w > 1.0 { ev.rect.w.to_f64() } else { vw.to_f64() }
+            let ch = if ev.rect.h > 1.0 { ev.rect.h.to_f64() } else { vh.to_f64() }
+            match ev.kind {
+                .Down { button, clicks } => {
+                    if button == .Left {
+                        .Send(.PointerDown { x: ev.x.to_f64(), y: ev.y.to_f64(), clicks, vw: cw, vh: ch })
+                    } else if button == .Right {
+                        .Send(.Cancel)
+                    } else {
+                        .Pass
+                    }
+                }
+                .Move => .Send(.PointerMove { x: ev.x.to_f64(), y: ev.y.to_f64(), vw: cw, vh: ch })
+                .Up { button } => {
+                    if button == .Left {
+                        .Send(.PointerUp { x: ev.x.to_f64(), y: ev.y.to_f64(), vw: cw, vh: ch })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Text { text } => {
+                    if s.typing_text { .Send(.TextInput(text)) } else { .Pass }
+                }
+                .Key { key, .. } => {
+                    if s.typing_text {
+                        match key {
+                            .Backspace => .Send(.TextBackspace)
+                            .Enter => .Send(.TextCommit)
+                            .Escape => .Send(.TextCancel)
+                            .Space => .Send(.TextInput(" "))
+                            _ => .Pass
+                        }
+                    } else {
+                        .Pass
+                    }
+                }
+                _ => .Pass
+            }
+        })
+
+        // Layer 2: instruction pill until something is selected.
+        if s.selection is .None && !s.hide_instructions {
+            let top_wrap = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 28.0, right: 0.0, bottom: 0.0 } })
+            v.col("ov_hint_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, style: top_wrap }) { mut v =>
+                let pill = v.style(ui.Style {
+                    bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 12.0
+                    pad: ui.Insets { left: 16.0, top: 4.0, right: 4.0, bottom: 4.0 }
+                    shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35
+                })
+                v.row("ov_hint_pill", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pill }) { mut v =>
+                    let hint = match s.mode {
+                        .Area => "Drag to select, or click a window"
+                        .Ocr => "Drag over the text to copy"
+                        .RecordMp4 => "Drag over the area to record"
+                        .RecordGif => "Drag over the area to record as a GIF"
+                        .Scroll => "Drag over the page to scroll, or click its window"
+                    }
+                    let hs = text_style(mut v, 13.0, FACE_TEXT_MEDIUM, lk.fg)
+                    v.text("ov_hint_lbl", hint, hs)
+                    bar_sep(mut v, "ov_hs", lk)
+                    let hx = vw * 0.5
+                    ov_btn(mut v, mut tip, "ov_idle_full", "Whole screen (F)", .Monitor, false, hx, 74.0, false, lk, .KeyFullMonitor)
+                    ov_btn(mut v, mut tip, "ov_idle_hist", "History", .History, false, hx, 74.0, false, lk, .Finish(.OpenHistory))
+                    ov_btn(mut v, mut tip, "ov_idle_set", "Settings", .Settings, false, hx, 74.0, false, lk, .Finish(.OpenSettings))
+                    ov_btn(mut v, mut tip, "ov_idle_cancel", "Cancel (Esc)", .Close, false, hx, 74.0, false, lk, .Cancel)
+                }
+            }
+        }
+
+        // Layer 3: size badge, tools below the selection and actions beside it.
+        if s.selection is .Some(sel) {
+            let px_rect = s.mapper().rect_to_image(sel)
+            let bx = sel.x.clamp(6.0, (vw.to_f64() - 120.0).max(6.0)).to_f32()
+            let by = if sel.y >= 32.0 { (sel.y - 28.0).to_f32() } else { (sel.y + 8.0).to_f32() }
+            placed(mut v, "ov_dim_wrap", bx, by) { mut v =>
+                let bs = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(17, 17, 17, 0.85)), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0)
+                    color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font.sized(12.0, FACE_TEXT_SEMIBOLD)
+                })
+                v.row("ov_dim", ui.Box { w: .Hug, h: .Hug, style: bs }) { mut v =>
+                    v.text("ov_dim_lbl", "${px_rect.width.to_u64()} × ${px_rect.height.to_u64()}", text_style(mut v, 12.0, FACE_TEXT_SEMIBOLD, ui.Color.srgb(255, 255, 255, 1.0)))
+                }
+            }
+
+            if s.typing_text {
+                let tx = s.text_anchor.x.clamp(12.0, (vw.to_f64() - 300.0).max(12.0)).to_f32()
+                let ty = s.text_anchor.y.clamp(12.0, (vh.to_f64() - 56.0).max(12.0)).to_f32()
+                placed(mut v, "ov_text_wrap", tx, ty) { mut v =>
+                    let bar = v.style(ui.Style {
+                        bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.accent), radius: 10.0
+                        pad: ui.Insets { left: 14.0, top: 5.0, right: 5.0, bottom: 5.0 }
+                    })
+                    v.row("ov_text_box", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: bar }) { mut v =>
+                        let empty = s.text_draft.is_empty()
+                        let ts = text_style(mut v, 13.0, FACE_TEXT, if empty { lk.muted } else { lk.fg })
+                        v.text("ov_text_live", if empty { "Type, then press Enter" } else { "${s.text_draft}|" }, ts)
+                        text_btn(mut v, "ov_text_ok", "Place", .Accent, lk, .TextCommit)
+                    }
+                }
+            }
+
+            if !(s.drag is .NewSelection | .MoveSelection | .ResizeSelection) {
+                if s.mode is .RecordMp4 | .RecordGif | .Scroll {
+                    let (x, y) = bar_spot(sel, 190.0, 42.0, vw.to_f64(), vh.to_f64())
+                    placed(mut v, "ov_bar_wrap", x, y) { mut v =>
+                        let bar = bar_style(mut v, lk, 4.0)
+                        v.row("ov_rec_row", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: bar }) { mut v =>
+                            let (label, icon): (str, IconId) = match s.mode {
+                                .Scroll => ("Start scrolling", .Scroll)
+                                .RecordGif => ("Record GIF", .Play)
+                                _ => ("Record", .Play)
+                            }
+                            icon_text_btn(mut v, "ov_start_rec", label, icon, .Accent, lk, .Finish(default_finish_for_mode(s.mode, quick_action)))
+                            ov_btn(mut v, mut tip, "ov_cancel_rec", "Cancel (Esc)", .Close, false, x + 130.0, y + 46.0, false, lk, .Cancel)
+                        }
+                    }
+                } else {
+                    let tools = overlay_tools(s)
+                    let bar_w = (tools.len() + 3).to_f64() * 34.0 + 21.0
+                    let options = overlay_uses_color(s.active_tool) || s.active_tool == .Censor
+                    let bar_h: f64 = if options { 86.0 } else { 42.0 }
+                    let (x, y) = bar_spot(sel, bar_w, bar_h, vw.to_f64(), vh.to_f64())
+                    placed(mut v, "ov_bar_wrap", x, y) { mut v =>
+                        v.col("ov_bar_pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                            let bar = bar_style(mut v, lk, 4.0)
+                            v.row("ov_tools_row", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: bar }) { mut v =>
+                                let ty = y + 46.0
+                                let bx = x + 5.0
+                                for t in tools {
+                                    ov_btn(mut v, mut tip, t.key, t.tip, t.icon, t.tool == s.active_tool, bx, ty, false, lk, .SelectTool(t.tool))
+                                    bx += 34.0
+                                }
+                                bar_sep(mut v, "ov_sep1", lk)
+                                bx += 11.0
+                                ov_btn(mut v, mut tip, "ot_undo", "Undo (Ctrl+Z)", .Undo, false, bx, ty, false, lk, .Undo)
+                                ov_btn(mut v, mut tip, "ot_redo", "Redo (Ctrl+Y)", .Redo, false, bx + 34.0, ty, false, lk, .Redo)
+                                ov_btn(mut v, mut tip, "ot_beau", "Beautify (B)", .Beautify, s.beautify_enabled, bx + 68.0, ty, false, lk, .ToggleBeautify)
+                            }
+                            if options { draw_overlay_options(s, mut v, lk) }
+                        }
+                    }
+                    draw_overlay_actions(mut v, mut tip, sel, x, y, bar_w.to_f32(), bar_h.to_f32(), vw, vh, lk)
+                }
+            }
+        }
+
+        if tip is .Some(t) {
+            let w = v.measure_text(t.text, ui.Font.sized(11.5, FACE_TEXT_MEDIUM)) + 16.0
+            let x = if t.side { if t.x + 44.0 + w < vw { t.x + 44.0 } else { t.x - w - 10.0 } } else { t.x + 16.0 - w * 0.5 }
+            draw_hover_tooltip(mut v, t.text, x.min(vw - w - 6.0).max(6.0), t.y.min(vh - 28.0), lk)
+        }
+    }
+}
+
+/// Centres a bar below the selection, above it, or at the bottom of the screen, wherever it fits.
+priv fn bar_spot(sel: anyshot.core.Rect, w: f64, h: f64, vw: f64, vh: f64) -> (f32, f32) {
+    let x = (sel.x + (sel.width - w) * 0.5).clamp(10.0, (vw - w - 10.0).max(10.0))
+    let below = sel.y + sel.height + 10.0
+    let above = sel.y - h - 36.0
+    let y = if below + h <= vh - 8.0 { below } else if above >= 8.0 { above } else { (vh - h - 14.0).max(8.0) }
+    (x.floor().to_f32(), y.floor().to_f32())
+}
+
+/// Vertical bar of what to do with the capture, on whichever side of the selection has room.
+priv fn draw_overlay_actions(
+    mut v: ui.View<OverlayMsg>, mut tip: Option<OvTip>, sel: anyshot.core.Rect,
+    tools_x: f32, tools_y: f32, tools_w: f32, tools_h: f32, vw: f32, vh: f32, lk: Look,
+) {
+    let h: f32 = 11.0 * 34.0 + 2.0 * 11.0 + 8.0
+    let right = (sel.x + sel.width).to_f32() + 10.0
+    let left = sel.x.to_f32() - 52.0
+    let x = if right + 42.0 <= vw - 8.0 { right } else if left >= 8.0 { left } else { vw - 56.0 }
+    let y = (sel.y.to_f32()).min(vh - h - 8.0).max(8.0)
+    // Lift the bar when it would run into the tools.
+    let over_x = x < tools_x + tools_w + 6.0 && x + 42.0 > tools_x - 6.0
+    if over_x && y + h > tools_y - 6.0 && y < tools_y + tools_h + 6.0 {
+        let lifted = tools_y - h - 8.0
+        if lifted >= 8.0 {
+            y = lifted
+        } else if tools_x + tools_w + 58.0 <= vw {
+            x = tools_x + tools_w + 8.0
+        } else {
+            x = (tools_x - 50.0).max(8.0)
+        }
+    }
+    placed(mut v, "ov_act_wrap", x.floor(), y.floor()) { mut v =>
+        let bar = bar_style(mut v, lk, 4.0)
+        v.col("ov_act_row", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: bar }) { mut v =>
+            let by = y + 9.0
+            ov_btn(mut v, mut tip, "oa_copy", "Copy (Enter)", .Copy, true, x, by, true, lk, .Finish(.Copy))
+            ov_btn(mut v, mut tip, "oa_save", "Save (Ctrl+S)", .Save, false, x, by + 34.0, true, lk, .Finish(.Save))
+            ov_btn(mut v, mut tip, "oa_edit", "Open in the editor (E)", .Edit, false, x, by + 68.0, true, lk, .Finish(.Edit))
+            ov_btn(mut v, mut tip, "oa_ocr", "Copy text", .Ocr, false, x, by + 102.0, true, lk, .Finish(.Ocr))
+            ov_btn(mut v, mut tip, "oa_pin", "Pin to the screen (F)", .Pin, false, x, by + 136.0, true, lk, .Finish(.Pin))
+            v_sep(mut v, "ov_sep2", lk)
+            ov_btn(mut v, mut tip, "oa_mp4", "Record video", .Record, false, x, by + 181.0, true, lk, .Finish(.RecordMp4))
+            ov_btn(mut v, mut tip, "oa_gif", "Record GIF", .Gif, false, x, by + 215.0, true, lk, .Finish(.RecordGif))
+            ov_btn(mut v, mut tip, "oa_scroll", "Scroll capture", .Scroll, false, x, by + 249.0, true, lk, .Finish(.Scroll))
+            v_sep(mut v, "ov_sep3", lk)
+            ov_btn(mut v, mut tip, "oa_hist", "History", .History, false, x, by + 294.0, true, lk, .Finish(.OpenHistory))
+            ov_btn(mut v, mut tip, "oa_set", "Settings", .Settings, false, x, by + 328.0, true, lk, .Finish(.OpenSettings))
+            ov_btn(mut v, mut tip, "oa_esc", "Cancel (Esc)", .Close, false, x, by + 362.0, true, lk, .Finish(.Cancelled))
+        }
+    }
+}
+
+priv fn v_sep(mut v: ui.View<OverlayMsg>, key: str, lk: Look) {
+    let wrap = v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: wrap }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lk.field_border) })
+        v.rect("l", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 1.0 }, style: st })
+    }
+}
+
+/// Runs the fullscreen native layer-shell Capture Overlay on the focused monitor and returns the user's chosen outcome.
+const OVERLAY_TITLE: str = "anyshot — Capture"
+
+pub fn run_capture_overlay(
+    mode: OverlayMode,
+    settings: anyshot.core.Settings,
+    last_selection: Option<anyshot.core.Rect>,
+) -> OverlayOutcome
+    needs { std.sys.Stdio, anyshot.engine.TextOs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let grabbed = match try anyshot.platform.grab_focused_monitor() {
+        .Ok(g) => g
+        .Err(e) => {
+            // Empty when the user turned the desktop's question down.
+            if !e.text().is_empty() { anyshot.platform.send_notification("Could not take a screenshot", e.text()) }
+            return .Cancelled
+        }
+    }
+    let (mon, frame) = move grabbed
+    let wins = anyshot.platform.visible_windows_on_monitor(mon)
+    let vw = mon.logical_width().to_f32()
+    let vh = mon.logical_height().to_f32()
+    let corner = mon.origin()
+    let placed = mon.clone_info()
+    let theme = theme_of(settings)
+    let quick = settings.capture.quick_action.clone()
+
+    let state = OverlayState.new(mode, move mon, move frame, move wins, settings, last_selection)
+
+    // Open true edge-to-edge Wayland layer-shell overlay (or borderless topmost fullscreen panel on Windows).
+    let sh = ui.Window.open_layer(
+        vw,
+        vh,
+        OVERLAY_TITLE,
+        theme,
+        ui.SurfaceMode.FloatingPanel { focus: .Activating, ignores_mouse: false },
+        ui.WaylandOptions {
+            layer: .Some(.Overlay)
+            top: .Some(0)
+            right: .Some(0)
+            bottom: .Some(0)
+            left: .Some(0)
+            exclusive_zone: -1
+            keyboard: .Exclusive
+            output: .None
+        },
+    )
+    if !sh.is_open() {
+        report_no_window()
+        return .Cancelled
+    }
+    defer sh.close()
+    if std.os.target() is .Windows {
+        let _ = sh.set_window_level(.ScreenSaver)
+        let _ = sh.set_panel_origin(corner.x.to_f32(), corner.y.to_f32())
+        anyshot.platform.focus_overlay()
+    } else if anyshot.platform.places_panels() {
+        anyshot.platform.cover_monitor(OVERLAY_TITLE, placed)
+        anyshot.platform.focus_overlay()
+    }
+    bind_fonts(mut sh)
+
+    state.bg_image = sh.upload_image(state.display_frame.data.view_of(), state.display_frame.width, state.display_frame.height)
+    let scene = ui.Scene.open<OverlayMsg>(512, vw, vh)
+
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+    let done = false
+    defer { if !done { drv.abort(mut scene) } }
+    loop {
+        if state.tex_dirty {
+            state.bg_image = sh.replace_image(
+                state.bg_image,
+                state.display_frame.data.view_of(),
+                state.display_frame.width,
+                state.display_frame.height,
+            )
+            state.tex_dirty = false
+        }
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_overlay_stage(state, mut scene.draft, quick)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                let sink2 = on_overlay_msg(mut state, move msg, move sink, quick)
+                ui.dispatch_commit(mut scene, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+
+    if state.finished == .None || state.finished == .Cancelled {
+        return .Cancelled
+    }
+    if state.finished == .OpenSettings { return .OpenSettings }
+    if state.finished == .OpenHistory { return .OpenHistory }
+    let sel = state.selection ?? anyshot.core.Rect.new(0.0, 0.0, state.view_w, state.view_h)
+    let map = state.mapper()
+    let crop_px = map.rect_to_image(sel)
+    if crop_px.width < 2.0 || crop_px.height < 2.0 {
+        return .Cancelled
+    }
+    let cropped = anyshot.engine.crop_frame(state.base_frame, crop_px)
+    let doc = translate_doc_for_crop(state.store.doc, -crop_px.x, -crop_px.y, state.beautify_enabled, settings)
+    let mon_out = state.monitor.clone_info()
+
+    match state.finished {
+        .Copy => .Copy { frame: cropped, doc, monitor: mon_out, selection_local: sel }
+        .Save => .Save { frame: cropped, doc, monitor: mon_out, selection_local: sel }
+        .Edit => .Edit { frame: cropped, doc, monitor: mon_out, selection_local: sel }
+        .Ocr => .Ocr { frame: cropped, doc, monitor: mon_out, selection_local: sel }
+        .Pin => .Pin { frame: cropped, doc, monitor: mon_out, selection_local: sel }
+        .RecordMp4 => .RecordMp4 { monitor: mon_out, selection_local: sel }
+        .RecordGif => .RecordGif { monitor: mon_out, selection_local: sel }
+        .Scroll => .Scroll { monitor: mon_out, selection_local: sel, crop: crop_px, frame: cropped }
+        _ => .Cancelled
+    }
+}

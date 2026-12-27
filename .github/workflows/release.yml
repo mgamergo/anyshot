@@ -1,22 +1,15 @@
 name: Release
 
 # Releases go out only when someone decides to: merging to main never releases.
-# Run it by hand (Actions → Release → Run workflow, or `gh workflow run release.yml`)
-# on main once enough has been merged. Its version is package.json's if that is newer
-# than every release, else the latest release bumped by `bump` (patch by default).
-# Pushing a tag vX.Y.Z publishes exactly that version (it must match package.json).
-# `draft` builds the same files into a draft release to check before publishing; a
-# later run for the same version publishes that draft.
+# Run it by hand on main (Actions > Release > Run workflow, or `gh workflow run release.yml`).
+# The version is APP_VERSION in crates/core/update.blood, so raise that first.
+# `draft` builds the same files into a draft release to check before publishing; a later run
+# for the same version publishes that draft.
+#
+# Linux runs on Instabox runners. Instabox has no Windows runners, so Windows uses GitHub's.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
-      bump:
-        description: Which part of the latest release's version to increase
-        type: choice
-        options: [patch, minor, major]
-        default: patch
       draft:
         description: Make a draft release to check first instead of publishing
         type: boolean
@@ -31,155 +24,82 @@ concurrency:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.pick.outputs.version }}
-      draft: ${{ steps.pick.outputs.draft }}
     steps:
       - uses: actions/checkout@v4
-      - name: Pick the version
+      - name: Read the version
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
-          BUMP: ${{ inputs.bump || 'patch' }}
-          DRAFT: ${{ inputs.draft || false }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          pkg=$(jq -r .version package.json)
-          # Releases are plain X.Y.Z (no prereleases), so versions can be compared and bumped.
-          plain='^[0-9]+\.[0-9]+\.[0-9]+$'
-          if ! grep -qE "$plain" <<< "$pkg"; then
-            echo "::error::package.json version $pkg is not X.Y.Z"
-            exit 1
-          fi
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-            version="${GITHUB_REF_NAME#v}"
-            if [ "$version" != "$pkg" ]; then
-              echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $pkg"
-              exit 1
-            fi
-          else
-            # Every published release (all pages), X.Y.Z only; a draft doesn't use up its version.
-            # A failed request stops the job (set -e); no X.Y.Z release yet is a valid empty list.
-            tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-              --jq '.[] | select(.draft | not) | .tag_name | ltrimstr("v")')
-            released=$(grep -E "$plain" <<< "$tags" || true)
-            latest=$(printf '%s\n%s\n' "$released" "$pkg" | grep . | sort -V | tail -1)
-            if [ "$latest" = "$pkg" ] && ! grep -qx "$pkg" <<< "$released"; then
-              # package.json was bumped (or nothing is released yet): use it as is.
-              version="$pkg"
-            else
-              IFS=. read -r major minor patch <<< "$latest"
-              case "$BUMP" in
-                major) version="$((major + 1)).0.0" ;;
-                minor) version="$major.$((minor + 1)).0" ;;
-                patch) version="$major.$minor.$((patch + 1))" ;;
-                *) echo "::error::Unknown bump: $BUMP"; exit 1 ;;
-              esac
-            fi
-          fi
-          # A tag push publishes; a manual run publishes unless it asked for a draft.
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$DRAFT" = true ]; then
-            draft=true
-          else
-            draft=false
-          fi
-          # Published releases come from main (or a tag); a draft may be built from any branch.
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$draft" = false ] \
-            && [ "$GITHUB_REF" != refs/heads/main ]; then
+          version=$(sed -nE 's/^pub const APP_VERSION: str = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' crates/core/update.blood)
+          test -n "$version" || { echo "::error::APP_VERSION is not X.Y.Z"; exit 1; }
+          if [ "$DRAFT" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::Publish from main (or make a draft): this run is on $GITHUB_REF"
             exit 1
           fi
+          released=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest" \
+            | sed -nE 's/^ *"tag_name": "v?([^"]+)".*/\1/p')
+          if [ "$(printf '%s\n%s\n' "$released" "$version" | sort -V | tail -1)" = "$released" ]; then
+            echo "::error::$version is not newer than the latest release, $released"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "draft=$draft" >> "$GITHUB_OUTPUT"
-          echo "Building $version (draft: $draft)"
 
   windows:
     needs: version
     runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-      - name: Stamp the version
-        shell: bash
-        run: jq --arg v "${{ needs.version.outputs.version }}" '.version = $v' package.json > p.json && mv p.json package.json
-      # Native modules ship prebuilt per CPU: install both the x64 and the ARM64 one.
-      - run: bun install --frozen-lockfile --cpu="*"
-      - run: bun run typecheck
-      - run: bun run test
-      - run: bun run build
-      # Each build writes latest.yml (the auto-update metadata) for its own installer only:
-      # keep both and merge them, so installed copies find the installer for their CPU.
-      - name: Package the x64 and ARM64 installers
-        shell: bash
-        run: |
-          set -euo pipefail
-          bunx electron-builder --win nsis --x64 --publish never
-          mv dist/latest.yml dist/latest-x64.yml
-          bunx electron-builder --win nsis --arm64 --publish never
-          mv dist/latest.yml dist/latest-arm64.yml
-          bun scripts/merge-update-metadata.ts dist/latest.yml dist/latest-x64.yml dist/latest-arm64.yml
-      - name: Check each build carries its own screenshot module and update files
-        shell: bash
-        run: |
-          set -euo pipefail
-          modules() { find "$1" -name 'node-screenshots.*.node' | sed 's#.*/##'; }
-          modules dist/win-unpacked | grep -qx 'node-screenshots.win32-x64-msvc.node'
-          modules dist/win-arm64-unpacked | grep -qx 'node-screenshots.win32-arm64-msvc.node'
-          v="${{ needs.version.outputs.version }}"
-          for arch in x64 arm64; do
-            grep -q "url: anyshot-Setup-$v-$arch.exe" dist/latest.yml
-            test -s "dist/anyshot-Setup-$v-$arch.exe.blockmap"
-            grep -q 'provider: github' "dist/win-$([ $arch = x64 ] && echo unpacked || echo arm64-unpacked)/resources/app-update.yml"
-          done
-          ls -l dist/*.exe dist/*.blockmap dist/latest.yml
+      - run: packaging/windows/setup.ps1
+      - run: blood pkg fetch
+      - run: blood test --frozen
+      - run: packaging/windows/build-windows.ps1 -Version ${{ needs.version.outputs.version }}
+      - run: packaging/windows/check-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: |
-            dist/*.exe
-            dist/*.exe.blockmap
-            dist/latest.yml
+          path: dist/anyshot-Setup-*.exe
           if-no-files-found: error
 
   linux:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: instabox-large
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-      - name: Stamp the version
-        run: jq --arg v "${{ needs.version.outputs.version }}" '.version = $v' package.json > p.json && mv p.json package.json
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run test
-      - run: bun run build
-      - name: Package the .deb and the AppImage
-        run: bunx electron-builder --linux deb AppImage --x64 --publish never
-      - name: Check the build carries the screenshot module and update files
+      # Built on the oldest supported system, so the files also run on every newer one.
+      - name: Build the .deb and the AppImage on Ubuntu 22.04
         run: |
           set -euo pipefail
-          find dist/linux-unpacked -name 'node-screenshots.linux-x64-gnu.node' | grep -q .
-          v="${{ needs.version.outputs.version }}"
-          grep -q "url: anyshot-$v-x86_64.AppImage" dist/latest-linux.yml
-          grep -q 'provider: github' dist/linux-unpacked/resources/app-update.yml
-          ls -l dist/*.deb dist/*.AppImage dist/latest-linux.yml
+          command -v docker >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq docker.io; }
+          sudo docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 bash -euc '
+            packaging/linux/setup.sh
+            blood pkg fetch
+            BLOOD_CC=$PWD/packaging/linux/blood-cc.sh blood test --frozen
+            packaging/linux/package.sh "$0"' "${{ needs.version.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             dist/*.deb
             dist/*.AppImage
-            dist/latest-linux.yml
           if-no-files-found: error
 
   release:
     needs: [version, windows, linux]
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -192,32 +112,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           version: ${{ needs.version.outputs.version }}
-          draft: ${{ needs.version.outputs.draft }}
+          draft: ${{ inputs.draft }}
         run: |
           set -euo pipefail
+          command -v gh >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq gh; }
           tag="v$version"
-          ls -l artifacts
-          # The installers, plus what electron-updater reads: latest*.yml and the blockmaps.
-          for file in "anyshot-Setup-$version-x64.exe" "anyshot-Setup-$version-x64.exe.blockmap" \
-            "anyshot-Setup-$version-arm64.exe" "anyshot-Setup-$version-arm64.exe.blockmap" \
-            latest.yml "anyshot_${version}_amd64.deb" "anyshot-$version-x86_64.AppImage" \
-            latest-linux.yml; do
-            test -s "artifacts/$file" || { echo "::error::$file is missing"; exit 1; }
+          setup="artifacts/anyshot-Setup-$version-x64.exe"
+          deb="artifacts/anyshot_${version}_amd64.deb"
+          image="artifacts/anyshot-$version-x86_64.AppImage"
+          for file in "$setup" "$deb" "$image"; do
+            test -s "$file" || { echo "::error::$file is missing"; exit 1; }
           done
-          test "$(ls artifacts | wc -l)" -eq 8
-          {
-            sed "s/{{version}}/$version/g" .github/release-notes.md
-            echo
-            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body
-          } > notes.md
+          # Version 0.5.0 and older find the update through these two files.
+          packaging/update-feed.sh "$version" artifacts/latest.yml "$setup"
+          packaging/update-feed.sh "$version" artifacts/latest-linux.yml "$image" "$deb"
+          test "$(ls artifacts | wc -l)" -eq 5
+          sed "s/{{version}}/$version/g" .github/release-notes.md > notes.md
           existing=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo none)
           if [ "$existing" = none ]; then
             gh release create "$tag" artifacts/* --title "anyshot $version" \
               --notes-file notes.md --target "$GITHUB_SHA" --draft="$draft"
           elif [ "$existing" = true ]; then
-            # A draft from an earlier run: refresh its files and notes, and publish it unless
-            # this run is a draft too.
             gh release upload "$tag" artifacts/* --clobber
             gh release edit "$tag" --title "anyshot $version" --notes-file notes.md \
               --target "$GITHUB_SHA" --draft="$draft"

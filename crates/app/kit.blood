@@ -1,0 +1,438 @@
+/// Anyshot's own controls, coloured by one `Look` built from the saved theme and accent.
+/// `ui.kit` controls only know the toolkit's fixed red accent, so none of them are used.
+namespace anyshot
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    pub window: ui.Color
+    pub surface: ui.Color
+    pub well: ui.Color
+    pub field: ui.Color
+    pub field_border: ui.Color
+    pub bar: ui.Color
+    pub fg: ui.Color
+    pub muted: ui.Color
+    pub hover: ui.Color
+    pub press: ui.Color
+    pub line: ui.Color
+    pub checker_a: ui.Color
+    pub checker_b: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_press: ui.Color
+    pub on_accent: ui.Color
+    pub danger: ui.Color
+}
+
+// Slots of the interface typeface, in the weight order the toolkit uses. Without the family installed,
+// the toolkit draws them in its own sans.
+pub const FACE_TEXT: u8 = 16
+pub const FACE_TEXT_MEDIUM: u8 = 17
+pub const FACE_TEXT_SEMIBOLD: u8 = 18
+pub const FACE_TEXT_BOLD: u8 = 19
+const TEXT_FAMILY: str = "Noto Sans"
+
+pub fn bind_fonts(mut w: ui.Window) needs { ui.WindowHost } {
+    for i in 0..4u64 {
+        let _ = w.font(FACE_TEXT + i.to_u8(), TEXT_FAMILY, i.to_u8())
+    }
+}
+
+/// Uploads `f`, or replaces the image `id`. Graphics cards refuse sides over 16384 pixels, and some
+/// over 8192, so a tall scroll capture is shown smaller; the capture itself keeps its size.
+pub fn put_image(mut w: ui.Window, id: ui.ImageId, f: anyshot.engine.RgbaFrame) -> ui.ImageId needs { ui.WindowHost } {
+    let side = std.num.max(f.width, f.height)
+    let limits: [u64; 2] = [16_384, 8_192]
+    for limit in limits {
+        let got = if side <= limit {
+            w.replace_image(id, f.data.view_of(), f.width, f.height)
+        } else {
+            let small = anyshot.engine.shrink_frame(f, limit.to_f64() / side.to_f64())
+            w.replace_image(id, small.data.view_of(), small.width, small.height)
+        }
+        if !got.is_none() || side <= 8_192 { return got }
+    }
+    ui.ImageId.none()
+}
+
+pub fn bind_runner_fonts(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    for i in 0..4u64 { r.font(FACE_TEXT + i.to_u8(), TEXT_FAMILY, i.to_u8()) }
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// `top` at opacity `a` over `base`, mixed in sRGB as CSS does. The GPU blends in linear light, which
+/// makes faint white lines far too bright.
+priv fn tint(base: u32, top: u8, a: f64) -> ui.Color {
+    let under = anyshot.core.Rgba8.rgb(((base >> 16) & 255).to_u8(), ((base >> 8) & 255).to_u8(), (base & 255).to_u8())
+    let c = anyshot.core.lerp_rgba(under, anyshot.core.Rgba8.rgb(top, top, top), a)
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+/// Builds the palette for `theme`, with `accent_hex` driving every highlighted control.
+pub fn Look.of(theme: ui.tokens.Theme, accent_hex: str) -> Look {
+    let base = anyshot.core.parse_hex_color(accent_hex) ?? anyshot.core.Rgba8.rgb(20, 184, 166)
+    let black = anyshot.core.Rgba8.rgb(0, 0, 0)
+    let luma = 0.299 * base.r.to_f64() + 0.587 * base.g.to_f64() + 0.114 * base.b.to_f64()
+    let over = anyshot.core.lerp_rgba(base, black, 0.12)
+    let down = anyshot.core.lerp_rgba(base, black, 0.24)
+    let dark = theme is .Dark
+    Look {
+        dark
+        window: if dark { rgb(0x18181bu32) } else { rgb(0xfafafau32) }
+        surface: if dark { rgb(0x1f1f23u32) } else { rgb(0xf0f0f2u32) }
+        well: if dark { rgb(0x0b0b0cu32) } else { rgb(0xe4e4e7u32) }
+        field: if dark { rgb(0x0f0f11u32) } else { rgb(0xffffffu32) }
+        field_border: if dark { tint(0x18181bu32, 255, 0.15) } else { tint(0xfafafau32, 0, 0.18) }
+        bar: if dark { rgb(0x18181bu32) } else { rgb(0xfafafau32) }
+        fg: if dark { rgb(0xf4f4f5u32) } else { rgb(0x18181bu32) }
+        muted: if dark { rgb(0xa1a1aau32) } else { rgb(0x52525bu32) }
+        hover: if dark { tint(0x18181bu32, 255, 0.10) } else { tint(0xfafafau32, 0, 0.07) }
+        press: if dark { tint(0x18181bu32, 255, 0.17) } else { tint(0xfafafau32, 0, 0.13) }
+        line: if dark { tint(0x18181bu32, 255, 0.08) } else { tint(0xfafafau32, 0, 0.10) }
+        checker_a: if dark { rgb(0x1c1c1fu32) } else { rgb(0xe4e4e7u32) }
+        checker_b: if dark { rgb(0x222226u32) } else { rgb(0xf4f4f5u32) }
+        accent: ui.Color.srgb(base.r, base.g, base.b, 1.0)
+        accent_hover: ui.Color.srgb(over.r, over.g, over.b, 1.0)
+        accent_press: ui.Color.srgb(down.r, down.g, down.b, 1.0)
+        on_accent: if luma > 190.0 { rgb(0x111111u32) } else { rgb(0xffffffu32) }
+        danger: rgb(0xdc2626u32)
+    }
+}
+
+pub fn text_style<M>(mut v: ui.View<M>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// Floating bar surface shared by toolbars and popovers.
+pub fn bar_style<M>(mut v: ui.View<M>, lk: Look, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(lk.bar)
+        border_w: 1.0
+        border: .Some(lk.line)
+        radius: 10.0
+        pad: ui.Insets.all(pad)
+        shadow_blur: 24.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.35
+    })
+}
+
+/// Same surface without the drop shadow, for bars that sit inside a window.
+pub fn flat_bar_style<M>(mut v: ui.View<M>, lk: Look) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 10.0, pad: ui.Insets.all(4.0) })
+}
+
+pub fn hairline<M>(mut v: ui.View<M>, key: str, lk: Look) {
+    let st = v.style(ui.Style { bg: .Some(lk.line) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+pub fn bar_sep<M>(mut v: ui.View<M>, key: str, lk: Look) {
+    let wrap = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: wrap }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(lk.field_border) })
+        v.rect("l", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: st })
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Btn {
+    Plain
+    Accent
+    Ghost
+    Danger
+}
+
+priv fn btn_style<M>(mut v: ui.View<M>, kind: Btn, lk: Look, h: f32) -> ui.StyleId {
+    let pad = ui.Insets.xy(12.0, ((h - 18.0) * 0.5).max(0.0))
+    let font = ui.Font.sized(13.0, FACE_TEXT_MEDIUM)
+    match kind {
+        .Accent => v.style(ui.Style {
+            font, pad, radius: 7.0, text_align: .Some(.Center)
+            bg: .Some(lk.accent), hover_bg: .Some(lk.accent_hover), pressed_bg: .Some(lk.accent_press)
+            color: .Some(lk.on_accent)
+        })
+        .Danger => v.style(ui.Style {
+            font, pad, radius: 7.0, text_align: .Some(.Center)
+            bg: .Some(lk.danger), hover_bg: .Some(lk.danger.with_alpha(0.85)), color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        })
+        .Plain => v.style(ui.Style {
+            font, pad, radius: 7.0, text_align: .Some(.Center)
+            border_w: 1.0, border: .Some(lk.field_border)
+            bg: .Some(lk.field), hover_bg: .Some(lk.surface), pressed_bg: .Some(lk.well)
+            color: .Some(lk.fg)
+        })
+        .Ghost => v.style(ui.Style {
+            font, pad, radius: 7.0, text_align: .Some(.Center)
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(lk.hover), pressed_bg: .Some(lk.press)
+            color: .Some(lk.fg)
+        })
+    }
+}
+
+pub fn text_btn<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, kind: Btn, lk: Look, move msg: M) {
+    let st = btn_style(mut v, kind, lk, 30.0)
+    v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+/// 28pt borderless icon button for use inside rows and fields.
+pub fn small_icon_btn<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, icon: IconId, lk: Look, move msg: M) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 6.0
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(lk.hover), pressed_bg: .Some(lk.press)
+        })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        let pad = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+        v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ => paint_icon(mut c, icon, 14.0, lk.muted) }
+        }
+    }
+}
+
+/// 28pt background thumbnail with an accent outline when selected.
+pub fn background_tile<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, img: ui.ImageId, on: bool, lk: Look, move msg: M) {
+    let ring = v.style(ui.Style {
+        radius: 8.0
+        border_w: if on { 2.0 } else { 0.0 }
+        border: .Some(lk.accent)
+        pad: ui.Insets.all(4.0)
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style: ring }) { mut v =>
+        let face = v.style(ui.Style { radius: 5.0, clip_children: true, bg: .Some(lk.field) })
+        v.stack("face", ui.Box { w: .Fill, h: .Fill, style: face }) { mut v =>
+            if !img.is_none() {
+                v.image("img", ui.Size { w: 26.0, h: 26.0 }, img)
+            } else {
+                v.canvas("none", ui.Size { w: 26.0, h: 26.0 }) { mut c, _ =>
+                    c.line(ui.canvas.Pt.new(4.0, 22.0), ui.canvas.Pt.new(22.0, 4.0), ui.canvas.StrokeStyle { width: 1.6, ink: lk.danger })
+                }
+            }
+            let hit = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 5.0
+                border_w: 1.0, border: .Some(lk.field_border)
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.16))
+            })
+            v.button_box("action", label, .Fill, .Fill, hit, move msg)
+        }
+    }
+}
+
+/// A labelled button with a leading icon.
+pub fn icon_text_btn<M: std.Clone>(
+    mut v: ui.View<M>, key: str, label: str, icon: IconId, kind: Btn, lk: Look, move msg: M,
+) {
+    let font = ui.Font.sized(13.0, FACE_TEXT_MEDIUM)
+    let w = v.measure_text(label, font).ceil() + 46.0
+    let ink = if kind == .Accent { lk.on_accent } else { lk.fg }
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        let base = btn_style(mut v, kind, lk, 30.0)
+        v.button_box("action", "", .Fill, .Fill, base, move msg)
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(11.0, 0.0) })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: pad }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 15.0, h: 15.0 }) { mut c, _ => paint_icon(mut c, icon, 15.0, ink) }
+            let st = v.style(ui.Style { font, color: .Some(ink) })
+            v.text("t", label, st)
+        }
+    }
+}
+
+pub fn check_row<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, on: bool, lk: Look, move msg: M) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        check_box(mut v, "box", label, on, lk, move msg)
+        let st = text_style(mut v, 13.0, FACE_TEXT, lk.fg)
+        v.text("lbl", label, st)
+    }
+}
+
+pub fn check_box<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, on: bool, lk: Look, move msg: M) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            pad: ui.Insets.zero()
+            radius: 5.0
+            border_w: if on { 0.0 } else { 1.0 }
+            border: .Some(lk.muted.with_alpha(0.55))
+            bg: .Some(if on { lk.accent } else { lk.field })
+            hover_bg: .Some(if on { lk.accent_hover } else { lk.surface })
+        })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        if on {
+            let pad = v.style(ui.Style { pad: ui.Insets.all(2.0) })
+            v.col("tick", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+                v.decorative()
+                v.canvas("ic", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ => paint_icon(mut c, .Check, 14.0, lk.on_accent) }
+            }
+        }
+    }
+}
+
+/// Container for `seg_item`s.
+pub fn seg_box<M>(mut v: ui.View<M>, lk: Look) -> ui.Box {
+    let st = v.style(ui.Style { bg: .Some(lk.hover), radius: 8.0, pad: ui.Insets.all(2.0) })
+    ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st }
+}
+
+pub fn seg_item<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, on: bool, lk: Look, move msg: M) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, FACE_TEXT_MEDIUM)
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 6.0
+        text_align: .Some(.Center)
+        bg: .Some(if on { lk.accent } else { ui.Color.clear() })
+        hover_bg: .Some(if on { lk.accent_hover } else { lk.hover })
+        color: .Some(if on { lk.on_accent } else { lk.muted })
+        hover_color: .Some(if on { lk.on_accent } else { lk.fg })
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+/// 28pt icon choice inside a `seg_box`.
+pub fn seg_icon<M: std.Clone>(mut v: ui.View<M>, key: str, label: str, icon: IconId, on: bool, lk: Look, move msg: M) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 6.0
+            bg: .Some(if on { lk.accent } else { ui.Color.clear() }), hover_bg: .Some(if on { lk.accent_hover } else { lk.press })
+        })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 5.0) })
+        v.col("face", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ => paint_icon(mut c, icon, 16.0, if on { lk.on_accent } else { lk.fg }) }
+        }
+    }
+}
+
+priv const THUMB: f32 = 14.0
+
+/// Horizontal slider. `on_change` gets the new value and whether the edit is finished:
+/// `false` while dragging, `true` on release and for keyboard steps.
+pub fn slider<M: std.Clone>(
+    mut v: ui.View<M>, key: str, label: str, value: i64, lo: i64, hi: i64, step: i64, width: f32, lk: Look,
+    on_change: |i64, bool| -> M,
+) {
+    let span = std.num.max(hi - lo, 1).to_f32()
+    let ratio = ui.clamp01((value - lo).to_f32() / span)
+    let at = (width - THUMB) * ratio
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let up = std.num.min(value + step, hi)
+        let down = std.num.max(value - step, lo)
+        v.button_box("action", label, .Fill, .Fill, st, on_change(up, true))
+        v.on_drag({ ev =>
+            if ev.kind is .Cancel { return .Some(on_change(value, true)) }
+            let r = ui.clamp01((ev.x - ev.rect.x - THUMB * 0.5) / (ev.rect.w - THUMB).max(1.0))
+            let steps = (r * span / step.to_f32()).round().to_i64()
+            .Some(on_change(std.num.min(lo + steps * step, hi), ev.kind is .End))
+        })
+        v.on_key(.Left, ui.Mods {}, on_change(down, true))
+        v.on_key(.Down, ui.Mods {}, on_change(down, true))
+        v.on_key(.Right, ui.Mods {}, on_change(up, true))
+        v.on_key(.Up, ui.Mods {}, on_change(up, true))
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            let tpad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0) })
+            v.col("t", ui.Box { w: .Fill, h: .Fill, style: tpad }) { mut v =>
+                let track = v.style(ui.Style { corners: .Capsule, bg: .Some(lk.field_border), clip_children: true })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track }) { mut v =>
+                    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(lk.accent) })
+                    v.rect("fill", ui.Box { w: .Fixed { pt: at + THUMB * 0.5 }, h: .Fill, style: fill })
+                }
+            }
+            let hpad = v.style(ui.Style { pad: ui.Insets { left: at, top: 3.0, right: 0.0, bottom: 0.0 } })
+            v.col("h", ui.Box { w: .Fill, h: .Fill, style: hpad }) { mut v =>
+                let th = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                    border_w: 1.0
+                    border: .Some(ui.Color.srgb(0, 0, 0, 0.18))
+                    shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.3
+                    focus_for: owner
+                })
+                v.rect("thumb", ui.Box { w: .Fixed { pt: THUMB }, h: .Fixed { pt: THUMB }, style: th })
+            }
+        }
+    }
+}
+
+/// `label  ----o----  value` line used in popovers.
+pub fn slider_row<M: std.Clone>(
+    mut v: ui.View<M>, key: str, label: str, shown: str, value: i64, lo: i64, hi: i64, step: i64,
+    label_w: f32, width: f32, lk: Look, on_change: |i64, bool| -> M,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 10.0, align: .Center }) { mut v =>
+        let lst = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+        if label_w > 0.0 {
+            v.text_box("lbl", label, .Fixed { pt: label_w }, .Hug, lst)
+        } else if !label.is_empty() {
+            v.text("lbl", label, lst)
+        }
+        slider(mut v, "sl", label, value, lo, hi, step, width, lk, on_change)
+        let vst = v.style(ui.Style {
+            font: ui.Font { size_pt: 12.5, face: FACE_TEXT, tabular_digits: true }
+            color: .Some(lk.fg)
+        })
+        v.text_box("val", shown, .Fixed { pt: 40.0 }, .Hug, vst)
+    }
+}
+
+/// An empty field shows its label as a placeholder in the field's own ink, so that ink is muted.
+pub fn field_style<M>(mut v: ui.View<M>, lk: Look, empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(lk.field)
+        border_w: 1.0
+        border: .Some(lk.field_border)
+        radius: 7.0
+        color: .Some(if empty { lk.muted } else { lk.fg })
+        caret_ink: .Some(lk.accent)
+        pad: ui.Insets.xy(9.0, 6.0)
+    })
+}
+
+/// Trigger that looks like a select. `open` gets the trigger's on-screen rect so the menu can be
+/// drawn at the window root, where a scroll area cannot clip it.
+pub fn select_trigger<M: std.Clone>(
+    mut v: ui.View<M>, key: str, label: str, shown: str, width: f32, lk: Look, open: |ui.Rect| -> M, move next: M,
+) {
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            pad: ui.Insets.zero()
+            radius: 7.0
+            border_w: 1.0
+            border: .Some(lk.field_border)
+            bg: .Some(lk.field)
+            hover_bg: .Some(lk.surface)
+        })
+        v.button_box("action", "$label: $shown", .Fill, .Fill, st, move next)
+        v.on_drag({ ev => if ev.kind is .Start { .Some(open(ev.rect)) } else { .None } })
+        let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: pad }) { mut v =>
+            v.decorative()
+            let ts = v.style(ui.Style { font: ui.Font.sized(13.0, FACE_TEXT), color: .Some(lk.fg) })
+            v.text("t", shown, ts)
+            v.space()
+            v.canvas("ic", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ => paint_icon(mut c, .ChevronDown, 14.0, lk.muted) }
+        }
+    }
+}
+
+/// Full-window layer that closes a popover when the user presses outside it.
+pub fn popover_backdrop<M>(mut v: ui.View<M>, key: str, move close: M) {
+    let st = v.style(ui.Style { overlay: true })
+    v.rect(key, ui.Box { w: .Fill, h: .Fill, style: st })
+    v.on_click(move close)
+}
+
+/// Keeps a `w`-by-`h` panel anchored under `r` inside a `vw`-by-`vh` window, flipping above when needed.
+pub fn popover_origin(r: ui.Rect, w: f32, h: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let x = r.x.min(vw - w - 8.0).max(8.0)
+    let below = r.y + r.h + 6.0
+    let y = if below + h <= vh - 8.0 { below } else { (r.y - h - 6.0).max(8.0) }
+    (x, y)
+}
