@@ -8,7 +8,7 @@ import type { FileKind, Release } from 'virtual:releases';
 
 export const REPO = 'mgamergo/anyshot';
 
-/** Which release asset is which installer, by electron-builder's artifact names. */
+/** Which release asset is which installer, by its file name. */
 const KINDS: [FileKind, RegExp][] = [
   ['win-x64', /^anyshot-Setup-.+-x64\.exe$/],
   ['win-arm64', /^anyshot-Setup-.+-arm64\.exe$/],

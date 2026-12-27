@@ -1,0 +1,60 @@
+/// Atomic file writes and collision-free unique output path creation.
+namespace anyshot.storage
+
+/// Writes bytes atomically via a sibling `.tmp` file followed by `rename`.
+pub fn write_bytes_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() && !(std.sys.Fs.exists(dir)?) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let tmp = "$path.tmp"
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move buf))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Writes UTF-8 text atomically.
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Picks a non-existing path inside `dir` from `base_name` and `ext`, appending `(2)`, `(3)` on collision.
+pub fn unique_output_path(dir: str, base_name: str, ext: str) -> str needs { std.sys.Fs } {
+    let first = std.path.join(dir, "$base_name.$ext")
+    if !(std.sys.Fs.exists(first) ?? false) { return first }
+    let n: u64 = 2
+    while n < 10_000 {
+        let cand = std.path.join(dir, "$base_name ($n).$ext")
+        if !(std.sys.Fs.exists(cand) ?? false) { return cand }
+        n += 1
+    }
+    std.path.join(dir, "$base_name-latest.$ext")
+}
+
+/// Copies `path` to `copy` unless a copy is already there.
+pub fn keep_original(path: str, copy: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(copy) ?? true { return }
+    if (try std.sys.Fs.read(path)) is .Ok(raw) { let _ = try write_bytes_atomic(copy, raw.view_of()) }
+}
+
+/// Loads `Settings` from `settings_file`, returning normalized defaults if missing or invalid.
+/// Settings of an Electron version are converted, and the original stays next to them.
+pub fn load_settings(settings_file: str) -> anyshot.core.Settings needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(settings_file) ?? false) { return anyshot.core.default_settings() }
+    let raw = std.sys.Fs.read_text(settings_file) catch { _ => return anyshot.core.default_settings() }
+    if anyshot.core.is_electron_settings(raw) {
+        let s = anyshot.core.parse_electron_settings(raw)
+        keep_original(settings_file, "$settings_file.electron")
+        let _ = try save_settings(settings_file, s)
+        return s
+    }
+    anyshot.core.parse_settings_json(raw)
+}
+
+/// Saves `Settings` atomically to `settings_file`.
+pub fn save_settings(settings_file: str, s: anyshot.core.Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = anyshot.core.encode_settings_json(s)
+    write_text_atomic(settings_file, text)?
+}

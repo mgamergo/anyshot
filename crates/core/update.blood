@@ -1,0 +1,123 @@
+/// Release update checks, SemVer comparison, and release note formatting.
+namespace anyshot.core
+
+pub const APP_VERSION: str = "1.0.0"
+pub const RELEASES_URL: str = "https://github.com/mgamergo/anyshot/releases"
+
+pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/mgamergo/anyshot/releases/latest"
+
+/// How this copy got onto the computer, which decides how it can replace itself.
+@derive(Copy, Eq, Hash, Show)
+pub enum InstallKind { Manual, WindowsSetup, AppImage, Deb }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdatePhase { Idle, Checking, Latest, Available, Downloading, Failed }
+
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub notes: Vec<str>
+    /// The file for this kind of install, or empty when the user has to install it by hand.
+    pub asset: str = ""
+    pub url: str = ""
+    pub sha256: str = ""
+}
+
+pub fn asset_name(kind: InstallKind, version: str) -> str {
+    match kind {
+        .WindowsSetup => "anyshot-Setup-$version-x64.exe"
+        .AppImage => "anyshot-$version-x86_64.AppImage"
+        .Deb => "anyshot_${version}_amd64.deb"
+        .Manual => ""
+    }
+}
+
+/// Reads GitHub's answer about the latest release and picks the file for `kind`.
+pub fn parse_release(raw: str, kind: InstallKind) -> Release fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let tag = root.field("tag_name")?.as_str()?
+    let version = if tag.starts_with("v") { tag[1..].clone() } else { tag }
+    let body: Option<str> = root.opt_str("body")?
+    let r = Release { version: version.clone(), notes: short_notes(body ?? "", 6) }
+    let want = asset_name(kind, version)
+    if want.is_empty() { return r }
+    let assets = root.field("assets")?
+    while assets.next_elem()? is .Some(a) {
+        if a.field("name")?.as_str()? != want { continue }
+        let digest: Option<str> = a.opt_str("digest")?
+        let sum = digest ?? ""
+        // Without a checksum the file can't be verified, so it isn't offered.
+        if !sum.starts_with("sha256:") { continue }
+        r.asset = want.clone()
+        r.url = a.field("browser_download_url")?.as_str()?
+        r.sha256 = sum[7..].clone()
+    }
+    r
+}
+
+pub fn release_url(version: str) -> str {
+    let clean = if version.starts_with("v") {
+        let v: view str = version[1..]
+        v.to_owned()
+    } else {
+        version.clone()
+    }
+    "$RELEASES_URL/tag/v$clean"
+}
+
+/// Parses a `major.minor.patch` version (with optional leading `v`).
+pub fn parse_semver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let s = if raw.starts_with("v") || raw.starts_with("V") {
+        let v: view str = raw[1..]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+    // Strip optional -prerelease / +build suffix for base triple comparison.
+    let dash = s.find("-") catch { _ => s.len() }
+    let plus = s.find("+") catch { _ => s.len() }
+    let end = if dash < plus { dash } else { plus }
+    let core_v: view str = s[0..end]
+    let parts = core_v.to_owned().split(".")
+    if parts.len() != 3 { return .None }
+    let a = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let b = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    let c = std.num.parse_u64(parts[2]) catch { _ => return .None }
+    .Some((a, b, c))
+}
+
+/// Returns true if `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let .Some(c) = parse_semver_triple(current) else { return false }
+    let .Some(n) = parse_semver_triple(candidate) else { return false }
+    if n.0 != c.0 { return n.0 > c.0 }
+    if n.1 != c.1 { return n.1 > c.1 }
+    n.2 > c.2
+}
+
+/// Extracts up to `max_lines` concise bullet points from Markdown release notes.
+pub fn short_notes(notes: str, max_lines: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    let lines = notes.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("- ") || line.starts_with("* ") {
+            let body_v: view str = line[2..]
+            let body = body_v.to_owned().trim()
+            if !body.is_empty() && !body.starts_with("Full Changelog") && !body.starts_with("full changelog") {
+                all.push(body)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let limit = if all.len() < max_lines { all.len() } else { max_lines }
+    for i in 0..limit {
+        out.push(all[i].clone())
+    }
+    if all.len() > max_lines {
+        let extra = all.len() - max_lines
+        out.push("...and $extra more")
+    }
+    out
+}

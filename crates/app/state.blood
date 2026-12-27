@@ -1,0 +1,1451 @@
+/// Multi-window UI state, interactive Editor canvas drag/text state, and message definitions.
+namespace anyshot
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WinId {
+    Editor
+    Floating
+    History
+    Settings
+    Ocr
+    RecorderHud
+    Pin
+    Upload
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsTab {
+    General
+    Capture
+    Output
+    Hotkeys
+    Tools
+    Recording
+    Uploads
+    About
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingKind {
+    None
+    Mp4
+    Gif
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorDrag {
+    None
+    Draw { start_x: f64, start_y: f64 }
+    MoveAnn { last_img_x: f64, last_img_y: f64 }
+}
+
+/// Popover hanging off the editor's tool strip.
+@derive(Copy, Eq, Show)
+pub enum EditorPanel {
+    None
+    Colors
+    Adjust
+    Beautify
+}
+
+/// Control whose colour the colour picker edits.
+@derive(Copy, Eq, Show)
+pub enum PickTarget {
+    GradSlot
+    PatternInk
+    Accent
+    Annotation
+}
+
+/// Gradient handle held by the pointer.
+@derive(Copy, Eq, Show)
+pub enum GradHold {
+    None
+    Slot
+    Center
+}
+
+/// Topmost layer of a window: an open dropdown menu or the colour picker.
+@derive(Copy, Eq, Show)
+pub enum Float {
+    None
+    Menu(SelectId)
+    Picker(PickTarget)
+}
+
+/// On-screen rect of the control a floating layer hangs from.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Every numeric control edited with a slider in the editor.
+@derive(Copy, Eq, Show)
+pub enum Dial {
+    Padding
+    Radius
+    Shadow
+    Brightness
+    Contrast
+    Saturation
+    Sharpness
+    GradAngle
+    GradCenterX
+    GradCenterY
+    GradSoftness
+    GradGrain
+    StopPosition
+    PointX
+    PointY
+    PatternOpacity
+    PatternScale
+    PatternAngle
+    Stroke
+    TextSize
+    StampSize
+    SpotlightDim
+    MagnifyZoom
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Noop
+    Quit
+    CloseWindow(WinId)
+    OpenWindow(WinId)
+    SelectSettingsTab(SettingsTab)
+    SelectTool(anyshot.core.ToolId)
+    SelectColor(u64)
+    SetLineStyle(anyshot.core.LineStyle)
+    SetFillMode(anyshot.core.FillMode)
+    SetCensorMode(anyshot.core.CensorMode)
+    SetStamp(str)
+    TurnDial(Dial, i64, bool)
+    TogglePanel(EditorPanel)
+    ClosePanel
+    OpenFloat(Float, Anchor)
+    CloseFloat
+    PickOption(SelectId, u64)
+    PickSatVal(u64, u64, bool)
+    PickHue(i64, bool)
+    PickHex(str)
+    PickPreset(str)
+    ZoomTo(f64)
+    ZoomActual
+    ZoomFit
+    PanBy(i64, i64)
+    ToggleBeautify
+    SelectBeautifyPreset(u64)
+    ToggleBeautifyDesigner
+    SetGradType(anyshot.core.GradientType)
+    SelectGradSlot(u64)
+    SetGradSlotColor(str)
+    GrabGrad(GradHold, u64)
+    DragGrad { x: i64, y: i64, done: bool }
+    NudgeGradSlot(i64, i64)
+    AddGradSlot
+    RemoveGradSlot
+    ReverseGradColors
+    RandomizeGrad
+    SetGradPattern(anyshot.core.PatternType)
+    SetGradBlend(anyshot.core.BlendMode)
+    SetGradPatternColor(str)
+    SaveBeautifyDefault
+    ToggleInvert
+    ApplyAdjustPreset(u64)
+    ResetAdjustments
+    CanvasPointerDown { x: f64, y: f64, bw: f64, bh: f64 }
+    CanvasPointerMove { x: f64, y: f64, bw: f64, bh: f64 }
+    CanvasPointerUp { x: f64, y: f64, bw: f64, bh: f64 }
+    CanvasTextInput(str)
+    CanvasTextBackspace
+    CanvasTextCommit
+    CanvasTextCancel
+    Undo
+    Redo
+    DeleteSelected
+    DuplicateSelected
+    ClearAnnotations
+    RequestNewCapture(OverlayMode)
+    TriggerCaptureScreen
+    TriggerOcr
+    StopRecording
+    TogglePauseRecording
+    RecordTick
+    FloatingAutoDismiss
+    CopyRendered
+    SaveRendered
+    UploadRendered
+    UploadHistoryItem(u64)
+    /// The user answered yes to `show_upload`.
+    StartUpload
+    TestUpload
+    /// Text of the key box with this index in `UPLOAD_KEYS`, with the old part masked.
+    EditUploadKey(u64, str)
+    SaveUploadKey(u64)
+    SaveUploadKeys
+    ForgetUploadKey(u64)
+    SetHistoryFilter(u64)
+    SelectHistoryItem(u64)
+    CopyHistoryItem(u64)
+    PinHistoryItem(u64)
+    DeleteHistoryItem(u64)
+    AskClearHistory(bool)
+    ClearHistory
+    CopyOcrText
+    CopyAboutDetails
+    CheckUpdates
+    InstallUpdate
+    OpenReleasePage
+    SetBool(SettingsBool)
+    SetChoice(SettingsChoice)
+    SetNum(SettingsNum, i64, bool)
+    SetAccent(str)
+    SetStr(SettingsStr, str)
+    RecordHotkey(u64)
+    HotkeyPress(HotkeyPress)
+    ClearHotkey(u64)
+    ToggleEnabledTool(anyshot.core.ToolId)
+    ResetEnabledTools
+    IpcWake
+    TrayWake
+    SaveSettingsNow
+}
+
+/// What a key press means to the shortcut box that is recording.
+@derive(Eq, Show)
+pub enum HotkeyPress {
+    Cancel
+    /// Only modifiers are down so far, as `Alt+Shift+`.
+    Held(str)
+    Chord(anyshot.core.Chord)
+}
+
+/// Stores the pressed shortcut for the action being recorded.
+pub fn apply_hotkey_press(mut s: AppState, move press: HotkeyPress) {
+    let .Some(ix) = s.hotkey_recording else { return }
+    match move press {
+        .Cancel => s.hotkey_recording = .None
+        .Held(text) => s.hotkey_held = text
+        .Chord(c) => {
+            if !c.is_usable() {
+                s.hotkey_note = "Add Ctrl, Alt or ${super_key_name()} to that key"
+                return
+            }
+            anyshot.core.set_hotkey_value(mut s.settings.hotkeys, ix, c.text())
+            s.hotkey_recording = .None
+            s.settings_dirty = true
+        }
+    }
+}
+
+pub fn super_key_name() -> str {
+    if std.os.target() is .Windows { "Win" } else { "Super" }
+}
+
+pub struct AppState {
+    /// Action whose shortcut box is waiting for a key press.
+    pub hotkey_recording: Option<u64> = .None
+    pub hotkey_held: str = ""
+    pub hotkey_note: str = ""
+    /// Bit per action whose shortcut the system refused.
+    pub hotkeys_refused: u32 = 0
+    /// The shortcuts in Settings are the real ones, not a note of what the desktop was told.
+    pub hotkeys_managed: bool = false
+    /// Table last handed to the system, so it is only replaced when something changed.
+    pub hotkeys_applied: str = ""
+    pub settings: anyshot.core.Settings
+    pub paths: anyshot.storage.AppPaths
+    pub store: anyshot.engine.DocStore
+    pub active_frame: Option<anyshot.engine.RgbaFrame> = .None
+    pub rendered_frame: Option<anyshot.engine.RgbaFrame> = .None
+    pub editor_image: ui.ImageId = ui.ImageId.none()
+    pub editor_image_dirty: bool = false
+    pub floating_image: ui.ImageId = ui.ImageId.none()
+    pub floating_image_dirty: bool = false
+    pub pin_image: ui.ImageId = ui.ImageId.none()
+    pub pin_image_dirty: bool = false
+    /// The pinned picture. It stays the same when another capture is taken.
+    pub pin_frame: Option<anyshot.engine.RgbaFrame> = .None
+    pub beautify_preset_images: Vec<ui.ImageId> = []
+    pub stamp_images: Vec<ui.ImageId> = []
+    /// Whether the desktop is set to light, for the "System" appearance.
+    pub system_light: bool = false
+    pub beautify_presets_uploaded: bool = false
+    pub custom_grad_image: ui.ImageId = ui.ImageId.none()
+    pub custom_grad_dirty: bool = true
+    pub beautify_designer_open: bool = false
+    pub custom_grad: anyshot.core.GradientBackground = anyshot.core.default_gradient()
+    pub active_grad_slot: u64 = 0
+    pub grad_rand_seq: u64 = 1
+    pub grad_hold: GradHold = .None
+    pub grad_track_image: ui.ImageId = ui.ImageId.none()
+    pub settings_preset_images: Vec<ui.ImageId> = []
+    pub panel: EditorPanel = .None
+    pub float: Float = .None
+    pub float_at: Anchor = Anchor {}
+    pub pick_hue: f64 = 0.0
+    pub pick_sat: f64 = 0.0
+    pub pick_val: f64 = 1.0
+    pub pick_hex: str = "#ffffff"
+    pub picker_image: ui.ImageId = ui.ImageId.none()
+    pub picker_in_settings: bool = false
+    pub picker_dirty: bool = true
+    /// Quick low-resolution render shown while a slider or handle is being dragged.
+    pub draft_frame: Option<anyshot.engine.RgbaFrame> = .None
+    pub draft_base: Option<anyshot.engine.RgbaFrame> = .None
+    pub draft_scale: f64 = 1.0
+    pub draft_dirty: bool = false
+    /// Points per image pixel; 0 fits the image to the window.
+    pub zoom: f64 = 0.0
+    pub pan_x: f64 = 0.0
+    pub pan_y: f64 = 0.0
+    pub confirm_clear: bool = false
+    pub checker_image: ui.ImageId = ui.ImageId.none()
+    pub checker_dark: bool = true
+    pub history_filter: u64 = 0
+    pub history_thumb_images: Vec<ui.ImageId> = []
+    pub history_thumb_dims: Vec<(u64, u64)> = []
+    pub history_thumbs_dirty: bool = true
+    pub active_tool: anyshot.core.ToolId = .Arrow
+    pub color: str = "#ff3b30"
+    pub stroke_width: u64 = 4
+    pub line_style: anyshot.core.LineStyle = .Solid
+    pub fill_mode: anyshot.core.FillMode = .Stroke
+    pub censor_mode: anyshot.core.CensorMode = .Pixelate
+    pub settings_tab: SettingsTab = .General
+    pub install_kind: anyshot.core.InstallKind = .Manual
+    pub update_phase: anyshot.core.UpdatePhase = .Idle
+    pub update_asked: bool = false
+    pub update_error: str = ""
+    pub update_release: Option<anyshot.core.Release> = .None
+    pub show_editor: bool = false
+    pub show_floating: bool = false
+    pub show_history: bool = false
+    pub show_settings: bool = false
+    pub show_ocr: bool = false
+    pub show_recorder_hud: bool = false
+    pub show_pin: bool = false
+    /// Where the pin window opens, in desktop points.
+    pub pin_rect: anyshot.core.Rect = anyshot.core.Rect.new(0.0, 0.0, 480.0, 360.0)
+    /// Where on the desktop the current picture was taken, if it was.
+    pub capture_rect: Option<anyshot.core.Rect> = .None
+    pub show_upload: bool = false
+    pub upload_job: str = ""
+    pub upload_note: str = ""
+    pub upload_keys: Vec<anyshot.platform.SecretState> = []
+    pub upload_drafts: Vec<str> = ["", "", ""]
+    /// Captures whose preview is on screen, newest first.
+    pub previews: Vec<PreviewCard> = []
+    pub next_card: u64 = 0
+    pub editor_drag: EditorDrag = .None
+    pub drag_cur: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub drag_path: Vec<anyshot.core.Point> = []
+    pub typing_text: bool = false
+    pub text_anchor_img: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub text_draft: str = ""
+    pub pending_capture: Option<OverlayMode> = .None
+    pub last_selection: Option<anyshot.core.Rect> = .None
+    pub recording_kind: RecordingKind = .None
+    pub recording_paused: bool = false
+    pub recording_elapsed_secs: u64 = 0
+    pub recording_area: Option<anyshot.platform.LiveArea> = .None
+    /// Where the recording controls go on Windows, in logical desktop coordinates.
+    pub recording_hud_at: anyshot.core.Point = anyshot.core.Point.new(0.0, 0.0)
+    pub recording_out_path: str = ""
+    pub recording_pid_file: str = ""
+    pub recording_gif_frames: Vec<anyshot.engine.RgbaFrame> = []
+    pub recording_tick_count: u64 = 0
+    pub ocr_text: str = ""
+    pub status_message: str = "Ready"
+    pub history_entries: Vec<anyshot.storage.HistoryEntry> = []
+    pub next_number_badge: u64 = 1
+    pub ipc_fd: i32 = -1
+    pub tray_fd: i32 = -1
+    pub stay_in_tray: bool = false
+    pub quit_app: bool = false
+    pub settings_dirty: bool = false
+    pub session_label: str = "Linux"
+}
+
+pub fn AppState.new(move settings: anyshot.core.Settings, move paths: anyshot.storage.AppPaths, move session_label: str) -> AppState {
+    let tool: anyshot.core.ToolId = if settings.capture.remember_last_tool { anyshot.core.ToolId.parse(settings.tools.last_tool) ?? .Arrow } else { .Arrow }
+    let ls = anyshot.core.LineStyle.parse(settings.tools.line_style) ?? .Solid
+    let fm = anyshot.core.FillMode.parse(settings.tools.fill) ?? .Stroke
+    let cm = anyshot.core.CensorMode.parse(settings.tools.censor_mode) ?? .Pixelate
+    let sw = settings.tools.stroke_width
+    let color = if anyshot.core.is_valid_hex_color(settings.tools.color) { settings.tools.color.clone() } else { "#ff3b30" }
+    AppState {
+        settings
+        paths
+        store: anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
+        active_tool: tool
+        color
+        stroke_width: sw
+        line_style: ls
+        fill_mode: fm
+        censor_mode: cm
+        session_label
+    }
+}
+
+pub fn AppState.has_any_window_open(s: AppState) -> bool {
+    s.show_editor || s.show_floating || s.show_history || s.show_settings || s.show_ocr || s.show_recorder_hud || s.show_pin || s.show_upload
+}
+
+/// `system_light` says whether the desktop itself is set to light.
+pub fn theme_of(settings: anyshot.core.Settings, system_light: bool) -> ui.tokens.Theme {
+    let choice = settings.general.toolbar_theme
+    if choice == "light" || (choice == "system" && system_light) { .Light } else { .Dark }
+}
+
+/// Takes over the tool settings a capture changed.
+pub fn AppState.adopt_tool_settings(mut s: AppState) {
+    s.color = s.settings.tools.color.clone()
+    s.stroke_width = s.settings.tools.stroke_width
+    s.censor_mode = anyshot.core.CensorMode.parse(s.settings.tools.censor_mode) ?? s.censor_mode
+}
+
+pub fn AppState.current_theme(s: AppState) -> ui.tokens.Theme { theme_of(s.settings, s.system_light) }
+
+pub fn AppState.look(s: AppState) -> Look {
+    Look.of(s.current_theme(), s.settings.general.accent)
+}
+
+pub fn AppState.current_color_hex(s: AppState) -> str { s.color.clone() }
+
+pub fn AppState.mark_images_dirty(mut s: AppState) {
+    s.editor_image_dirty = true
+    s.floating_image_dirty = true
+    if s.pin_frame is .None { s.pin_image_dirty = true }
+}
+
+/// The picture the app works on, put aside while something is done with another one.
+pub struct ParkedPicture {
+    active: Option<anyshot.engine.RgbaFrame>
+    rendered: Option<anyshot.engine.RgbaFrame>
+    store: anyshot.engine.DocStore
+    capture_rect: Option<anyshot.core.Rect>
+}
+
+pub fn AppState.park_picture(mut s: AppState) -> ParkedPicture {
+    ParkedPicture {
+        active: std.mem.replace(mut s.active_frame, .None)
+        rendered: std.mem.replace(mut s.rendered_frame, .None)
+        store: std.mem.replace(mut s.store, anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0)))
+        capture_rect: s.capture_rect
+    }
+}
+
+pub fn AppState.unpark_picture(mut s: AppState, move p: ParkedPicture) {
+    let ParkedPicture { active, rendered, store, capture_rect } = move p
+    s.active_frame = move active
+    s.rendered_frame = move rendered
+    s.store = move store
+    s.capture_rect = capture_rect
+    s.mark_images_dirty()
+}
+
+pub fn AppState.recompute_render(mut s: AppState) needs { anyshot.engine.TextOs } {
+    s.draft_frame = .None
+    s.draft_base = .None
+    s.draft_dirty = false
+    if s.active_frame is .Some(base) {
+        let composed = anyshot.engine.compose_doc(base, s.store.doc)
+        s.rendered_frame = .Some(move composed)
+        s.mark_images_dirty()
+    }
+}
+
+priv const DRAFT_PIXELS: f64 = 260_000.0
+
+/// Renders the pending slider edit at reduced size, so dragging stays smooth on large captures.
+/// The full render follows from `recompute_render` once the drag ends.
+pub fn AppState.render_draft(mut s: AppState) needs { anyshot.engine.TextOs } {
+    if !s.draft_dirty { return }
+    s.draft_dirty = false
+    if s.draft_base is .None {
+        let .Some(base) = s.active_frame else { return }
+        let px = (base.width * base.height).to_f64()
+        s.draft_scale = if px > DRAFT_PIXELS { (DRAFT_PIXELS / px).sqrt() } else { 1.0 }
+        s.draft_base = .Some(anyshot.engine.shrink_frame(base, s.draft_scale))
+    }
+    let .Some(small) = s.draft_base else { return }
+    let doc = anyshot.engine.scale_doc(s.store.doc, s.draft_scale)
+    s.draft_frame = .Some(anyshot.engine.compose_doc(small, doc))
+    s.editor_image_dirty = true
+}
+
+/// Size in full-resolution pixels of the image the editor is showing.
+pub fn AppState.shown_size(s: AppState) -> (f64, f64) {
+    if s.draft_frame is .Some(df) {
+        return (df.width.to_f64() / s.draft_scale, df.height.to_f64() / s.draft_scale)
+    }
+    if s.rendered_frame is .Some(rf) { return (rf.width.to_f64(), rf.height.to_f64()) }
+    if s.active_frame is .Some(af) { return (af.width.to_f64(), af.height.to_f64()) }
+    (0.0, 0.0)
+}
+
+/// Maps the shown image into a `(bw, bh)` canvas, fitted with a margin or at the chosen zoom.
+pub fn AppState.editor_mapper(s: AppState, bw: f64, bh: f64) -> CanvasMapper {
+    let (iw, ih) = s.shown_size()
+    if iw <= 0.0 { return CanvasMapper.fit_centered(bw, bh, bw, bh) }
+    if s.zoom <= 0.0 {
+        let m: f64 = 24.0
+        let fit = CanvasMapper.fit_centered(iw, ih, (bw - m * 2.0).max(40.0), (bh - m * 2.0).max(40.0))
+        fit.origin_x += m
+        fit.origin_y += m
+        return fit
+    }
+    let dw = iw * s.zoom
+    let dh = ih * s.zoom
+    let slack_x = ((dw - bw) * 0.5 + 40.0).max(0.0)
+    let slack_y = ((dh - bh) * 0.5 + 40.0).max(0.0)
+    CanvasMapper {
+        origin_x: ((bw - dw) * 0.5 + s.pan_x.clamp(-slack_x, slack_x)).floor()
+        origin_y: ((bh - dh) * 0.5 + s.pan_y.clamp(-slack_y, slack_y)).floor()
+        draw_w: dw
+        draw_h: dh
+        img_w: iw
+        img_h: ih
+    }
+}
+
+/// Computes the beautify padding offset in rendered-image pixels so editor canvas drags map back onto base image coords.
+priv fn beautify_pad_offset(s: AppState) -> f64 {
+    if !s.store.doc.effects.beautify.enabled { return 0.0 }
+    if s.active_frame is .Some(base) && s.rendered_frame is .Some(rf) {
+        if rf.width > base.width {
+            return (rf.width - base.width).to_f64() * 0.5
+        }
+    }
+    0.0
+}
+
+priv fn view_to_base_image(s: AppState, vx: f64, vy: f64, bw: f64, bh: f64) -> anyshot.core.Point {
+    let map = s.editor_mapper(bw, bh)
+    let p_rendered = map.to_image(vx, vy)
+    let pad = beautify_pad_offset(s)
+    anyshot.core.Point.new(p_rendered.x - pad, p_rendered.y - pad)
+}
+
+/// Fits the finished image into a `(bw, bh)` preview without margins.
+pub fn AppState.preview_mapper(s: AppState, bw: f64, bh: f64) -> CanvasMapper {
+    if s.rendered_frame is .Some(rf) { return CanvasMapper.fit_centered(rf.width.to_f64(), rf.height.to_f64(), bw, bh) }
+    CanvasMapper.fit_centered(bw, bh, bw, bh)
+}
+
+/// Shows an in-progress effects edit as a draft, or records it as one undo step when `done`.
+priv fn settle_effects(mut s: AppState, done: bool) needs { anyshot.engine.TextOs } {
+    if done {
+        s.store.end_effects()
+        s.recompute_render()
+    } else {
+        s.draft_dirty = true
+    }
+}
+
+priv fn put_gradient(mut s: AppState, done: bool) needs { anyshot.engine.TextOs } {
+    s.store.begin_effects()
+    s.store.doc.effects.beautify.enabled = true
+    s.store.doc.effects.beautify.background = .Gradient(s.custom_grad.clone_val())
+    s.custom_grad_dirty = true
+    settle_effects(mut s, done)
+}
+
+/// Makes the designer show the document's gradient again after undo, redo or loading a project.
+pub fn AppState.sync_gradient(mut s: AppState) {
+    if s.store.doc.effects.beautify.background is .Gradient(g) {
+        s.custom_grad = g.clone_val()
+        s.custom_grad_dirty = true
+    }
+    s.active_grad_slot = std.num.min(s.active_grad_slot, grad_slot_count(s) - 1)
+}
+
+pub fn grad_slot_count(s: AppState) -> u64 {
+    let n = if s.custom_grad.kind == .Mesh { s.custom_grad.points.len() } else { s.custom_grad.stops.len() }
+    std.num.max(n, 1)
+}
+
+pub fn grad_slot_color(s: AppState) -> str {
+    let i = s.active_grad_slot
+    if s.custom_grad.kind == .Mesh {
+        if i < s.custom_grad.points.len() { return s.custom_grad.points[i].color.clone() }
+    } else if i < s.custom_grad.stops.len() {
+        return s.custom_grad.stops[i].color.clone()
+    }
+    "#ffffff"
+}
+
+/// Position in the middle of the widest gap between stops, counting both ends.
+priv fn widest_gap(stops: [anyshot.core.GradientStop]) -> u64 {
+    let sorted = anyshot.core.sorted_stops(stops)
+    let best: u64 = 50
+    let best_gap: u64 = 0
+    let prev: u64 = 0
+    for i in 0..=sorted.len() {
+        let next = if i < sorted.len() { sorted[i].position } else { 100 }
+        if next - prev > best_gap {
+            best_gap = next - prev
+            best = (next + prev) / 2
+        }
+        prev = next
+    }
+    best
+}
+
+priv fn set_grad_slot_color(mut s: AppState, hex: str, done: bool) needs { anyshot.engine.TextOs } {
+    let i = std.num.min(s.active_grad_slot, grad_slot_count(s) - 1)
+    if s.custom_grad.kind == .Mesh {
+        s.custom_grad.points[i].color = hex.clone()
+    } else {
+        s.custom_grad.stops[i].color = hex.clone()
+    }
+    put_gradient(mut s, done)
+}
+
+priv fn pct(v: i64) -> u64 { std.num.clamp(v, 0, 100).to_u64() }
+
+/// `(lowest, highest, step)` of a slider.
+pub fn dial_range(d: Dial) -> (i64, i64, i64) {
+    match d {
+        .Padding => (16, 96, 1)
+        .Radius => (0, 30, 1)
+        .Shadow => (0, 100, 1)
+        .Brightness => (-50, 50, 1)
+        .Contrast => (50, 200, 1)
+        .Saturation | .Sharpness => (0, 200, 1)
+        .GradAngle | .PatternAngle => (0, 360, 1)
+        .PatternScale => (8, 100, 1)
+        .Stroke => (1, 30, 1)
+        .TextSize => (8, 120, 1)
+        .StampSize => (16, 256, 1)
+        .SpotlightDim => (10, 95, 1)
+        .MagnifyZoom => (11, 60, 1)
+        _ => (0, 100, 1)
+    }
+}
+
+pub fn dial_value(s: AppState, d: Dial) -> i64 {
+    let fx = s.store.doc.effects
+    let g = s.custom_grad
+    let i = s.active_grad_slot
+    match d {
+        .Padding => fx.beautify.padding.round().to_i64()
+        .Radius => fx.beautify.radius.round().to_i64()
+        .Shadow => fx.beautify.shadow.round().to_i64()
+        .Brightness => (fx.adjust.brightness * 100.0).round().to_i64()
+        .Contrast => (fx.adjust.contrast * 100.0).round().to_i64()
+        .Saturation => (fx.adjust.saturation * 100.0).round().to_i64()
+        .Sharpness => (fx.adjust.sharpness * 100.0).round().to_i64()
+        .GradAngle => g.angle.to_i64()
+        .GradCenterX => g.x.to_i64()
+        .GradCenterY => g.y.to_i64()
+        .GradSoftness => g.softness.to_i64()
+        .GradGrain => g.grain.to_i64()
+        .StopPosition => if i < g.stops.len() { g.stops[i].position.to_i64() } else { 0 }
+        .PointX => if i < g.points.len() { g.points[i].x.to_i64() } else { 0 }
+        .PointY => if i < g.points.len() { g.points[i].y.to_i64() } else { 0 }
+        .PatternOpacity => g.pattern.opacity.to_i64()
+        .PatternScale => g.pattern.scale.to_i64()
+        .PatternAngle => g.pattern.angle.to_i64()
+        .Stroke => s.stroke_width.to_i64()
+        .TextSize => s.settings.tools.text_size.to_i64()
+        .StampSize => s.settings.tools.stamp_size.to_i64()
+        .SpotlightDim => s.settings.tools.spotlight_dim.to_i64()
+        .MagnifyZoom => s.settings.tools.magnify_zoom_tenths.to_i64()
+    }
+}
+
+priv fn turn_dial(mut s: AppState, d: Dial, raw: i64, done: bool) needs { anyshot.engine.TextOs } {
+    let (lo, hi, _) = dial_range(d)
+    let v = std.num.clamp(raw, lo, hi)
+    let f = v.to_f64()
+    match d {
+        .Padding | .Radius | .Shadow | .Brightness | .Contrast | .Saturation | .Sharpness => {
+            s.store.begin_effects()
+            match d {
+                .Padding => s.store.doc.effects.beautify.padding = f
+                .Radius => s.store.doc.effects.beautify.radius = f
+                .Shadow => s.store.doc.effects.beautify.shadow = f
+                .Brightness => s.store.doc.effects.adjust.brightness = f / 100.0
+                .Contrast => s.store.doc.effects.adjust.contrast = f / 100.0
+                .Saturation => s.store.doc.effects.adjust.saturation = f / 100.0
+                _ => s.store.doc.effects.adjust.sharpness = f / 100.0
+            }
+            settle_effects(mut s, done)
+        }
+        .Stroke => {
+            s.stroke_width = v.to_u64()
+            s.settings.tools.stroke_width = v.to_u64()
+            s.settings_dirty = s.settings_dirty || done
+        }
+        .TextSize => { s.settings.tools.text_size = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
+        .StampSize => { s.settings.tools.stamp_size = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
+        .SpotlightDim => { s.settings.tools.spotlight_dim = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
+        .MagnifyZoom => { s.settings.tools.magnify_zoom_tenths = v.to_u64(); s.settings_dirty = s.settings_dirty || done }
+        _ => {
+            let u = v.to_u64()
+            let i = s.active_grad_slot
+            match d {
+                .GradAngle => s.custom_grad.angle = u
+                .GradCenterX => s.custom_grad.x = u
+                .GradCenterY => s.custom_grad.y = u
+                .GradSoftness => s.custom_grad.softness = u
+                .GradGrain => s.custom_grad.grain = u
+                .StopPosition => { if i < s.custom_grad.stops.len() { s.custom_grad.stops[i].position = u } }
+                .PointX => { if i < s.custom_grad.points.len() { s.custom_grad.points[i].x = u } }
+                .PointY => { if i < s.custom_grad.points.len() { s.custom_grad.points[i].y = u } }
+                .PatternOpacity => s.custom_grad.pattern.opacity = u
+                .PatternScale => s.custom_grad.pattern.scale = u
+                _ => s.custom_grad.pattern.angle = u
+            }
+            put_gradient(mut s, done)
+        }
+    }
+}
+
+/// Colour currently held by the control the picker edits.
+pub fn picker_source(s: AppState, t: PickTarget) -> str {
+    match t {
+        .GradSlot => grad_slot_color(s)
+        .PatternInk => s.custom_grad.pattern.color.clone()
+        .Accent => s.settings.general.accent.clone()
+        .Annotation => s.color.clone()
+    }
+}
+
+/// Points the picker at `hex`, keeping the hue for greys, which have none of their own.
+priv fn load_picker(mut s: AppState, hex: str) {
+    let .Some(c) = anyshot.core.parse_hex_color(hex) else { return }
+    let (h, sat, val) = anyshot.core.rgb_to_hsv(c)
+    if sat > 0.0 && val > 0.0 { s.pick_hue = h }
+    s.pick_sat = sat
+    s.pick_val = val
+    s.picker_dirty = true
+}
+
+priv fn give_picked(mut s: AppState, hex: str, done: bool) needs { anyshot.engine.TextOs } {
+    let .Picker(target) = s.float else { return }
+    match target {
+        .GradSlot => set_grad_slot_color(mut s, hex, done)
+        .PatternInk => { s.custom_grad.pattern.color = hex.clone(); put_gradient(mut s, done) }
+        .Accent => { s.settings.general.accent = hex.clone(); s.settings_dirty = s.settings_dirty || done }
+        .Annotation => {
+            s.color = hex.clone()
+            s.settings.tools.color = hex.clone()
+            s.settings_dirty = s.settings_dirty || done
+        }
+    }
+}
+
+priv fn give_hsv(mut s: AppState, done: bool) needs { anyshot.engine.TextOs } {
+    let hex = anyshot.core.format_hex_color(anyshot.core.hsv_to_rgb(s.pick_hue, s.pick_sat, s.pick_val))
+    s.pick_hex = hex.clone()
+    give_picked(mut s, hex, done)
+}
+
+priv fn build_random_gradient(seq: u64, cur: anyshot.core.GradientBackground) -> anyshot.core.GradientBackground {
+    let next = cur.clone_val()
+    let idx = seq % 6
+    let (c0, c1, c2, c3, ang) = match idx {
+        0 => ("#0f172a", "#6366f1", "#2dd4bf", "#f472b6", 135u64)
+        1 => ("#ff6b6b", "#feca57", "#48dbfb", "#5f27cd", 45u64)
+        2 => ("#1e3a8a", "#06b6d4", "#10b981", "#a3e635", 120u64)
+        3 => ("#3b0764", "#c026d3", "#fb7185", "#fbbf24", 150u64)
+        4 => ("#022c22", "#0d9488", "#38bdf8", "#818cf8", 90u64)
+        _ => ("#18181b", "#4f46e5", "#ec4899", "#f97316", 210u64)
+    }
+    next.angle = ang
+    next.stops = [
+        anyshot.core.GradientStop { color: c0.clone(), position: 0 },
+        anyshot.core.GradientStop { color: c1.clone(), position: 48 },
+        anyshot.core.GradientStop { color: c2.clone(), position: 100 },
+    ]
+    next.points = [
+        anyshot.core.MeshPoint { color: c0, x: 15, y: 20 },
+        anyshot.core.MeshPoint { color: c1, x: 82, y: 22 },
+        anyshot.core.MeshPoint { color: c2, x: 20, y: 85 },
+        anyshot.core.MeshPoint { color: c3, x: 85, y: 82 },
+    ]
+    next
+}
+
+/// Applies pure state transitions (shared between GUI runner and headless UI tests).
+pub fn reduce_pure(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { anyshot.engine.TextOs } {
+    match msg {
+        .Noop => {}
+        .Quit => {
+            s.quit_app = true
+            cmds.quit()
+        }
+        .CloseWindow(w) => {
+            match w {
+                .Editor => s.show_editor = false
+                .Floating => s.show_floating = false
+                .History => s.show_history = false
+                .Settings => s.show_settings = false
+                .Ocr => s.show_ocr = false
+                .RecorderHud => s.show_recorder_hud = false
+                .Pin => s.show_pin = false
+                .Upload => s.show_upload = false
+            }
+            if !s.has_any_window_open() && s.pending_capture is .None {
+                cmds.quit()
+            }
+        }
+        .OpenWindow(w) => match w {
+            .Editor => { s.show_editor = true; s.show_floating = false; s.editor_image_dirty = true }
+            .Floating => { s.show_floating = true; s.floating_image_dirty = true }
+            .History => { s.show_history = true; s.history_thumbs_dirty = true }
+            .Settings => s.show_settings = true
+            .Ocr => s.show_ocr = true
+            .RecorderHud => s.show_recorder_hud = true
+            .Pin => { s.show_pin = true; s.pin_image_dirty = true }
+            .Upload => s.show_upload = true
+        }
+        .FloatingAutoDismiss => {
+            s.show_floating = false
+            if !s.has_any_window_open() && s.pending_capture is .None {
+                cmds.quit()
+            }
+        }
+        .SelectSettingsTab(t) => s.settings_tab = t
+        .SelectTool(t) => {
+            s.active_tool = t
+            s.typing_text = false
+            s.text_draft = ""
+            s.panel = .None
+            s.settings.tools.last_tool = t.as_str()
+            s.settings_dirty = true
+        }
+        .SelectColor(idx) => {
+            let presets = anyshot.core.default_preset_colors()
+            s.color = presets[idx % presets.len()].clone()
+            s.settings.tools.color = s.color.clone()
+            s.settings_dirty = true
+        }
+        .SetLineStyle(x) => {
+            s.line_style = x
+            s.settings.tools.line_style = x.as_str()
+            s.settings_dirty = true
+        }
+        .SetFillMode(x) => {
+            s.fill_mode = x
+            s.settings.tools.fill = x.as_str()
+            s.settings_dirty = true
+        }
+        .SetStamp(x) => {
+            s.settings.tools.stamp = x
+            s.settings_dirty = true
+        }
+        .SetCensorMode(x) => {
+            s.censor_mode = x
+            s.settings.tools.censor_mode = x.as_str()
+            s.settings_dirty = true
+        }
+        .TurnDial(d, val, done) => turn_dial(mut s, d, val, done)
+        .TogglePanel(p) => {
+            s.panel = if s.panel == p { .None } else { p }
+            s.float = .None
+        }
+        .ClosePanel => { s.panel = .None; s.float = .None }
+        .OpenFloat(f, at) => {
+            s.float = f
+            s.float_at = at
+            if f is .Picker(target) {
+                let hex = picker_source(s, target)
+                s.pick_hex = hex.clone()
+                load_picker(mut s, hex)
+            }
+        }
+        .CloseFloat => s.float = .None
+        .PickOption(id, ix) => {
+            s.float = .None
+            let opts = select_options(id)
+            if opts.try_remove(ix) is .Some(opt) { reduce_pure(mut s, option_msg(opt), mut cmds) }
+        }
+        .PickSatVal(sat, val, done) => {
+            s.pick_sat = sat.to_f64() / 1000.0
+            s.pick_val = val.to_f64() / 1000.0
+            give_hsv(mut s, done)
+        }
+        .PickHue(h, done) => {
+            s.pick_hue = h.to_f64()
+            s.picker_dirty = true
+            give_hsv(mut s, done)
+        }
+        .PickHex(txt) => {
+            let hex = if txt.starts_with("#") { txt.clone() } else { "#$txt" }
+            s.pick_hex = txt
+            if hex.len() == 7 && anyshot.core.is_valid_hex_color(hex) {
+                load_picker(mut s, hex)
+                give_picked(mut s, hex, true)
+            }
+        }
+        .PickPreset(hex) => {
+            s.pick_hex = hex.clone()
+            load_picker(mut s, hex)
+            give_picked(mut s, hex, true)
+        }
+        .SetAccent(hex) => {
+            s.settings.general.accent = hex
+            s.settings_dirty = true
+        }
+        .ZoomTo(z) => s.zoom = z.clamp(0.05, 8.0)
+        .ZoomActual => { s.zoom = 1.0; s.pan_x = 0.0; s.pan_y = 0.0 }
+        .ZoomFit => { s.zoom = 0.0; s.pan_x = 0.0; s.pan_y = 0.0 }
+        .PanBy(dx, dy) => {
+            if s.zoom > 0.0 { s.pan_x += dx.to_f64(); s.pan_y += dy.to_f64() }
+        }
+        .AskClearHistory(on) => s.confirm_clear = on
+        .SetHistoryFilter(f) => s.history_filter = f
+        .ToggleBeautify => {
+            let next = s.store.doc.effects.clone_val()
+            next.beautify.enabled = !next.beautify.enabled
+            s.store.set_effects(move next)
+            s.recompute_render()
+            s.status_message = if s.store.doc.effects.beautify.enabled { "Beautify enabled" } else { "Beautify disabled" }
+        }
+        .SelectBeautifyPreset(idx) => {
+            let next = s.store.doc.effects.clone_val()
+            next.beautify.enabled = true
+            next.beautify.background = .Preset(idx)
+            s.store.set_effects(move next)
+            s.recompute_render()
+        }
+        .ToggleBeautifyDesigner => {
+            s.beautify_designer_open = !s.beautify_designer_open
+            if s.beautify_designer_open {
+                s.panel = .Beautify
+                s.active_grad_slot = 0
+                s.sync_gradient()
+                put_gradient(mut s, true)
+            }
+        }
+        .SetGradType(gt) => {
+            s.custom_grad.kind = gt
+            s.active_grad_slot = 0
+            put_gradient(mut s, true)
+        }
+        .SelectGradSlot(idx) => {
+            s.active_grad_slot = idx
+        }
+        .SetGradSlotColor(hex) => set_grad_slot_color(mut s, hex, true)
+        .GrabGrad(hold, slot) => {
+            s.grad_hold = hold
+            if hold == .Slot { s.active_grad_slot = std.num.min(slot, grad_slot_count(s) - 1) }
+        }
+        .DragGrad { x, y, done } => {
+            let hold = s.grad_hold
+            if done { s.grad_hold = .None }
+            let i = s.active_grad_slot
+            match hold {
+                .None => return
+                .Center => { s.custom_grad.x = pct(x); s.custom_grad.y = pct(y) }
+                .Slot => {
+                    if s.custom_grad.kind == .Mesh {
+                        s.custom_grad.points[i].x = pct(x)
+                        s.custom_grad.points[i].y = pct(y)
+                    } else {
+                        s.custom_grad.stops[i].position = pct(x)
+                    }
+                }
+            }
+            put_gradient(mut s, done)
+        }
+        .NudgeGradSlot(dx, dy) => {
+            let i = s.active_grad_slot
+            if s.custom_grad.kind == .Mesh {
+                s.custom_grad.points[i].x = pct(s.custom_grad.points[i].x.to_i64() + dx)
+                s.custom_grad.points[i].y = pct(s.custom_grad.points[i].y.to_i64() + dy)
+            } else {
+                s.custom_grad.stops[i].position = pct(s.custom_grad.stops[i].position.to_i64() + dx)
+            }
+            put_gradient(mut s, true)
+        }
+        .AddGradSlot => {
+            if grad_slot_count(s) < anyshot.core.MAX_GRADIENT_COLORS {
+                let color = grad_slot_color(s)
+                if s.custom_grad.kind == .Mesh {
+                    s.custom_grad.points.push(anyshot.core.MeshPoint { color, x: 50, y: 50 })
+                } else {
+                    let position = widest_gap(s.custom_grad.stops.view_of())
+                    s.custom_grad.stops.push(anyshot.core.GradientStop { color, position })
+                }
+                s.active_grad_slot = grad_slot_count(s) - 1
+                put_gradient(mut s, true)
+            }
+        }
+        .RemoveGradSlot => {
+            if grad_slot_count(s) > 2 {
+                let at = std.num.min(s.active_grad_slot, grad_slot_count(s) - 1)
+                if s.custom_grad.kind == .Mesh {
+                    let _ = s.custom_grad.points.try_remove(at)
+                } else {
+                    let _ = s.custom_grad.stops.try_remove(at)
+                }
+                s.active_grad_slot = if at > 0 { at - 1 } else { 0 }
+                put_gradient(mut s, true)
+            }
+        }
+        .ReverseGradColors => {
+            if s.custom_grad.kind == .Mesh {
+                let n = s.custom_grad.points.len()
+                let rev: Vec<anyshot.core.MeshPoint> = []
+                for i in 0..n {
+                    let src_c = s.custom_grad.points[n - 1 - i].color.clone()
+                    rev.push(anyshot.core.MeshPoint { color: src_c, x: s.custom_grad.points[i].x, y: s.custom_grad.points[i].y })
+                }
+                s.custom_grad.points = rev
+            } else {
+                let n = s.custom_grad.stops.len()
+                let rev: Vec<anyshot.core.GradientStop> = []
+                for i in 0..n {
+                    let src_c = s.custom_grad.stops[n - 1 - i].color.clone()
+                    rev.push(anyshot.core.GradientStop { color: src_c, position: s.custom_grad.stops[i].position })
+                }
+                s.custom_grad.stops = rev
+            }
+            put_gradient(mut s, true)
+        }
+        .RandomizeGrad => {
+            s.custom_grad = build_random_gradient(s.grad_rand_seq, s.custom_grad)
+            s.grad_rand_seq += 1
+            s.active_grad_slot = 0
+            put_gradient(mut s, true)
+        }
+        .SetGradPattern(pt) => {
+            s.custom_grad.pattern.kind = pt
+            put_gradient(mut s, true)
+        }
+        .SetGradBlend(b) => {
+            s.custom_grad.pattern.blend = b
+            put_gradient(mut s, true)
+        }
+        .SetGradPatternColor(hex) => {
+            s.custom_grad.pattern.color = hex
+            put_gradient(mut s, true)
+        }
+        .SaveBeautifyDefault => {
+            let b = s.store.doc.effects.beautify
+            s.settings.capture.auto_beautify_padding = b.padding.round().to_u64()
+            s.settings.capture.auto_beautify_radius = b.radius.round().to_u64()
+            s.settings.capture.auto_beautify_shadow = b.shadow.round().to_u64()
+            match b.background {
+                .Preset(ix) => {
+                    s.settings.capture.auto_beautify_preset = ix
+                    s.settings.capture.auto_beautify_custom = ""
+                }
+                _ => s.settings.capture.auto_beautify_custom = frame_as_json(b)
+            }
+            s.settings_dirty = true
+            s.status_message = "Saved as the default frame"
+        }
+        .ToggleInvert => {
+            let next = s.store.doc.effects.clone_val()
+            next.invert = !next.invert
+            s.store.set_effects(move next)
+            s.recompute_render()
+        }
+        .ApplyAdjustPreset(ix) => {
+            let next = s.store.doc.effects.clone_val()
+            next.adjust = adjust_preset(ix)
+            s.store.set_effects(move next)
+            s.recompute_render()
+        }
+        .ResetAdjustments => {
+            let next = s.store.doc.effects.clone_val()
+            next.invert = false
+            next.adjust = anyshot.engine.neutral_adjust()
+            s.store.set_effects(move next)
+            s.recompute_render()
+        }
+        .CanvasPointerDown { x, y, bw, bh } => {
+            s.panel = .None
+            if s.active_frame is .None { return }
+            let img_pt = view_to_base_image(s, x, y, bw, bh)
+            if s.active_tool == .Select {
+                // Hit-test topmost annotation under cursor
+                let hit_id: Option<str> = .None
+                let n = s.store.doc.annotations.len()
+                let idx = n
+                while idx > 0 {
+                    idx -= 1
+                    let a = s.store.doc.annotations[idx]
+                    if anyshot.engine.hit_test(a, img_pt, 12.0) {
+                        hit_id = .Some(a.id())
+                        break
+                    }
+                }
+                if hit_id is .Some(id) {
+                    s.store.select_one(id)
+                    s.editor_drag = .MoveAnn { last_img_x: img_pt.x, last_img_y: img_pt.y }
+                    s.status_message = "Selected mark — drag to move or press Delete"
+                } else {
+                    s.store.clear_selection()
+                    s.editor_drag = .None
+                }
+                return
+            }
+            if s.active_tool == .Picker {
+                if s.rendered_frame is .Some(rf) {
+                    let p = s.editor_mapper(bw, bh).to_image(x, y)
+                    let px = std.num.min(p.x.floor().to_u64(), rf.width - 1)
+                    let py = std.num.min(p.y.floor().to_u64(), rf.height - 1)
+                    let o = (py * rf.width + px) * 4
+                    s.color = anyshot.core.format_hex_color(anyshot.core.Rgba8.rgb(rf.data[o], rf.data[o + 1], rf.data[o + 2]))
+                    s.settings.tools.color = s.color.clone()
+                    s.settings_dirty = true
+                    s.status_message = "Picked ${s.color}"
+                }
+                return
+            }
+            if s.active_tool == .Text {
+                s.typing_text = true
+                s.text_anchor_img = img_pt
+                s.text_draft = ""
+                s.status_message = "Type text, then press Enter to place (Esc to cancel)"
+                return
+            }
+            if s.active_tool == .Number || s.active_tool == .Stamp {
+                let map = s.editor_mapper(bw, bh)
+                let id = s.store.gen_id()
+                let num = s.next_number_badge
+                if s.active_tool == .Number { s.next_number_badge += 1 }
+                let ann_opt = build_annotation_from_drag(
+                    id.clone(), s.active_tool, img_pt, img_pt, [],
+                    s.current_color_hex(), s.stroke_width.to_f64() * map.scale_x(),
+                    s.line_style, s.fill_mode, s.censor_mode,
+                    s.settings.tools.spotlight_dim.to_f64() / 100.0,
+                    s.settings.tools.magnify_zoom_tenths.to_f64() / 10.0,
+                    num, s.settings.tools.stamp, s.settings.tools.stamp_size.to_f64() * s.store.doc.unit,
+                )
+                if ann_opt is .Some(ann) {
+                    s.store.add(move ann)
+                    s.store.select_one(id)
+                    s.recompute_render()
+                    s.status_message = "Stamped ${s.active_tool.as_str()}"
+                }
+                return
+            }
+            s.editor_drag = .Draw { start_x: x, start_y: y }
+            s.drag_cur = anyshot.core.Point.new(x, y)
+            s.drag_path = [s.drag_cur]
+        }
+        .CanvasPointerMove { x, y, bw, bh } => {
+            s.drag_cur = anyshot.core.Point.new(x, y)
+            match s.editor_drag {
+                .None => {}
+                .Draw { .. } => {
+                    if s.active_tool == .Pencil || s.active_tool == .Marker {
+                        s.drag_path.push(s.drag_cur)
+                    }
+                }
+                .MoveAnn { last_img_x, last_img_y } => {
+                    let cur_img = view_to_base_image(s, x, y, bw, bh)
+                    let dx = cur_img.x - last_img_x
+                    let dy = cur_img.y - last_img_y
+                    if anyshot.core.f64_abs(dx) >= 1.0 || anyshot.core.f64_abs(dy) >= 1.0 {
+                        s.store.move_selected(dx, dy)
+                        s.editor_drag = .MoveAnn { last_img_x: cur_img.x, last_img_y: cur_img.y }
+                        s.recompute_render()
+                    }
+                }
+            }
+        }
+        .CanvasPointerUp { x, y, bw, bh } => {
+            let prev = s.editor_drag
+            s.editor_drag = .None
+            if prev is .Draw { start_x, start_y } {
+                let map = s.editor_mapper(bw, bh)
+                let a_img = view_to_base_image(s, start_x, start_y, bw, bh)
+                let b_img = view_to_base_image(s, x, y, bw, bh)
+                let path_img: Vec<anyshot.core.Point> = []
+                for i in 0..s.drag_path.len() {
+                    path_img.push(view_to_base_image(s, s.drag_path[i].x, s.drag_path[i].y, bw, bh))
+                }
+                s.drag_path = []
+                let id = s.store.gen_id()
+                let num = s.next_number_badge
+                let ann_opt = build_annotation_from_drag(
+                    id.clone(), s.active_tool, a_img, b_img, path_img.view_of(),
+                    s.current_color_hex(), s.stroke_width.to_f64() * map.scale_x(),
+                    s.line_style, s.fill_mode, s.censor_mode,
+                    s.settings.tools.spotlight_dim.to_f64() / 100.0,
+                    s.settings.tools.magnify_zoom_tenths.to_f64() / 10.0,
+                    num, s.settings.tools.stamp, s.settings.tools.stamp_size.to_f64() * s.store.doc.unit,
+                )
+                if ann_opt is .Some(ann) {
+                    s.store.add(move ann)
+                    s.store.select_one(id)
+                    s.recompute_render()
+                    s.status_message = "Added ${s.active_tool.as_str()}"
+                }
+            }
+        }
+        .CanvasTextInput(t) => {
+            if s.typing_text { s.text_draft = "${s.text_draft}$t" }
+        }
+        .CanvasTextBackspace => {
+            if s.typing_text && !s.text_draft.is_empty() {
+                let bytes = std.bytes.of_str(s.text_draft)
+                let n = bytes.len()
+                if n > 0 {
+                    let cut = n - 1
+                    while cut > 0 && (bytes[cut] & 0xC0u8) == 0x80u8 { cut -= 1 }
+                    if (try std.text.from_utf8_slice(bytes.view_of()[0..cut])) is .Ok(shorter) {
+                        s.text_draft = shorter
+                    }
+                }
+            }
+        }
+        .CanvasTextCommit => {
+            if s.typing_text {
+                let txt = s.text_draft.trim()
+                if !txt.is_empty() {
+                    let id = s.store.gen_id()
+                    s.store.add(.Text(anyshot.engine.TextAnnotation {
+                        id: id.clone()
+                        at: s.text_anchor_img
+                        text: txt
+                        size: s.settings.tools.text_size.to_f64()
+                        color: s.current_color_hex()
+                        style: text_style_of(s.settings.tools)
+                    }))
+                    s.store.select_one(id)
+                    s.recompute_render()
+                    s.status_message = "Added text annotation"
+                }
+                s.typing_text = false
+                s.text_draft = ""
+            }
+        }
+        .CanvasTextCancel => {
+            s.typing_text = false
+            s.text_draft = ""
+        }
+        .Undo => {
+            if s.store.undo() {
+                s.recompute_render()
+                s.sync_gradient()
+                s.status_message = "Undone"
+            }
+        }
+        .Redo => {
+            if s.store.redo() {
+                s.recompute_render()
+                s.sync_gradient()
+                s.status_message = "Redone"
+            }
+        }
+        .DeleteSelected => {
+            s.store.remove_selected()
+            s.recompute_render()
+            s.status_message = "Deleted selected annotation"
+        }
+        .DuplicateSelected => {
+            s.store.duplicate_selected(16.0)
+            s.recompute_render()
+            s.status_message = "Duplicated selection"
+        }
+        .ClearAnnotations => {
+            s.store.clear_annotations()
+            s.next_number_badge = 1
+            s.recompute_render()
+            s.status_message = "Cleared all annotations"
+        }
+        .TogglePauseRecording => {
+            if s.recording_kind != .None {
+                s.recording_paused = !s.recording_paused
+                s.status_message = if s.recording_paused { "Recording paused" } else { "Recording resumed" }
+            }
+        }
+        .SetBool(which) => {
+            match which {
+                .LaunchAtLogin => s.settings.general.launch_at_login = !s.settings.general.launch_at_login
+                .CheckForUpdates => s.settings.general.check_for_updates = !s.settings.general.check_for_updates
+                .InstantPreview => s.settings.capture.instant_preview = !s.settings.capture.instant_preview
+                .OpenEditorAfterQuick => s.settings.capture.open_editor_after_quick = !s.settings.capture.open_editor_after_quick
+                .AutoBeautifyEnabled => s.settings.capture.auto_beautify_enabled = !s.settings.capture.auto_beautify_enabled
+                .AutoBeautifyArea => s.settings.capture.auto_beautify_area = !s.settings.capture.auto_beautify_area
+                .AutoBeautifyLast => s.settings.capture.auto_beautify_last = !s.settings.capture.auto_beautify_last
+                .AutoBeautifyScreen => s.settings.capture.auto_beautify_screen = !s.settings.capture.auto_beautify_screen
+                .AutoBeautifyScroll => s.settings.capture.auto_beautify_scroll = !s.settings.capture.auto_beautify_scroll
+                .DoubleClickToCopy => s.settings.capture.double_click_to_copy = !s.settings.capture.double_click_to_copy
+                .DimOutside => s.settings.capture.dim_outside = !s.settings.capture.dim_outside
+                .HideInstructions => s.settings.capture.hide_instructions = !s.settings.capture.hide_instructions
+                .RememberLastTool => s.settings.capture.remember_last_tool = !s.settings.capture.remember_last_tool
+                .ShowThumbnail => s.settings.capture.show_thumbnail = !s.settings.capture.show_thumbnail
+                .CopyPathAfterSave => s.settings.output.copy_path_after_save = !s.settings.output.copy_path_after_save
+                .TextBold => s.settings.tools.text_bold = !s.settings.tools.text_bold
+                .TextItalic => s.settings.tools.text_italic = !s.settings.tools.text_italic
+                .TextUnderline => s.settings.tools.text_underline = !s.settings.tools.text_underline
+                .TextOutline => s.settings.tools.text_outline = !s.settings.tools.text_outline
+                .RecordingSystemAudio => s.settings.recording.system_audio = !s.settings.recording.system_audio
+                .RecordingMicrophone => s.settings.recording.microphone = !s.settings.recording.microphone
+                .RecordingShowControls => s.settings.recording.show_controls = !s.settings.recording.show_controls
+                .UploadsConfirmBefore => s.settings.uploads.confirm_before_upload = !s.settings.uploads.confirm_before_upload
+                .UploadsAllowWeakSecrets => s.settings.uploads.allow_weak_secret_storage = !s.settings.uploads.allow_weak_secret_storage
+                .S3PublicRead => s.settings.uploads.s3.public_read = !s.settings.uploads.s3.public_read
+            }
+            s.settings_dirty = true
+        }
+        .SetChoice(ch) => {
+            match ch {
+                .ThemeSystem => s.settings.general.toolbar_theme = "system"
+                .ThemeDark => s.settings.general.toolbar_theme = "dark"
+                .ThemeLight => s.settings.general.toolbar_theme = "light"
+                .QuickCopy => s.settings.capture.quick_action = "copy"
+                .QuickSave => s.settings.capture.quick_action = "save"
+                .QuickCopySave => s.settings.capture.quick_action = "copy+save"
+                .QuickSaveCopyPath => s.settings.capture.quick_action = "save+copyPath"
+                .QuickNone => s.settings.capture.quick_action = "none"
+                .BeautifyPreset(idx) => {
+                    s.settings.capture.auto_beautify_preset = idx
+                    s.settings.capture.auto_beautify_custom = ""
+                }
+                .CornerBottomRight => s.settings.capture.thumbnail_corner = "bottom-right"
+                .CornerBottomLeft => s.settings.capture.thumbnail_corner = "bottom-left"
+                .CornerTopRight => s.settings.capture.thumbnail_corner = "top-right"
+                .CornerTopLeft => s.settings.capture.thumbnail_corner = "top-left"
+                .StackStack => s.settings.capture.thumbnail_stacking = "stack"
+                .StackReplace => s.settings.capture.thumbnail_stacking = "replace"
+                .PinOriginal => s.settings.capture.pin_placement = "original"
+                .PinCenter => s.settings.capture.pin_placement = "center"
+                .OcrWindowCopy => s.settings.capture.ocr_action = "window+copy"
+                .OcrWindow => s.settings.capture.ocr_action = "window"
+                .OcrCopy => s.settings.capture.ocr_action = "copy"
+                .SaveDefaultFolder => s.settings.output.save_action = "default-folder"
+                .SaveAsk => s.settings.output.save_action = "ask"
+                .FormatPng => s.settings.output.image_format = "png"
+                .FormatJpeg => s.settings.output.image_format = "jpeg"
+                .FormatWebp => s.settings.output.image_format = "webp"
+                .FontSans => s.settings.tools.text_font = "sans"
+                .FontSerif => s.settings.tools.text_font = "serif"
+                .FontMono => s.settings.tools.text_font = "mono"
+                .FontHand => s.settings.tools.text_font = "hand"
+                .RecFps15 => s.settings.recording.fps = 15
+                .RecFps24 => s.settings.recording.fps = 24
+                .RecFps30 => s.settings.recording.fps = 30
+                .RecFps60 => s.settings.recording.fps = 60
+                .RecQualityCompact => s.settings.recording.quality = "compact"
+                .RecQualityStandard => s.settings.recording.quality = "standard"
+                .RecQualityHigh => s.settings.recording.quality = "high"
+                .RecQualityUltra => s.settings.recording.quality = "ultra"
+                .RecWhenReveal => s.settings.recording.when_done = "reveal"
+                .RecWhenOpen => s.settings.recording.when_done = "open"
+                .RecWhenCopyPath => s.settings.recording.when_done = "copyPath"
+                .UploadNone => s.settings.uploads.provider = "none"
+                .UploadHttp => s.settings.uploads.provider = "http"
+                .UploadS3 => s.settings.uploads.provider = "s3"
+            }
+            s.settings_dirty = true
+        }
+        .SetNum(which, raw, done) => {
+            let (lo, hi, _) = num_range(which)
+            let val = std.num.clamp(raw, lo, hi).to_u64()
+            match which {
+                .AutoBeautifyPadding => s.settings.capture.auto_beautify_padding = val
+                .AutoBeautifyRadius => s.settings.capture.auto_beautify_radius = val
+                .AutoBeautifyShadow => s.settings.capture.auto_beautify_shadow = val
+                .CaptureDelay => s.settings.capture.delay_seconds = val
+                .ThumbnailDismiss => s.settings.capture.thumbnail_dismiss_seconds = val
+                .ImageQuality => s.settings.output.image_quality = val
+                .HistorySize => s.settings.output.history_size = val
+                .ToolStrokeWidth => { s.settings.tools.stroke_width = val; s.stroke_width = val }
+                .ToolTextSize => s.settings.tools.text_size = val
+                .ToolSpotlightDim => s.settings.tools.spotlight_dim = val
+                .ToolMagnifyZoom => s.settings.tools.magnify_zoom_tenths = val
+                .ScrollMaxHeight => s.settings.scroll_max_height = val
+            }
+            s.settings_dirty = s.settings_dirty || done
+        }
+        .RecordHotkey(ix) => {
+            s.hotkey_recording = .Some(ix)
+            s.hotkey_held = ""
+            s.hotkey_note = ""
+        }
+        .HotkeyPress(press) => apply_hotkey_press(mut s, move press)
+        .ClearHotkey(ix) => {
+            anyshot.core.set_hotkey_value(mut s.settings.hotkeys, ix, "")
+            s.hotkey_recording = .None
+            s.settings_dirty = true
+        }
+        .SetStr(which, val) => {
+            match which {
+                .OutputSaveDir => s.settings.output.save_dir = val
+                .OutputFilenameTemplate => s.settings.output.filename_template = val
+                .RecordingSaveDir => s.settings.recording.save_dir = val
+                .RecordingFilenameTemplate => s.settings.recording.filename_template = val
+                .HttpUrl => s.settings.uploads.http.url = val
+                .HttpFileField => s.settings.uploads.http.file_field = val
+                .HttpResponseUrlPath => s.settings.uploads.http.response_url_path = val
+                .S3Endpoint => s.settings.uploads.s3.endpoint = val
+                .S3Region => s.settings.uploads.s3.r#region = val
+                .S3Bucket => s.settings.uploads.s3.bucket = val
+                .S3PublicUrlBase => s.settings.uploads.s3.public_url_base = val
+                .S3PathPrefix => s.settings.uploads.s3.path_prefix = val
+            }
+            s.settings_dirty = true
+        }
+        .ToggleEnabledTool(tid) => {
+            s.settings.tools.toggle_tool_enabled(tid)
+            s.settings_dirty = true
+        }
+        .ResetEnabledTools => {
+            s.settings.tools.reset_enabled_tools()
+            s.settings_dirty = true
+        }
+        .EditUploadKey(ix, typed) => s.upload_drafts[ix] = unmask(s.upload_drafts[ix], typed)
+        .RequestNewCapture(mode) => {
+            s.pending_capture = .Some(mode)
+            cmds.quit()
+        }
+        _ => {}
+    }
+}
+
+pub const ADJUST_PRESETS: [str; 6] = ["None", "Mono", "Noir", "Fade", "Vivid", "Crisp"]
+
+pub fn adjust_preset(ix: u64) -> anyshot.engine.Adjust {
+    let (brightness, contrast, saturation, sharpness): (f64, f64, f64, f64) = match ix {
+        1 => (0.0, 1.0, 0.0, 0.0)
+        2 => (-0.05, 1.4, 0.0, 0.3)
+        3 => (0.08, 0.8, 0.75, 0.0)
+        4 => (0.0, 1.1, 1.5, 0.2)
+        5 => (0.0, 1.15, 1.1, 0.8)
+        _ => (0.0, 1.0, 1.0, 0.0)
+    }
+    anyshot.engine.Adjust { brightness, contrast, saturation, sharpness }
+}
+
+/// Settings store a custom default frame as a blank document that only carries the background.
+priv fn frame_as_json(b: anyshot.engine.Beautify) -> str {
+    let doc = anyshot.engine.empty_doc(1.0)
+    doc.effects.beautify = b.clone_val()
+    anyshot.engine.encode_doc_json(doc)
+}
+
+/// Background new captures are framed with.
+pub fn default_frame_background(cap: anyshot.core.CaptureSettings) -> anyshot.core.Background {
+    if !cap.auto_beautify_custom.is_empty() {
+        let doc = anyshot.engine.decode_doc_json(cap.auto_beautify_custom)
+        if !(doc.effects.beautify.background is .Preset) { return doc.effects.beautify.clone_val().background }
+    }
+    .Preset(cap.auto_beautify_preset)
+}
+
+/// The text style chosen in Settings.
+pub fn text_style_of(t: anyshot.core.ToolSettings) -> anyshot.engine.TextStyle {
+    anyshot.engine.TextStyle {
+        font: anyshot.core.TextFont.parse(t.text_font) ?? .Sans
+        bold: t.text_bold
+        italic: t.text_italic
+        underline: t.text_underline
+        outline: t.text_outline
+    }
+}

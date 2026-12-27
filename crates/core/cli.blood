@@ -1,0 +1,225 @@
+/// Command-line flag and file argument parsing for single-instance & headless modes.
+namespace anyshot.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AppAction {
+    CaptureArea
+    CaptureScreen
+    CaptureOcr
+    QuickCapture
+    CaptureLastArea
+    ScrollCapture
+    RecordArea
+    RecordGif
+    StopRecording
+    TogglePauseRecording
+    History
+    Settings
+    PinClipboard
+    OpenClipboard
+    CheckForUpdates
+    OpenImage
+    StartTray
+    Quit
+    ShowHelp
+    ShowVersion
+    HeadlessRender
+    HeadlessOcr
+    HeadlessStitch
+}
+
+@derive(Eq, Show)
+pub struct CliCommand {
+    pub action: AppAction
+    pub file: Option<str> = .None
+    pub output: Option<str> = .None
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// True when `path` has an image or `.anyshot` extension.
+pub fn is_openable_file(path: str) -> bool {
+    let low = ascii_lower_str(path)
+    low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif")
+        || low.ends_with(".bmp")
+        || low.ends_with(".anyshot")
+}
+
+priv fn decode_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Decodes a `file://` URI into a filesystem path, or returns `arg` unchanged.
+pub fn strip_file_url(arg: str) -> Option<str> {
+    let low = ascii_lower_str(arg)
+    if !low.starts_with("file://") { return .Some(arg.clone()) }
+    let rest_v: view str = arg[7..]
+    let rest = rest_v.to_owned()
+    let raw = if rest.starts_with("localhost/") {
+        let rv: view str = rest[9..]
+        rv.to_owned()
+    } else if rest.starts_with("/") {
+        rest
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '%' && i + 2 < raw.len() {
+            if decode_hex_nibble(raw.byte(i + 1)) is .Some(hi) {
+                if decode_hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    .Some(out.to_str() ?? raw)
+}
+
+priv fn flag_action(arg: str) -> Option<AppAction> {
+    if arg == "--capture" { return .Some(.CaptureArea) }
+    if arg == "--capture-screen" || arg == "--screen" { return .Some(.CaptureScreen) }
+    if arg == "--capture-ocr" || arg == "--ocr" { return .Some(.CaptureOcr) }
+    if arg == "--quick-capture" { return .Some(.QuickCapture) }
+    if arg == "--capture-last" { return .Some(.CaptureLastArea) }
+    if arg == "--scroll-capture" { return .Some(.ScrollCapture) }
+    if arg == "--record" { return .Some(.RecordArea) }
+    if arg == "--record-gif" || arg == "--gif" { return .Some(.RecordGif) }
+    if arg == "--stop-recording" { return .Some(.StopRecording) }
+    if arg == "--pause-recording" { return .Some(.TogglePauseRecording) }
+    if arg == "--history" { return .Some(.History) }
+    if arg == "--settings" { return .Some(.Settings) }
+    if arg == "--check-updates" { return .Some(.CheckForUpdates) }
+    if arg == "--tray" { return .Some(.StartTray) }
+    if arg == "--quit" { return .Some(.Quit) }
+    if arg == "--pin-clipboard" { return .Some(.PinClipboard) }
+    if arg == "--open-clipboard" { return .Some(.OpenClipboard) }
+    if arg == "--help" || arg == "-h" { return .Some(.ShowHelp) }
+    if arg == "--version" || arg == "-V" { return .Some(.ShowVersion) }
+    .None
+}
+
+priv fn resolve_path(cwd: Option<str>, file: str) -> str {
+    if file.is_empty() || file.starts_with("/") { return file.clone() }
+    match cwd {
+        .Some(dir) => if dir.is_empty() { file.clone() } else { std.path.join(dir, file) }
+        .None => file.clone()
+    }
+}
+
+/// Parses Blood `std.os.args()` (note: index 0 is the first argument, NOT argv[0]).
+pub fn parse_cli(args: [str], cwd: Option<str>) -> Vec<CliCommand> {
+    let commands: Vec<CliCommand> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if flag_action(arg) is .Some(act) {
+            commands.push(CliCommand { action: act })
+            i += 1
+            continue
+        }
+        if arg == "--open" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                let p = resolve_path(cwd, args[i + 1])
+                commands.push(CliCommand { action: .OpenImage, file: .Some(p) })
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if arg.starts_with("--open=") {
+            let fv: view str = arg[7..]
+            let p = resolve_path(cwd, fv.to_owned())
+            commands.push(CliCommand { action: .OpenImage, file: .Some(p) })
+            i += 1
+            continue
+        }
+        if arg == "--render-project" {
+            if i + 2 < args.len() {
+                let src = resolve_path(cwd, args[i + 1])
+                let dst = resolve_path(cwd, args[i + 2])
+                commands.push(CliCommand { action: .HeadlessRender, file: .Some(src), output: .Some(dst) })
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        if arg == "--ocr-file" {
+            if i + 1 < args.len() {
+                let src = resolve_path(cwd, args[i + 1])
+                commands.push(CliCommand { action: .HeadlessOcr, file: .Some(src) })
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if !arg.starts_with("-") {
+            if strip_file_url(arg) is .Some(path) {
+                if is_openable_file(path) {
+                    let p = resolve_path(cwd, path)
+                    commands.push(CliCommand { action: .OpenImage, file: .Some(p) })
+                }
+            }
+        }
+        i += 1
+    }
+    commands
+}
+
+pub fn cli_help_text() -> str {
+    """
+anyshot — Capture, annotate, and record your screen (native Blood edition)
+
+Usage: anyshot [OPTIONS] [FILE...]
+
+Capture & Recording:
+  --capture              Capture an area interactively
+  --capture-screen       Capture the full screen
+  --capture-ocr          Capture an area and run offline OCR
+  --quick-capture        Capture area directly with default quick action
+  --capture-last         Re-capture the last selected area
+  --scroll-capture       Start scrolling capture
+  --record               Record an area to MP4 (or stop if recording)
+  --record-gif           Record an area to animated GIF
+  --stop-recording       Stop the active recording
+  --pause-recording      Pause or resume the active recording
+
+Windows & Files:
+  --history              Open capture history
+  --settings             Open settings
+  --check-updates        Look for a new version
+  --pin-clipboard        Pin the current clipboard image on screen
+  --open-clipboard       Open the clipboard image in the editor
+  --open FILE            Open an image or .anyshot project in the editor
+
+Headless Utilities:
+  --render-project IN OUT  Render a .anyshot project to PNG/JPEG/WebP
+  --ocr-file IN            Run offline OCR on an image file
+
+Other:
+  -h, --help             Show this help message
+  -V, --version          Print version information
+"""
+}

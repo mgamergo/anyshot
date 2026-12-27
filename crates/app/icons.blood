@@ -1,0 +1,513 @@
+/// Original Anyshot 20x20 line icons rendered natively on GPU via `ui.canvas.Ctx`
+/// plus compact icon-button and circular color-swatch controls.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum IconId {
+    Select
+    Pencil
+    Line
+    Arrow
+    Rect
+    Ellipse
+    Marker
+    Text
+    Number
+    Censor
+    Spotlight
+    Magnify
+    Measure
+    Beautify
+    Undo
+    Redo
+    Copy
+    Save
+    Edit
+    Ocr
+    Pin
+    Record
+    Gif
+    Scroll
+    History
+    Settings
+    Monitor
+    Close
+    Trash
+    Duplicate
+    Pause
+    Play
+    Stop
+    Capture
+    Stamp
+    Picker
+    Invert
+    Adjust
+    ZoomIn
+    ZoomOut
+    Fit
+    Moon
+    Sun
+    ChevronDown
+    Check
+    Plus
+    Minus
+    Back
+    Swap
+    Shuffle
+    Dashed
+    Dotted
+    RectBoth
+    RectFill
+    Upload
+}
+
+priv fn ipt(sc: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * sc, y * sc) }
+
+/// Paints a crisp 20x20 Anyshot line icon scaled cleanly into `size` points.
+pub fn paint_icon(mut c: ui.canvas.Ctx, icon: IconId, size: f32, ink: ui.Color) {
+    let sc = size / 20.0
+    let sw = (1.7 * sc).max(1.2)
+    let st = ui.canvas.StrokeStyle { width: sw, ink }
+    let st_dim = ui.canvas.StrokeStyle { width: (1.3 * sc).max(1.0), ink: ink.with_alpha(0.65) }
+
+    match icon {
+        .Select => {
+            // Cursor arrow
+            c.line(ipt(sc, 5.0, 3.0), ipt(sc, 15.0, 9.0), st)
+            c.line(ipt(sc, 15.0, 9.0), ipt(sc, 10.8, 10.2), st)
+            c.line(ipt(sc, 10.8, 10.2), ipt(sc, 13.0, 15.0), st)
+            c.line(ipt(sc, 13.0, 15.0), ipt(sc, 11.0, 16.0), st)
+            c.line(ipt(sc, 11.0, 16.0), ipt(sc, 8.7, 11.3), st)
+            c.line(ipt(sc, 8.7, 11.3), ipt(sc, 5.0, 14.0), st)
+            c.line(ipt(sc, 5.0, 14.0), ipt(sc, 5.0, 3.0), st)
+        }
+        .Pencil => {
+            c.line(ipt(sc, 4.0, 16.0), ipt(sc, 5.0, 12.0), st)
+            c.line(ipt(sc, 5.0, 12.0), ipt(sc, 13.5, 3.5), st)
+            c.line(ipt(sc, 13.5, 3.5), ipt(sc, 16.5, 6.5), st)
+            c.line(ipt(sc, 16.5, 6.5), ipt(sc, 8.0, 15.0), st)
+            c.line(ipt(sc, 8.0, 15.0), ipt(sc, 4.0, 16.0), st)
+            c.line(ipt(sc, 11.5, 5.5), ipt(sc, 14.5, 8.5), st)
+        }
+        .Line => {
+            c.line(ipt(sc, 4.0, 16.0), ipt(sc, 16.0, 4.0), st)
+        }
+        .Arrow => {
+            c.line(ipt(sc, 4.0, 16.0), ipt(sc, 15.0, 5.0), st)
+            c.line(ipt(sc, 8.5, 4.5), ipt(sc, 15.5, 4.5), st)
+            c.line(ipt(sc, 15.5, 4.5), ipt(sc, 15.5, 11.5), st)
+        }
+        .Rect => {
+            canvas_stroke_rect(mut c, 3.5 * sc, 5.0 * sc, 13.0 * sc, 10.0 * sc, st)
+        }
+        .Ellipse => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 5.5 * sc, st)
+        }
+        .Marker => {
+            c.line(ipt(sc, 6.0, 13.0), ipt(sc, 12.5, 4.0), st)
+            c.line(ipt(sc, 12.5, 4.0), ipt(sc, 15.5, 6.2), st)
+            c.line(ipt(sc, 15.5, 6.2), ipt(sc, 9.0, 15.0), st)
+            c.line(ipt(sc, 9.0, 15.0), ipt(sc, 6.0, 15.0), st)
+            c.line(ipt(sc, 6.0, 15.0), ipt(sc, 6.0, 13.0), st)
+            c.line(ipt(sc, 4.0, 17.0), ipt(sc, 16.0, 17.0), st_dim)
+        }
+        .Text => {
+            c.line(ipt(sc, 5.0, 5.0), ipt(sc, 15.0, 5.0), st)
+            c.line(ipt(sc, 10.0, 5.0), ipt(sc, 10.0, 16.0), st)
+            c.line(ipt(sc, 7.8, 16.0), ipt(sc, 12.2, 16.0), st)
+        }
+        .Number => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 7.0 * sc, st)
+            c.line(ipt(sc, 8.8, 7.8), ipt(sc, 10.5, 6.5), st)
+            c.line(ipt(sc, 10.5, 6.5), ipt(sc, 10.5, 14.0), st)
+        }
+        .Censor => {
+            canvas_stroke_rect(mut c, 3.5 * sc, 3.5 * sc, 13.0 * sc, 13.0 * sc, st)
+            c.line(ipt(sc, 3.5, 8.0), ipt(sc, 16.5, 8.0), st_dim)
+            c.line(ipt(sc, 3.5, 12.0), ipt(sc, 16.5, 12.0), st_dim)
+            c.line(ipt(sc, 8.0, 3.5), ipt(sc, 8.0, 16.5), st_dim)
+            c.line(ipt(sc, 12.0, 3.5), ipt(sc, 12.0, 16.5), st_dim)
+        }
+        .Spotlight => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 3.8 * sc, 3.8 * sc, st)
+            c.line(ipt(sc, 10.0, 2.5), ipt(sc, 10.0, 4.5), st)
+            c.line(ipt(sc, 10.0, 15.5), ipt(sc, 10.0, 17.5), st)
+            c.line(ipt(sc, 2.5, 10.0), ipt(sc, 4.5, 10.0), st)
+            c.line(ipt(sc, 15.5, 10.0), ipt(sc, 17.5, 10.0), st)
+            c.line(ipt(sc, 4.7, 4.7), ipt(sc, 6.1, 6.1), st)
+            c.line(ipt(sc, 13.9, 13.9), ipt(sc, 15.3, 15.3), st)
+            c.line(ipt(sc, 4.7, 15.3), ipt(sc, 6.1, 13.9), st)
+            c.line(ipt(sc, 13.9, 6.1), ipt(sc, 15.3, 4.7), st)
+        }
+        .Magnify => {
+            canvas_stroke_ellipse(mut c, 8.5 * sc, 8.5 * sc, 5.0 * sc, 5.0 * sc, st)
+            c.line(ipt(sc, 12.2, 12.2), ipt(sc, 17.0, 17.0), st)
+            c.line(ipt(sc, 6.5, 8.5), ipt(sc, 10.5, 8.5), st)
+            c.line(ipt(sc, 8.5, 6.5), ipt(sc, 8.5, 10.5), st)
+        }
+        .Measure => {
+            c.line(ipt(sc, 3.0, 13.5), ipt(sc, 13.5, 3.0), st)
+            c.line(ipt(sc, 13.5, 3.0), ipt(sc, 17.0, 6.5), st)
+            c.line(ipt(sc, 17.0, 6.5), ipt(sc, 6.5, 17.0), st)
+            c.line(ipt(sc, 6.5, 17.0), ipt(sc, 3.0, 13.5), st)
+            c.line(ipt(sc, 6.0, 10.5), ipt(sc, 7.5, 12.0), st)
+            c.line(ipt(sc, 8.5, 8.0), ipt(sc, 9.8, 9.3), st)
+            c.line(ipt(sc, 11.0, 5.5), ipt(sc, 12.5, 7.0), st)
+        }
+        .Beautify => {
+            canvas_stroke_rect(mut c, 3.0 * sc, 3.0 * sc, 14.0 * sc, 14.0 * sc, st_dim)
+            canvas_stroke_rect(mut c, 6.0 * sc, 6.0 * sc, 8.0 * sc, 8.0 * sc, st)
+        }
+        .Undo => {
+            c.line(ipt(sc, 7.5, 5.0), ipt(sc, 4.0, 8.5), st)
+            c.line(ipt(sc, 4.0, 8.5), ipt(sc, 7.5, 12.0), st)
+            c.line(ipt(sc, 4.5, 8.5), ipt(sc, 12.5, 8.5), st)
+            c.line(ipt(sc, 12.5, 8.5), ipt(sc, 15.5, 11.0), st)
+            c.line(ipt(sc, 15.5, 11.0), ipt(sc, 15.5, 14.0), st)
+            c.line(ipt(sc, 15.5, 14.0), ipt(sc, 12.5, 16.0), st)
+            c.line(ipt(sc, 12.5, 16.0), ipt(sc, 9.0, 16.0), st)
+        }
+        .Redo => {
+            c.line(ipt(sc, 12.5, 5.0), ipt(sc, 16.0, 8.5), st)
+            c.line(ipt(sc, 16.0, 8.5), ipt(sc, 12.5, 12.0), st)
+            c.line(ipt(sc, 15.5, 8.5), ipt(sc, 7.5, 8.5), st)
+            c.line(ipt(sc, 7.5, 8.5), ipt(sc, 4.5, 11.0), st)
+            c.line(ipt(sc, 4.5, 11.0), ipt(sc, 4.5, 14.0), st)
+            c.line(ipt(sc, 4.5, 14.0), ipt(sc, 7.5, 16.0), st)
+            c.line(ipt(sc, 7.5, 16.0), ipt(sc, 11.0, 16.0), st)
+        }
+        .Copy => {
+            canvas_stroke_rect(mut c, 6.5 * sc, 6.5 * sc, 10.0 * sc, 10.0 * sc, st)
+            c.line(ipt(sc, 13.5, 6.5), ipt(sc, 13.5, 3.5), st)
+            c.line(ipt(sc, 13.5, 3.5), ipt(sc, 3.5, 3.5), st)
+            c.line(ipt(sc, 3.5, 3.5), ipt(sc, 3.5, 13.5), st)
+            c.line(ipt(sc, 3.5, 13.5), ipt(sc, 6.5, 13.5), st)
+        }
+        .Save => {
+            c.line(ipt(sc, 10.0, 3.5), ipt(sc, 10.0, 12.5), st)
+            c.line(ipt(sc, 6.5, 9.5), ipt(sc, 10.0, 13.0), st)
+            c.line(ipt(sc, 10.0, 13.0), ipt(sc, 13.5, 9.5), st)
+            c.line(ipt(sc, 4.0, 14.0), ipt(sc, 4.0, 16.5), st)
+            c.line(ipt(sc, 4.0, 16.5), ipt(sc, 16.0, 16.5), st)
+            c.line(ipt(sc, 16.0, 16.5), ipt(sc, 16.0, 14.0), st)
+        }
+        .Edit => {
+            canvas_stroke_rect(mut c, 3.5 * sc, 3.5 * sc, 13.0 * sc, 13.0 * sc, st)
+            c.line(ipt(sc, 7.0, 13.0), ipt(sc, 12.5, 7.5), st)
+            c.line(ipt(sc, 11.0, 6.5), ipt(sc, 13.5, 9.0), st)
+        }
+        .Ocr => {
+            // Corner brackets + text lines
+            c.line(ipt(sc, 3.5, 7.0), ipt(sc, 3.5, 3.5), st)
+            c.line(ipt(sc, 3.5, 3.5), ipt(sc, 7.0, 3.5), st)
+            c.line(ipt(sc, 13.0, 3.5), ipt(sc, 16.5, 3.5), st)
+            c.line(ipt(sc, 16.5, 3.5), ipt(sc, 16.5, 7.0), st)
+            c.line(ipt(sc, 16.5, 13.0), ipt(sc, 16.5, 16.5), st)
+            c.line(ipt(sc, 16.5, 16.5), ipt(sc, 13.0, 16.5), st)
+            c.line(ipt(sc, 7.0, 16.5), ipt(sc, 3.5, 16.5), st)
+            c.line(ipt(sc, 3.5, 16.5), ipt(sc, 3.5, 13.0), st)
+            c.line(ipt(sc, 6.8, 8.2), ipt(sc, 13.2, 8.2), st)
+            c.line(ipt(sc, 6.8, 11.8), ipt(sc, 11.5, 11.8), st)
+        }
+        .Upload => {
+            c.line(ipt(sc, 10.0, 12.5), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 6.5, 7.0), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 13.5, 7.0), ipt(sc, 10.0, 3.5), st)
+            c.line(ipt(sc, 3.5, 12.5), ipt(sc, 3.5, 16.5), st)
+            c.line(ipt(sc, 3.5, 16.5), ipt(sc, 16.5, 16.5), st)
+            c.line(ipt(sc, 16.5, 16.5), ipt(sc, 16.5, 12.5), st)
+        }
+        .Pin => {
+            c.line(ipt(sc, 7.5, 3.5), ipt(sc, 12.5, 3.5), st)
+            c.line(ipt(sc, 8.0, 3.5), ipt(sc, 8.0, 8.5), st)
+            c.line(ipt(sc, 12.0, 3.5), ipt(sc, 12.0, 8.5), st)
+            c.line(ipt(sc, 5.5, 11.0), ipt(sc, 14.5, 11.0), st)
+            c.line(ipt(sc, 8.0, 8.5), ipt(sc, 5.5, 11.0), st)
+            c.line(ipt(sc, 12.0, 8.5), ipt(sc, 14.5, 11.0), st)
+            c.line(ipt(sc, 10.0, 11.0), ipt(sc, 10.0, 17.0), st)
+        }
+        .Record => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 7.0 * sc, st)
+            canvas_fill_rect(mut c, 7.0 * sc, 7.0 * sc, 6.0 * sc, 6.0 * sc, ui.Color.srgb(239, 68, 68, 0.96))
+        }
+        .Gif => {
+            canvas_stroke_rect(mut c, 2.5 * sc, 5.0 * sc, 15.0 * sc, 10.0 * sc, st)
+            // Mini film sprocket ticks + play triangle
+            c.line(ipt(sc, 5.0, 7.5), ipt(sc, 5.0, 12.5), st)
+            c.line(ipt(sc, 8.5, 7.5), ipt(sc, 13.5, 10.0), st)
+            c.line(ipt(sc, 13.5, 10.0), ipt(sc, 8.5, 12.5), st)
+            c.line(ipt(sc, 8.5, 12.5), ipt(sc, 8.5, 7.5), st)
+        }
+        .Scroll => {
+            canvas_stroke_rect(mut c, 5.0 * sc, 2.5 * sc, 10.0 * sc, 15.0 * sc, st)
+            c.line(ipt(sc, 10.0, 6.0), ipt(sc, 10.0, 14.0), st)
+            c.line(ipt(sc, 8.0, 8.0), ipt(sc, 10.0, 6.0), st)
+            c.line(ipt(sc, 10.0, 6.0), ipt(sc, 12.0, 8.0), st)
+            c.line(ipt(sc, 8.0, 12.0), ipt(sc, 10.0, 14.0), st)
+            c.line(ipt(sc, 10.0, 14.0), ipt(sc, 12.0, 12.0), st)
+        }
+        .History => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 7.0 * sc, st)
+            c.line(ipt(sc, 10.0, 6.0), ipt(sc, 10.0, 10.0), st)
+            c.line(ipt(sc, 10.0, 10.0), ipt(sc, 13.5, 12.0), st)
+        }
+        .Settings => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 3.0 * sc, 3.0 * sc, st)
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 6.2 * sc, 6.2 * sc, st_dim)
+            c.line(ipt(sc, 10.0, 2.2), ipt(sc, 10.0, 4.2), st)
+            c.line(ipt(sc, 10.0, 15.8), ipt(sc, 10.0, 17.8), st)
+            c.line(ipt(sc, 2.2, 10.0), ipt(sc, 4.2, 10.0), st)
+            c.line(ipt(sc, 15.8, 10.0), ipt(sc, 17.8, 10.0), st)
+        }
+        .Monitor => {
+            canvas_stroke_rect(mut c, 3.0 * sc, 4.0 * sc, 14.0 * sc, 9.5 * sc, st)
+            c.line(ipt(sc, 10.0, 13.5), ipt(sc, 10.0, 16.5), st)
+            c.line(ipt(sc, 6.5, 16.5), ipt(sc, 13.5, 16.5), st)
+        }
+        .Close => {
+            c.line(ipt(sc, 5.0, 5.0), ipt(sc, 15.0, 15.0), st)
+            c.line(ipt(sc, 15.0, 5.0), ipt(sc, 5.0, 15.0), st)
+        }
+        .Trash => {
+            c.line(ipt(sc, 4.5, 6.0), ipt(sc, 15.5, 6.0), st)
+            c.line(ipt(sc, 8.0, 6.0), ipt(sc, 8.0, 4.0), st)
+            c.line(ipt(sc, 8.0, 4.0), ipt(sc, 12.0, 4.0), st)
+            c.line(ipt(sc, 12.0, 4.0), ipt(sc, 12.0, 6.0), st)
+            c.line(ipt(sc, 6.0, 6.0), ipt(sc, 6.8, 16.5), st)
+            c.line(ipt(sc, 6.8, 16.5), ipt(sc, 13.2, 16.5), st)
+            c.line(ipt(sc, 13.2, 16.5), ipt(sc, 14.0, 6.0), st)
+        }
+        .Duplicate => {
+            canvas_stroke_rect(mut c, 4.0 * sc, 4.0 * sc, 8.5 * sc, 8.5 * sc, st)
+            canvas_stroke_rect(mut c, 7.5 * sc, 7.5 * sc, 8.5 * sc, 8.5 * sc, st)
+        }
+        .Pause => {
+            c.line(ipt(sc, 7.0, 4.5), ipt(sc, 7.0, 15.5), st)
+            c.line(ipt(sc, 13.0, 4.5), ipt(sc, 13.0, 15.5), st)
+        }
+        .Play => {
+            c.tri_solid(ipt(sc, 7.0, 4.5), ipt(sc, 15.5, 10.0), ipt(sc, 7.0, 15.5), ink, 0u32)
+        }
+        .Stop => {
+            canvas_fill_rect(mut c, 5.5 * sc, 5.5 * sc, 9.0 * sc, 9.0 * sc, ink)
+        }
+        .Capture => {
+            // Dashed crosshair crop reticle
+            c.line(ipt(sc, 3.5, 7.0), ipt(sc, 3.5, 3.5), st)
+            c.line(ipt(sc, 3.5, 3.5), ipt(sc, 7.0, 3.5), st)
+            c.line(ipt(sc, 13.0, 3.5), ipt(sc, 16.5, 3.5), st)
+            c.line(ipt(sc, 16.5, 3.5), ipt(sc, 16.5, 7.0), st)
+            c.line(ipt(sc, 16.5, 13.0), ipt(sc, 16.5, 16.5), st)
+            c.line(ipt(sc, 16.5, 16.5), ipt(sc, 13.0, 16.5), st)
+            c.line(ipt(sc, 7.0, 16.5), ipt(sc, 3.5, 16.5), st)
+            c.line(ipt(sc, 3.5, 16.5), ipt(sc, 3.5, 13.0), st)
+            c.line(ipt(sc, 10.0, 7.0), ipt(sc, 10.0, 13.0), st)
+            c.line(ipt(sc, 7.0, 10.0), ipt(sc, 13.0, 10.0), st)
+        }
+        .Stamp => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 7.0 * sc, st)
+            c.line(ipt(sc, 7.0, 11.5), ipt(sc, 8.5, 13.0), st)
+            c.line(ipt(sc, 8.5, 13.0), ipt(sc, 11.5, 13.0), st)
+            c.line(ipt(sc, 11.5, 13.0), ipt(sc, 13.0, 11.5), st)
+            canvas_fill_rect(mut c, 6.8 * sc, 7.2 * sc, 1.6 * sc, 1.6 * sc, ink)
+            canvas_fill_rect(mut c, 11.6 * sc, 7.2 * sc, 1.6 * sc, 1.6 * sc, ink)
+        }
+        .Picker => {
+            c.line(ipt(sc, 11.8, 5.2), ipt(sc, 14.8, 8.2), st)
+            c.line(ipt(sc, 14.5, 3.0), ipt(sc, 17.0, 5.5), st)
+            c.line(ipt(sc, 17.0, 5.5), ipt(sc, 14.0, 8.5), st)
+            c.line(ipt(sc, 14.5, 3.0), ipt(sc, 11.5, 6.0), st)
+            c.line(ipt(sc, 12.0, 7.5), ipt(sc, 5.0, 14.5), st)
+            c.line(ipt(sc, 5.0, 14.5), ipt(sc, 4.0, 16.5), st)
+        }
+        .Invert => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 7.0 * sc, 7.0 * sc, st)
+            let mid = ipt(sc, 10.0, 10.0)
+            for i in 0..12u64 {
+                let a0 = -1.5707963 + i.to_f64() * 0.2617994
+                let a1 = a0 + 0.2617994
+                c.tri_solid(
+                    mid,
+                    ipt(sc, 10.0 + 7.0 * a0.cos().to_f32(), 10.0 + 7.0 * a0.sin().to_f32()),
+                    ipt(sc, 10.0 + 7.0 * a1.cos().to_f32(), 10.0 + 7.0 * a1.sin().to_f32()),
+                    ink, 0u32,
+                )
+            }
+        }
+        .Adjust => {
+            c.line(ipt(sc, 4.0, 6.0), ipt(sc, 16.0, 6.0), st)
+            c.line(ipt(sc, 4.0, 14.0), ipt(sc, 16.0, 14.0), st)
+            c.line(ipt(sc, 8.0, 4.2), ipt(sc, 8.0, 7.8), ui.canvas.StrokeStyle { width: 3.2 * sc, ink })
+            c.line(ipt(sc, 13.0, 12.2), ipt(sc, 13.0, 15.8), ui.canvas.StrokeStyle { width: 3.2 * sc, ink })
+        }
+        .ZoomIn => paint_icon(mut c, .Magnify, size, ink)
+        .ZoomOut => {
+            canvas_stroke_ellipse(mut c, 8.5 * sc, 8.5 * sc, 5.0 * sc, 5.0 * sc, st)
+            c.line(ipt(sc, 12.2, 12.2), ipt(sc, 17.0, 17.0), st)
+            c.line(ipt(sc, 6.5, 8.5), ipt(sc, 10.5, 8.5), st)
+        }
+        .Fit => {
+            c.line(ipt(sc, 3.5, 7.0), ipt(sc, 3.5, 3.5), st)
+            c.line(ipt(sc, 3.5, 3.5), ipt(sc, 7.0, 3.5), st)
+            c.line(ipt(sc, 13.0, 3.5), ipt(sc, 16.5, 3.5), st)
+            c.line(ipt(sc, 16.5, 3.5), ipt(sc, 16.5, 7.0), st)
+            c.line(ipt(sc, 16.5, 13.0), ipt(sc, 16.5, 16.5), st)
+            c.line(ipt(sc, 16.5, 16.5), ipt(sc, 13.0, 16.5), st)
+            c.line(ipt(sc, 7.0, 16.5), ipt(sc, 3.5, 16.5), st)
+            c.line(ipt(sc, 3.5, 16.5), ipt(sc, 3.5, 13.0), st)
+        }
+        .Moon => {
+            // Outer arc plus the inner bite of a crescent.
+            for i in 0..16u64 {
+                let a0 = 0.1 + i.to_f64() * 0.2827
+                let a1 = a0 + 0.2827
+                c.line(
+                    ipt(sc, 10.0 + 6.8 * a0.cos().to_f32(), 10.0 + 6.8 * a0.sin().to_f32()),
+                    ipt(sc, 10.0 + 6.8 * a1.cos().to_f32(), 10.0 + 6.8 * a1.sin().to_f32()), st,
+                )
+            }
+            c.line(ipt(sc, 9.2, 3.2), ipt(sc, 8.2, 6.2), st)
+            c.line(ipt(sc, 8.2, 6.2), ipt(sc, 9.6, 9.8), st)
+            c.line(ipt(sc, 9.6, 9.8), ipt(sc, 13.2, 11.6), st)
+            c.line(ipt(sc, 13.2, 11.6), ipt(sc, 16.8, 10.6), st)
+        }
+        .Sun => {
+            canvas_stroke_ellipse(mut c, 10.0 * sc, 10.0 * sc, 3.3 * sc, 3.3 * sc, st)
+            for i in 0..8u64 {
+                let a = i.to_f64() * 0.7853982
+                c.line(
+                    ipt(sc, 10.0 + 5.8 * a.cos().to_f32(), 10.0 + 5.8 * a.sin().to_f32()),
+                    ipt(sc, 10.0 + 7.6 * a.cos().to_f32(), 10.0 + 7.6 * a.sin().to_f32()), st,
+                )
+            }
+        }
+        .ChevronDown => {
+            c.line(ipt(sc, 6.0, 8.0), ipt(sc, 10.0, 12.0), st)
+            c.line(ipt(sc, 10.0, 12.0), ipt(sc, 14.0, 8.0), st)
+        }
+        .Check => {
+            let bold = ui.canvas.StrokeStyle { width: (2.4 * sc).max(1.6), ink }
+            c.line(ipt(sc, 4.5, 10.5), ipt(sc, 8.0, 14.0), bold)
+            c.line(ipt(sc, 8.0, 14.0), ipt(sc, 15.5, 6.0), bold)
+        }
+        .Plus => {
+            c.line(ipt(sc, 10.0, 4.5), ipt(sc, 10.0, 15.5), st)
+            c.line(ipt(sc, 4.5, 10.0), ipt(sc, 15.5, 10.0), st)
+        }
+        .Dashed => {
+            let bold = ui.canvas.StrokeStyle { width: (2.2 * sc).max(1.6), ink }
+            for i in 0..3u64 {
+                let x = 2.5 + i.to_f32() * 5.6
+                c.line(ipt(sc, x, 10.0), ipt(sc, x + 3.6, 10.0), bold)
+            }
+        }
+        .Dotted => for i in 0..4u64 {
+            canvas_fill_rect(mut c, (2.5 + i.to_f32() * 4.4) * sc, 8.9 * sc, 2.2 * sc, 2.2 * sc, ink)
+        }
+        .RectBoth => {
+            canvas_stroke_rect(mut c, 3.0 * sc, 4.5 * sc, 14.0 * sc, 11.0 * sc, st)
+            canvas_fill_rect(mut c, 6.0 * sc, 7.5 * sc, 8.0 * sc, 5.0 * sc, ink)
+        }
+        .RectFill => canvas_fill_rect(mut c, 3.0 * sc, 4.5 * sc, 14.0 * sc, 11.0 * sc, ink)
+        .Minus => c.line(ipt(sc, 4.5, 10.0), ipt(sc, 15.5, 10.0), st)
+        .Back => {
+            c.line(ipt(sc, 12.0, 5.0), ipt(sc, 7.0, 10.0), st)
+            c.line(ipt(sc, 7.0, 10.0), ipt(sc, 12.0, 15.0), st)
+        }
+        .Swap => {
+            c.line(ipt(sc, 4.0, 7.0), ipt(sc, 16.0, 7.0), st)
+            c.line(ipt(sc, 13.0, 4.0), ipt(sc, 16.0, 7.0), st)
+            c.line(ipt(sc, 4.0, 13.0), ipt(sc, 16.0, 13.0), st)
+            c.line(ipt(sc, 7.0, 16.0), ipt(sc, 4.0, 13.0), st)
+        }
+        .Shuffle => {
+            c.line(ipt(sc, 3.5, 6.0), ipt(sc, 7.0, 6.0), st)
+            c.line(ipt(sc, 7.0, 6.0), ipt(sc, 13.0, 14.0), st)
+            c.line(ipt(sc, 13.0, 14.0), ipt(sc, 16.5, 14.0), st)
+            c.line(ipt(sc, 3.5, 14.0), ipt(sc, 7.0, 14.0), st)
+            c.line(ipt(sc, 7.0, 14.0), ipt(sc, 13.0, 6.0), st)
+            c.line(ipt(sc, 13.0, 6.0), ipt(sc, 16.5, 6.0), st)
+            c.line(ipt(sc, 14.5, 4.0), ipt(sc, 16.5, 6.0), st)
+            c.line(ipt(sc, 14.5, 16.0), ipt(sc, 16.5, 14.0), st)
+        }
+    }
+}
+
+/// 32pt icon button.
+pub fn vector_icon_btn<M: std.Clone>(
+    mut v: ui.View<M>,
+    key: str,
+    label: str,
+    icon: IconId,
+    active: bool,
+    lk: Look,
+    move msg: M,
+) {
+    let ink = if active { lk.on_accent } else { lk.fg }
+    v.stack(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let btn_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(if active { lk.accent } else { ui.Color.clear() })
+            hover_bg: .Some(if active { lk.accent_hover } else { lk.hover })
+            pressed_bg: .Some(if active { lk.accent_press } else { lk.press })
+            radius: 7.0
+            pad: ui.Insets.zero()
+        })
+        v.button_box("action", label, .Fill, .Fill, btn_st, move msg)
+        let pad_st = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+        v.col("ic_wrap", ui.Box { w: .Fill, h: .Fill, style: pad_st }) { mut v =>
+            v.decorative()
+            v.canvas("ic", ui.Size { w: 18.0, h: 18.0 }) { mut c, _ => paint_icon(mut c, icon, 18.0, ink) }
+        }
+    }
+}
+
+/// High-contrast tooltip pill at `(x, y)` inside a full-window `v.stack`.
+pub fn draw_hover_tooltip<M>(mut v: ui.View<M>, text: str, x: f32, y: f32, lk: Look) {
+    if text.is_empty() { return }
+    let wrap_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    })
+    let pill_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(if lk.dark { ui.Color.srgb(244, 244, 245, 0.98) } else { ui.Color.srgb(24, 24, 27, 0.97) })
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        shadow_blur: 10.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.28
+    })
+    let txt_st = text_style(mut v, 11.5, FACE_TEXT_MEDIUM, if lk.dark { ui.Color.srgb(24, 24, 27, 1.0) } else { ui.Color.srgb(250, 250, 250, 1.0) })
+    v.col("hover_tip_wrap", ui.Box { w: .Hug, h: .Hug, style: wrap_st }) { mut v =>
+        v.decorative()
+        v.row("hover_tip", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+            v.decorative()
+            v.text("hover_tip_lbl", text, txt_st)
+        }
+    }
+}
+
+/// Circular colour swatch with an accent ring when selected.
+pub fn color_swatch_btn<M: std.Clone>(mut v: ui.View<M>, key: str, hex: str, selected: bool, lk: Look, move msg: M) {
+    let ring = v.style(ui.Style {
+        corners: .Circle
+        border_w: if selected { 2.0 } else { 0.0 }
+        border: .Some(lk.accent)
+        pad: ui.Insets.all(4.0)
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: ring }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(hex_to_ui_color(hex, 1.0))
+            border_w: 1.0
+            border: .Some(lk.field_border)
+            hover_border: .Some(lk.muted)
+            corners: .Circle
+            pad: ui.Insets.zero()
+        })
+        v.button_box("action", hex, .Fill, .Fill, st, move msg)
+    }
+}

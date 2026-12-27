@@ -1,0 +1,507 @@
+/// Application settings model, defaults, validation, and JSON serialization.
+namespace anyshot.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolbarTheme {
+    Dark
+    Light
+    System
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum QuickAction {
+    Copy
+    Save
+    CopyAndSave
+    SaveAndCopyPath
+    None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThumbnailCorner {
+    BottomRight
+    BottomLeft
+    TopRight
+    TopLeft
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThumbnailStacking {
+    Stack
+    Replace
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PinPlacement {
+    Center
+    Original
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OcrAction {
+    WindowAndCopy
+    Window
+    Copy
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SaveAction {
+    DefaultFolder
+    Ask
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ImageFormat {
+    Png
+    Jpeg
+    Webp
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolId {
+    Select
+    Pencil
+    Line
+    Arrow
+    Rect
+    Ellipse
+    Marker
+    Text
+    Number
+    Censor
+    Spotlight
+    Magnify
+    Stamp
+    Picker
+    Measure
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LineStyle {
+    Solid
+    Dashed
+    Dotted
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FillMode {
+    Stroke
+    Fill
+    Both
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CensorMode {
+    Pixelate
+    Blur
+    Solid
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextFont {
+    Sans
+    Serif
+    Mono
+    Hand
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EditorSaveMode {
+    Replace
+    Copy
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RecordingWhenDone {
+    Reveal
+    Open
+    CopyPath
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UploadProviderKind {
+    None
+    Http
+    S3
+}
+
+pub fn ImageFormat.as_str(f: ImageFormat) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpeg"
+        .Webp => "webp"
+    }
+}
+
+pub fn ImageFormat.mime(f: ImageFormat) -> str {
+    match f {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Webp => "image/webp"
+    }
+}
+
+pub fn ImageFormat.ext(f: ImageFormat) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Webp => "webp"
+    }
+}
+
+pub fn ImageFormat.parse(s: str) -> ImageFormat {
+    if s == "jpeg" || s == "jpg" || s == "image/jpeg" { return .Jpeg }
+    if s == "webp" || s == "image/webp" { return .Webp }
+    .Png
+}
+
+pub fn ToolId.as_str(t: ToolId) -> str {
+    match t {
+        .Select => "select"
+        .Pencil => "pencil"
+        .Line => "line"
+        .Arrow => "arrow"
+        .Rect => "rect"
+        .Ellipse => "ellipse"
+        .Marker => "marker"
+        .Text => "text"
+        .Number => "number"
+        .Censor => "censor"
+        .Spotlight => "spotlight"
+        .Magnify => "magnify"
+        .Stamp => "stamp"
+        .Picker => "picker"
+        .Measure => "measure"
+    }
+}
+
+pub fn ToolId.parse(s: str) -> Option<ToolId> {
+    if s == "select" { return .Some(.Select) }
+    if s == "pencil" { return .Some(.Pencil) }
+    if s == "line" { return .Some(.Line) }
+    if s == "arrow" { return .Some(.Arrow) }
+    if s == "rect" { return .Some(.Rect) }
+    if s == "ellipse" { return .Some(.Ellipse) }
+    if s == "marker" { return .Some(.Marker) }
+    if s == "text" { return .Some(.Text) }
+    if s == "number" { return .Some(.Number) }
+    if s == "censor" { return .Some(.Censor) }
+    if s == "spotlight" { return .Some(.Spotlight) }
+    if s == "magnify" { return .Some(.Magnify) }
+    if s == "stamp" { return .Some(.Stamp) }
+    if s == "picker" { return .Some(.Picker) }
+    if s == "measure" { return .Some(.Measure) }
+    .None
+}
+
+pub fn LineStyle.as_str(s: LineStyle) -> str {
+    match s {
+        .Solid => "solid"
+        .Dashed => "dashed"
+        .Dotted => "dotted"
+    }
+}
+
+pub fn LineStyle.parse(s: str) -> Option<LineStyle> {
+    if s == "solid" { return .Some(.Solid) }
+    if s == "dashed" { return .Some(.Dashed) }
+    if s == "dotted" { return .Some(.Dotted) }
+    .None
+}
+
+pub fn FillMode.as_str(f: FillMode) -> str {
+    match f {
+        .Stroke => "stroke"
+        .Fill => "fill"
+        .Both => "both"
+    }
+}
+
+pub fn FillMode.parse(s: str) -> Option<FillMode> {
+    if s == "stroke" { return .Some(.Stroke) }
+    if s == "fill" { return .Some(.Fill) }
+    if s == "both" { return .Some(.Both) }
+    .None
+}
+
+pub fn CensorMode.as_str(m: CensorMode) -> str {
+    match m {
+        .Pixelate => "pixelate"
+        .Blur => "blur"
+        .Solid => "solid"
+    }
+}
+
+pub fn CensorMode.parse(s: str) -> Option<CensorMode> {
+    if s == "pixelate" { return .Some(.Pixelate) }
+    if s == "blur" { return .Some(.Blur) }
+    if s == "solid" { return .Some(.Solid) }
+    .None
+}
+
+pub fn TextFont.as_str(f: TextFont) -> str {
+    match f {
+        .Sans => "sans"
+        .Serif => "serif"
+        .Mono => "mono"
+        .Hand => "hand"
+    }
+}
+
+pub fn TextFont.parse(s: str) -> Option<TextFont> {
+    if s == "sans" { return .Some(.Sans) }
+    if s == "serif" { return .Some(.Serif) }
+    if s == "mono" { return .Some(.Mono) }
+    if s == "hand" { return .Some(.Hand) }
+    .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GeneralSettings {
+    pub launch_at_login: bool = false
+    pub toolbar_theme: str = "dark"
+    pub accent: str = "#14b8a6"
+    pub check_for_updates: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaptureSettings {
+    pub quick_action: str = "copy"
+    pub open_editor_after_quick: bool = false
+    pub instant_preview: bool = false
+    pub auto_beautify_enabled: bool = false
+    pub auto_beautify_area: bool = true
+    pub auto_beautify_last: bool = true
+    pub auto_beautify_screen: bool = true
+    pub auto_beautify_scroll: bool = true
+    pub auto_beautify_preset: u64 = 0
+    pub auto_beautify_custom: str = ""
+    pub auto_beautify_padding: u64 = 48
+    pub auto_beautify_radius: u64 = 12
+    pub auto_beautify_shadow: u64 = 40
+    pub double_click_to_copy: bool = true
+    pub hide_instructions: bool = false
+    pub dim_outside: bool = true
+    pub remember_last_tool: bool = true
+    pub instant_capture: bool = true
+    pub delay_seconds: u64 = 0
+    pub show_thumbnail: bool = true
+    pub thumbnail_dismiss_seconds: u64 = 5
+    pub thumbnail_corner: str = "bottom-right"
+    pub thumbnail_stacking: str = "stack"
+    pub pin_placement: str = "original"
+    pub ocr_action: str = "window+copy"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OutputSettings {
+    pub save_action: str = "default-folder"
+    pub save_dir: str = ""
+    pub copy_path_after_save: bool = false
+    pub filename_template: str = "anyshot {date} at {time}"
+    pub image_format: str = "png"
+    pub image_quality: u64 = 85
+    pub history_size: u64 = 30
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HotkeySettings {
+    pub capture_area: str = "Alt+Shift+X"
+    pub capture_screen: str = "Alt+Shift+F"
+    pub capture_ocr: str = "Alt+Shift+T"
+    pub quick_capture: str = ""
+    pub capture_last_area: str = ""
+    pub scroll_capture: str = ""
+    pub record_area: str = "Alt+Shift+R"
+    pub record_gif: str = ""
+    pub history: str = "Alt+Shift+H"
+    pub pin_clipboard: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToolSettings {
+    pub last_tool: str = "arrow"
+    pub color: str = "#ff3b30"
+    pub stroke_width: u64 = 4
+    pub fill: str = "stroke"
+    pub line_style: str = "solid"
+    pub text_size: u64 = 28
+    pub text_font: str = "sans"
+    pub text_bold: bool = true
+    pub text_italic: bool = false
+    pub text_underline: bool = false
+    pub text_outline: bool = true
+    pub censor_mode: str = "pixelate"
+    pub spotlight_dim: u64 = 55
+    pub magnify_zoom_tenths: u64 = 20
+    pub stamp_size: u64 = 48
+    pub stamp: str = "👆"
+    pub enabled_tools: Vec<str> = []
+}
+
+/// Stamps of the stamp tool, in the order of crates/engine/native/stamps.c.
+pub fn quick_stamps() -> Vec<str> {
+    ["👆", "👇", "👈", "👉", "✅", "❌", "⚠️", "❓", "🔥", "🐛", "👀", "💡", "🎯", "⭐", "❤️", "👍", "👎"]
+}
+
+/// Place of a stamp in `quick_stamps()`, with or without its emoji variation mark.
+pub fn stamp_index(stamp: str) -> Option<u64> {
+    let all = quick_stamps()
+    for i in 0..all.len() {
+        if all[i] == stamp || all[i] == "${stamp}\u{FE0F}" { return .Some(i) }
+    }
+    .None
+}
+
+pub fn all_tool_ids() -> Vec<ToolId> {
+    [
+        .Select, .Pencil, .Line, .Arrow, .Rect, .Ellipse, .Marker,
+        .Text, .Number, .Censor, .Spotlight, .Magnify, .Stamp, .Picker, .Measure,
+    ]
+}
+
+pub fn ToolSettings.is_tool_enabled(t: ToolSettings, tool: ToolId) -> bool {
+    if t.enabled_tools.is_empty() { return true }
+    let want = tool.as_str()
+    for i in 0..t.enabled_tools.len() {
+        if t.enabled_tools[i] == want { return true }
+    }
+    false
+}
+
+pub fn ToolSettings.toggle_tool_enabled(mut t: ToolSettings, tool: ToolId) {
+    let all = all_tool_ids()
+    if t.enabled_tools.is_empty() {
+        for i in 0..all.len() {
+            if all[i] != tool {
+                t.enabled_tools.push(all[i].as_str())
+            }
+        }
+        return
+    }
+    let want = tool.as_str()
+    let found = false
+    let next: Vec<str> = []
+    for i in 0..t.enabled_tools.len() {
+        if t.enabled_tools[i] == want {
+            found = true
+        } else {
+            next.push(t.enabled_tools[i].clone())
+        }
+    }
+    if !found {
+        next.push(want)
+    }
+    if next.is_empty() {
+        // Always keep at least one tool enabled so user can't lock out all tools.
+        next.push("select")
+    }
+    t.enabled_tools = next
+}
+
+pub fn ToolSettings.reset_enabled_tools(mut t: ToolSettings) {
+    t.enabled_tools = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RecordingSettings {
+    pub fps: u64 = 30
+    pub quality: str = "ultra"
+    pub microphone: bool = false
+    pub system_audio: bool = false
+    pub save_dir: str = ""
+    pub filename_template: str = "anyshot recording {date} at {time}"
+    pub when_done: str = "reveal"
+    pub show_controls: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HttpUploadSettings {
+    pub url: str = ""
+    pub file_field: str = "file"
+    pub response_url_path: str = "data.url"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct S3UploadSettings {
+    pub endpoint: str = ""
+    pub r#region: str = "auto"
+    pub bucket: str = ""
+    pub public_url_base: str = ""
+    pub path_prefix: str = "anyshot/{yyyy}/{MM}/"
+    pub public_read: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UploadSettings {
+    pub provider: str = "none"
+    pub confirm_before_upload: bool = true
+    pub allow_weak_secret_storage: bool = false
+    pub http: HttpUploadSettings = HttpUploadSettings {}
+    pub s3: S3UploadSettings = S3UploadSettings {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub version: u64 = 1
+    pub general: GeneralSettings = GeneralSettings {}
+    pub capture: CaptureSettings = CaptureSettings {}
+    pub output: OutputSettings = OutputSettings {}
+    pub hotkeys: HotkeySettings = HotkeySettings {}
+    pub tools: ToolSettings = ToolSettings {}
+    pub editor_save_mode: str = "replace"
+    pub recording: RecordingSettings = RecordingSettings {}
+    pub scroll_max_height: u64 = 30_000
+    pub uploads: UploadSettings = UploadSettings {}
+}
+
+pub fn default_settings() -> Settings {
+    Settings {}
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Validates and clamps a decoded `Settings` into safe ranges.
+pub fn normalize_settings(move s: Settings) -> Settings {
+    s.version = 1
+    if !is_valid_hex_color(s.general.accent) { s.general.accent = "#14b8a6" }
+    if !is_valid_hex_color(s.tools.color) { s.tools.color = "#ff3b30" }
+    s.capture.delay_seconds = clamp_u64(s.capture.delay_seconds, 0, 30)
+    s.capture.thumbnail_dismiss_seconds = clamp_u64(s.capture.thumbnail_dismiss_seconds, 0, 60)
+    s.capture.auto_beautify_padding = clamp_u64(s.capture.auto_beautify_padding, 0, 200)
+    s.capture.auto_beautify_radius = clamp_u64(s.capture.auto_beautify_radius, 0, 60)
+    s.capture.auto_beautify_shadow = clamp_u64(s.capture.auto_beautify_shadow, 0, 100)
+    s.output.image_quality = clamp_u64(s.output.image_quality, 10, 100)
+    s.output.history_size = clamp_u64(s.output.history_size, 0, 1000)
+    s.tools.stroke_width = clamp_u64(s.tools.stroke_width, 1, 30)
+    s.tools.text_size = clamp_u64(s.tools.text_size, 8, 200)
+    s.tools.spotlight_dim = clamp_u64(s.tools.spotlight_dim, 10, 95)
+    s.tools.magnify_zoom_tenths = clamp_u64(s.tools.magnify_zoom_tenths, 11, 60)
+    if stamp_index(s.tools.stamp) is .None { s.tools.stamp = "👆" }
+    s.tools.stamp_size = clamp_u64(s.tools.stamp_size, 16, 256)
+    s.recording.fps = clamp_u64(s.recording.fps, 5, 60)
+    s.scroll_max_height = clamp_u64(s.scroll_max_height, 1000, 100_000)
+    s
+}
+
+/// Parses JSON into `Settings`, returning defaults on malformed input.
+pub fn parse_settings_json(raw: str) -> Settings {
+    let parsed = std.json.decode<Settings>(raw) catch { _ => Settings {} }
+    normalize_settings(move parsed)
+}
+
+/// Serializes `Settings` as pretty JSON.
+pub fn encode_settings_json(s: Settings) -> str {
+    let raw = std.json.encode<Settings>(s)
+    std.json.format_pretty(raw) catch { _ => raw }
+}
+
+pub fn default_preset_colors() -> Vec<str> {
+    [
+        "#ff3b30", "#ff9500", "#ffcc00", "#34c759",
+        "#00c7be", "#007aff", "#5856d6", "#af52de",
+        "#ff2d55", "#ffffff", "#8e8e93", "#000000",
+    ]
+}

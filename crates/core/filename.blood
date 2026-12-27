@@ -1,0 +1,228 @@
+/// Filename template expansion with cross-platform sanitization and Windows device guards.
+namespace anyshot.core
+
+@derive(Copy, Eq, Show)
+pub struct DateTimeParts {
+    pub year: u64
+    pub month: u64
+    pub day: u64
+    pub hour: u64
+    pub minute: u64
+    pub second: u64
+    pub millis: u64
+    pub unix_secs: u64
+}
+
+priv fn push_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let s = std.text.show(v)
+    let len = s.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            b.push_byte('0')
+        }
+    }
+    b.push_str(s)
+}
+
+priv fn push_hex6(mut b: std.bytes.Bytes, v: u64) {
+    let n = v % 16_777_216
+    let digits = "0123456789abcdef"
+    let shift: u64 = 20
+    loop (i: u64 = 0) {
+        if i >= 6 { break }
+        let s = shift - i * 4
+        let idx = (n >> s) & 15
+        b.push_byte(digits.byte(idx))
+        continue(i + 1)
+    }
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn is_windows_device(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    if low == "con" || low == "prn" || low == "aux" || low == "nul" || low == "conin$" || low == "conout$" {
+        return true
+    }
+    if low.len() == 4 && (low.starts_with("com") || low.starts_with("lpt")) {
+        let d = low.byte(3)
+        if d >= '1' && d <= '9' { return true }
+    }
+    false
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn is_forbidden_filename_byte(c: u8) -> bool {
+    c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*'
+}
+
+priv fn expand_token(mut out: std.bytes.Bytes, name: str, dt: DateTimeParts, random_seed: u64) -> bool {
+    if name == "date" {
+        push_padded(mut out, dt.year, 4)
+        out.push_byte('-')
+        push_padded(mut out, dt.month, 2)
+        out.push_byte('-')
+        push_padded(mut out, dt.day, 2)
+        return true
+    }
+    if name == "time" {
+        push_padded(mut out, dt.hour, 2)
+        out.push_byte('.')
+        push_padded(mut out, dt.minute, 2)
+        out.push_byte('.')
+        push_padded(mut out, dt.second, 2)
+        return true
+    }
+    if name == "timestamp" {
+        push_padded(mut out, dt.year, 4)
+        push_padded(mut out, dt.month, 2)
+        push_padded(mut out, dt.day, 2)
+        out.push_byte('-')
+        push_padded(mut out, dt.hour, 2)
+        push_padded(mut out, dt.minute, 2)
+        push_padded(mut out, dt.second, 2)
+        return true
+    }
+    if name == "unix" {
+        out.push_u64(dt.unix_secs)
+        return true
+    }
+    if name == "yyyy" {
+        push_padded(mut out, dt.year, 4)
+        return true
+    }
+    if name == "MM" {
+        push_padded(mut out, dt.month, 2)
+        return true
+    }
+    if name == "dd" {
+        push_padded(mut out, dt.day, 2)
+        return true
+    }
+    if name == "HH" {
+        push_padded(mut out, dt.hour, 2)
+        return true
+    }
+    if name == "mm" {
+        push_padded(mut out, dt.minute, 2)
+        return true
+    }
+    if name == "ss" {
+        push_padded(mut out, dt.second, 2)
+        return true
+    }
+    if name == "ms" {
+        push_padded(mut out, dt.millis, 3)
+        return true
+    }
+    if name == "random" {
+        push_hex6(mut out, random_seed)
+        return true
+    }
+    false
+}
+
+priv fn sanitize_segment(seg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(seg.len())
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        if is_forbidden_filename_byte(c) {
+            b.push_byte('-')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let cleaned_raw = (b.to_str() ?? "").trim()
+    // Strip trailing dots and spaces (forbidden on Windows).
+    let end: u64 = cleaned_raw.len()
+    while end > 0 {
+        let c = cleaned_raw.byte(end - 1)
+        if c == '.' || c == ' ' { end -= 1 } else { break }
+    }
+    if end == 0 { return "" }
+    let cleaned_v: view str = cleaned_raw[0..end]
+    let cleaned = cleaned_v.to_owned()
+    if cleaned == "." || cleaned == ".." { return "" }
+    // Check basename before first '.' against Windows reserved device names.
+    let dot_idx = cleaned.find(".") catch { _ => cleaned.len() }
+    let base_v: view str = cleaned[0..dot_idx]
+    let base_trimmed = base_v.to_owned().trim()
+    if is_windows_device(base_trimmed) {
+        let prefixed = std.bytes.Bytes.with_capacity(cleaned.len() + 1)
+        prefixed.push_byte('_')
+        prefixed.push_str(cleaned)
+        return prefixed.to_str() ?? cleaned
+    }
+    cleaned
+}
+
+/// Expands a filename template such as `anyshot {date} at {time}`.
+/// Forward/back slashes create sub-folders; forbidden characters are replaced
+/// and `.` / `..` segments are dropped so a template can never escape the save folder.
+pub fn expand_template(template: str, dt: DateTimeParts, random_seed: u64) -> str {
+    let expanded_b = std.bytes.Bytes.with_capacity(template.len() + 32)
+    let n = template.len()
+    let i: u64 = 0
+    while i < n {
+        if template.byte(i) == '{' {
+            let j: u64 = i + 1
+            while j < n && is_word_byte(template.byte(j)) {
+                j += 1
+            }
+            if j > i + 1 && j < n && template.byte(j) == '}' {
+                let tok_v: view str = template[(i + 1)..j]
+                let tok = tok_v.to_owned()
+                if expand_token(mut expanded_b, tok, dt, random_seed) {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        expanded_b.push_byte(template.byte(i))
+        i += 1
+    }
+    let expanded = expanded_b.to_str() ?? ""
+    // Split on '/' and '\', sanitize each segment, and rejoin with '/'.
+    let out = std.bytes.Bytes.with_capacity(expanded.len() + 8)
+    let start: u64 = 0
+    let elen = expanded.len()
+    let count: u64 = 0
+    let k: u64 = 0
+    while k <= elen {
+        let is_sep = k == elen || expanded.byte(k) == '/' || expanded.byte(k) == '\\'
+        if is_sep {
+            if k > start {
+                let seg_v: view str = expanded[start..k]
+                let clean = sanitize_segment(seg_v.to_owned())
+                if !clean.is_empty() {
+                    if count > 0 { out.push_byte('/') }
+                    out.push_str(clean)
+                    count += 1
+                }
+            }
+            start = k + 1
+        }
+        k += 1
+    }
+    if count == 0 { "anyshot" } else { out.to_str() ?? "anyshot" }
+}
+
+/// File extension for supported image formats.
+pub fn image_extension(format: str) -> str {
+    if format == "jpeg" || format == "image/jpeg" { return "jpg" }
+    if format == "webp" || format == "image/webp" { return "webp" }
+    "png"
+}

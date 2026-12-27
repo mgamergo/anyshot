@@ -1,0 +1,234 @@
+/// Unit tests for anyshot.engine (document store, JSON, raster, beautify, stitch, GIF).
+namespace anyshot.engine
+
+priv fn make_test_frame(w: u64, h: u64) -> RgbaFrame {
+    let f = RgbaFrame.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            f.data[i] = ((x * 255) / std.num.max(w, 1)).to_u8()
+            f.data[i + 1] = ((y * 255) / std.num.max(h, 1)).to_u8()
+            f.data[i + 2] = 120
+            f.data[i + 3] = 255
+        }
+    }
+    f
+}
+
+test "doc store add, undo, redo, duplicate, and remove" {
+    let store = DocStore.new(empty_doc(1.0))
+    let id1 = store.gen_id()
+    store.add(.Box(BoxAnnotation {
+        id: id1.clone()
+        is_ellipse: false
+        rect: anyshot.core.Rect.new(10.0, 20.0, 40.0, 30.0)
+        stroke: Stroke {}
+    }))
+    assert store.doc.annotations.len() == 1
+    assert store.can_undo()
+    assert store.undo()
+    assert store.doc.annotations.is_empty()
+    assert store.redo()
+    assert store.doc.annotations.len() == 1
+    store.select_one(id1)
+    store.duplicate_selected(12.0)
+    assert store.doc.annotations.len() == 2
+    store.remove_selected()
+    assert store.doc.annotations.len() == 1
+}
+
+test "doc json encode and decode roundtrip" {
+    let doc = empty_doc(2.0)
+    doc.annotations.push(.Segment(SegmentAnnotation {
+        id: "s1"
+        kind: .Arrow
+        a: anyshot.core.Point.new(5.0, 10.0)
+        b: anyshot.core.Point.new(50.0, 60.0)
+        stroke: Stroke { color: "#007aff", width: 6.0, style: .Dashed }
+    }))
+    doc.annotations.push(.Censor(CensorAnnotation {
+        id: "c1"
+        rect: anyshot.core.Rect.new(0.0, 0.0, 20.0, 20.0)
+        mode: .Blur
+    }))
+    doc.effects.beautify.enabled = true
+    doc.effects.beautify.padding = 32.0
+    let json = encode_doc_json(doc)
+    let back = decode_doc_json(json)
+    assert back.unit == 2.0
+    assert back.annotations.len() == 2
+    assert back.effects.beautify.enabled
+    assert back.effects.beautify.padding == 32.0
+}
+
+test "shapes hit_test and handle drag" {
+    provide { anyshot.engine.TextOs } {
+        let a = Annotation.Box(BoxAnnotation {
+            id: "b1"
+            is_ellipse: false
+            rect: anyshot.core.Rect.new(10.0, 10.0, 50.0, 40.0)
+            stroke: Stroke { width: 4.0 }
+            fill: .Fill
+        })
+        assert hit_test(a, anyshot.core.Point.new(30.0, 30.0), 2.0)
+        assert !hit_test(a, anyshot.core.Point.new(100.0, 100.0), 2.0)
+        let moved = drag_handle(a, .Se, anyshot.core.Point.new(90.0, 80.0))
+        let bnd = annotation_bounds(moved)
+        assert bnd.width == 80.0 && bnd.height == 70.0
+    }
+}
+
+test "censor privacy: magnifier over censored region sees censored pixels" {
+    provide { anyshot.engine.TextOs } {
+        let frame = RgbaFrame.new(64, 64)
+        // Bright red secret in center
+        for y in 0..64u64 {
+            for x in 0..64u64 {
+                let i = (y * 64 + x) * 4
+                frame.data[i] = 255
+                frame.data[i + 1] = 0
+                frame.data[i + 2] = 0
+                frame.data[i + 3] = 255
+            }
+        }
+        let doc = empty_doc(1.0)
+        doc.annotations.push(.Censor(CensorAnnotation {
+            id: "c1"
+            rect: anyshot.core.Rect.new(0.0, 0.0, 64.0, 64.0)
+            mode: .Solid
+        }))
+        doc.annotations.push(.Magnify(MagnifyAnnotation {
+            id: "m1"
+            at: anyshot.core.Point.new(32.0, 32.0)
+            radius: 16.0
+            zoom: 2.0
+            color: "#ffffff"
+        }))
+        let out = compose_doc(frame, doc)
+        let center = (32 * 64 + 32) * 4
+        // Must be solid censor dark gray (17,17,17), NEVER leaked red (255,0,0)
+        assert out.data[center] == 17 && out.data[center + 1] == 17 && out.data[center + 2] == 17
+    }
+}
+
+test "compose_doc with beautify and PNG/JPEG/WebP encode roundtrip" {
+    provide { anyshot.engine.TextOs } {
+        let base = make_test_frame(48, 32)
+        let doc = empty_doc(1.0)
+        doc.effects.beautify.enabled = true
+        doc.effects.beautify.padding = 8.0
+        doc.effects.beautify.radius = 4.0
+        doc.effects.beautify.shadow = 6.0
+        let out = compose_doc(base, doc)
+        assert out.width == 64 && out.height == 48
+        let png = encode_image_bytes(out, .Png, 90)?
+        assert png.len() > 8 && png[0] == 0x89 && png[1] == 0x50
+        let jpg = encode_image_bytes(out, .Jpeg, 85)?
+        assert jpg.len() > 4 && jpg[0] == 0xff && jpg[1] == 0xd8
+        let webp = encode_image_bytes(out, .Webp, 85)?
+        assert webp.len() > 12 && webp[0] == 'R' && webp[1] == 'I'
+        let decoded = decode_image_bytes(png.view_of())?
+        assert decoded.width == 64 && decoded.height == 48
+    }
+}
+
+test "stitcher detects vertical scroll and stitches new rows" {
+    let w: u64 = 64
+    let page_h: u64 = 200
+    let win_h: u64 = 100
+    // Build a textured tall page with distinct row patterns.
+    let page = RgbaFrame.new(w, page_h)
+    for y in 0..page_h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let stripe = (((x + y * 3) * 19) % 240).to_u8()
+            page.data[i] = stripe
+            page.data[i + 1] = (((y * 7 + x) * 11) % 240).to_u8()
+            page.data[i + 2] = (((y * 13) ^ (x * 5)) % 240).to_u8()
+            page.data[i + 3] = 255
+        }
+    }
+    let f1 = crop_frame(page, anyshot.core.Rect.new(0.0, 0.0, 64.0, 100.0))
+    let f2 = crop_frame(page, anyshot.core.Rect.new(0.0, 40.0, 64.0, 100.0))
+    let f3 = crop_frame(page, anyshot.core.Rect.new(0.0, 80.0, 64.0, 100.0))
+    let st = Stitcher.new(w, win_h, 500)
+    let r1 = st.push(f1, [])
+    assert r1 is .Some(n1) && n1 == 100
+    let r2 = st.push(f2, [])
+    assert r2 is .Some(n2) && n2 == 40
+    let r3 = st.push(f3, [])
+    assert r3 is .Some(n3) && n3 == 40
+    let merged = st.result()
+    assert merged.width == 64 && merged.height == 180
+}
+
+test "gif writer encodes valid multi-frame GIF89a decodable by pkg/image" {
+    let f1 = make_test_frame(32, 24)
+    let f2 = make_test_frame(32, 24)
+    // Modify f2 slightly so frame 2 differs.
+    for i in 0..32u64 {
+        f2.data[i * 4] = 255
+        f2.data[i * 4 + 1] = 255
+        f2.data[i * 4 + 2] = 0
+    }
+    let gw = GifWriter.new(32, 24)
+    gw.push_frame(f1.data.view_of(), 80)
+    gw.push_frame(f2.data.view_of(), 100)
+    let bytes = gw.finish()
+    assert bytes.len() > 30
+    assert bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F'
+    let reader = image.gif_open(bytes.view_of(), image.Caps.default())?
+    let count: u64 = 0
+    while image.gif_next(bytes.view_of(), mut reader)? is .Some(_) {
+        count += 1
+    }
+    assert count == 2
+}
+
+test "render_background renders presets, linear, radial, conic, mesh, patterns, and grain" {
+    let p0 = render_background(.Preset(0), 40, 24)
+    let p1 = render_background(.Preset(1), 40, 24)
+    assert p0.width == 40 && p0.height == 24
+    // Preset 0 (teal->indigo) differs from Preset 1 (rose->amber)
+    assert p0.data[0] != p1.data[0] || p0.data[1] != p1.data[1]
+
+    let g = anyshot.core.default_gradient()
+    g.kind = .Linear
+    let lin = render_background(.Gradient(g.clone_val()), 40, 24)
+    assert lin.data[0] != lin.data[(23 * 40 + 39) * 4] || lin.data[2] != lin.data[(23 * 40 + 39) * 4 + 2]
+
+    g.kind = .Radial
+    let rad = render_background(.Gradient(g.clone_val()), 40, 24)
+    assert rad.width == 40
+
+    g.kind = .Conic
+    let con = render_background(.Gradient(g.clone_val()), 40, 24)
+    assert con.width == 40
+
+    g.kind = .Mesh
+    g.grain = 40
+    g.pattern.kind = .Dots
+    g.pattern.opacity = 50
+    g.pattern.blend = .Overlay
+    let msh = render_background(.Gradient(g), 40, 24)
+    assert msh.width == 40 && msh.data[3] == 255
+}
+
+test "a custom background survives saving a document" {
+    let doc = empty_doc(1.0)
+    doc.effects.beautify.background = .Gradient(anyshot.core.GradientBackground { kind: .Conic, angle: 200, ..anyshot.core.default_gradient() })
+    let back = decode_doc_json(encode_doc_json(doc))
+    assert std.text.show(back.effects.beautify.background) == std.text.show(doc.effects.beautify.background)
+    assert decode_doc_json("{\"version\":1,\"effects\":{\"beautify\":{\"preset\":4}}}").effects.beautify.background == .Preset(4)
+}
+
+test "text is measured and drawn with real letters" {
+    provide { anyshot.engine.TextOs } {
+        assert text_width("mm", 40.0, .Sans, 0) > text_width("ii", 40.0, .Sans, 0)
+        let f = RgbaFrame.new(80, 50)
+        draw_text(mut f, 4.0, 4.0, "é,", 40.0, .Sans, 0, anyshot.core.Rgba8.rgb(255, 0, 0))
+        let inked: u64 = 0
+        for i in 0..(80 * 50) { if f.data[i * 4] > 200 { inked += 1 } }
+        assert inked > 60
+    }
+}

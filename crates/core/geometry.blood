@@ -1,0 +1,196 @@
+/// 2D geometry primitives, clamping, snapping, and HUD placement math.
+namespace anyshot.core
+
+@derive(Copy, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Show)
+pub struct Size {
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Show)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point { Point { x, y } }
+pub fn Size.new(width: f64, height: f64) -> Size { Size { width, height } }
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect { Rect { x, y, width, height } }
+
+pub fn f64_abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+/// Normalised rectangle (non-negative width and height) from two opposite corners.
+pub fn rect_from_points(a: Point, b: Point) -> Rect {
+    let x = a.x.min(b.x)
+    let y = a.y.min(b.y)
+    let w = f64_abs(b.x - a.x)
+    let h = f64_abs(b.y - a.y)
+    Rect { x, y, width: w, height: h }
+}
+
+/// Window bounds grown to at least `min` (capped to `area`) and kept inside `area`.
+pub fn grow_to_minimum(bounds: Rect, min: Size, area: Rect) -> Rect {
+    let width = bounds.width.max(min.width.ceil().min(area.width))
+    let height = bounds.height.max(min.height.ceil().min(area.height))
+    let x = area.x.max(bounds.x.min(area.x + area.width - width))
+    let y = area.y.max(bounds.y.min(area.y + area.height - height))
+    Rect { x, y, width, height }
+}
+
+/// Clamps `r` to `[0, bounds.width] x [0, bounds.height]`.
+pub fn clamp_rect(r: Rect, bounds: Size) -> Rect {
+    let zero: f64 = 0.0
+    let x = zero.max(r.x.min(bounds.width))
+    let y = zero.max(r.y.min(bounds.height))
+    let r_right = (r.x + r.width).min(bounds.width)
+    let r_bottom = (r.y + r.height).min(bounds.height)
+    Rect {
+        x
+        y
+        width: zero.max(r_right - x)
+        height: zero.max(r_bottom - y)
+    }
+}
+
+pub fn round_rect(r: Rect) -> Rect {
+    let x = r.x.round()
+    let y = r.y.round()
+    Rect {
+        x
+        y
+        width: (r.x + r.width).round() - x
+        height: (r.y + r.height).round() - y
+    }
+}
+
+pub fn scale_rect(r: Rect, s: f64) -> Rect {
+    Rect { x: r.x * s, y: r.y * s, width: r.width * s, height: r.height * s }
+}
+
+pub fn point_in_rect(p: Point, r: Rect, pad: f64) -> bool {
+    p.x >= r.x - pad
+        && p.x <= r.x + r.width + pad
+        && p.y >= r.y - pad
+        && p.y <= r.y + r.height + pad
+}
+
+pub fn clamp_point(p: Point, r: Rect) -> Point {
+    Point {
+        x: r.x.max((r.x + r.width).min(p.x))
+        y: r.y.max((r.y + r.height).min(p.y))
+    }
+}
+
+/// Shortens segment `a -> b` so `b` stays inside `r` while preserving direction.
+pub fn clamp_along(a: Point, b: Point, r: Rect) -> Point {
+    let t: f64 = 1.0
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let max_x = r.x + r.width
+    let max_y = r.y + r.height
+    if a.x + dx * t > max_x && dx != 0.0 { t = (max_x - a.x) / dx }
+    if a.x + dx * t < r.x && dx != 0.0 { t = (r.x - a.x) / dx }
+    if a.y + dy * t > max_y && dy != 0.0 { t = (max_y - a.y) / dy }
+    if a.y + dy * t < r.y && dy != 0.0 { t = (r.y - a.y) / dy }
+    if t < 0.0 { t = 0.0 }
+    Point { x: a.x + dx * t, y: a.y + dy * t }
+}
+
+pub fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x)
+    let y = a.y.min(b.y)
+    let right = (a.x + a.width).max(b.x + b.width)
+    let bottom = (a.y + a.height).max(b.y + b.height)
+    Rect { x, y, width: right - x, height: bottom - y }
+}
+
+pub fn distance(a: Point, b: Point) -> f64 {
+    (b.x - a.x).hypot(b.y - a.y)
+}
+
+/// Euclidean distance from `p` to line segment `ab`.
+pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 == 0.0 { return distance(p, a) }
+    let raw_t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+    let t = raw_t.clamp(0.0, 1.0)
+    (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
+}
+
+/// Snaps `b` around `a` to the nearest 45-degree increment.
+pub fn snap45(a: Point, b: Point) -> Point {
+    let angle = (b.y - a.y).atan2(b.x - a.x)
+    let step = std.f64.PI / 4.0
+    let snapped = (angle / step).round() * step
+    let len = distance(a, b)
+    let c = snapped.cos()
+    let s = snapped.sin()
+    let cx = if f64_abs(c) < 1e-9 { 0.0 } else { c }
+    let sy = if f64_abs(s) < 1e-9 { 0.0 } else { s }
+    Point { x: a.x + cx * len, y: a.y + sy * len }
+}
+
+/// Constrains corner `b` so the box from `a` is square.
+pub fn square_from(a: Point, b: Point) -> Point {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let side = f64_abs(dx).max(f64_abs(dy))
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+    Point { x: a.x + sx * side, y: a.y + sy * side }
+}
+
+/// Rounds dimensions down to even numbers (>= 2) for H.264 compatibility.
+pub fn even_rect(r: Rect) -> Rect {
+    let x = r.x.round()
+    let y = r.y.round()
+    let w = ((r.width / 2.0).floor() * 2.0).max(2.0)
+    let h = ((r.height / 2.0).floor() * 2.0).max(2.0)
+    Rect { x, y, width: w, height: h }
+}
+
+/// Places a panel of `size` beside `area` (below, above, right, left) inside `bounds`.
+pub fn place_beside(area: Rect, size: Size, gap: f64, bounds: Rect) -> Option<Point> {
+    let max_x = bounds.x + bounds.width - size.width
+    let max_y = bounds.y + bounds.height - size.height
+    let cx = max_x.min(bounds.x.max(area.x + (area.width - size.width) / 2.0))
+    let cy = max_y.min(bounds.y.max(area.y + (area.height - size.height) / 2.0))
+    let candidates: Vec<Point> = [
+        Point { x: cx, y: area.y + area.height + gap },
+        Point { x: cx, y: area.y - size.height - gap },
+        Point { x: area.x + area.width + gap, y: cy },
+        Point { x: area.x - size.width - gap, y: cy },
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if p.x >= bounds.x && p.x <= max_x && p.y >= bounds.y && p.y <= max_y {
+            return .Some(Point { x: p.x.round(), y: p.y.round() })
+        }
+    }
+    .None
+}
+
+/// Frame drawn `thickness` wide just outside `area`, or `.None` when `area` covers `display`.
+pub fn outside_frame(area: Rect, thickness: f64, display: Rect) -> Option<Rect> {
+    let covers = area.x <= display.x
+        && area.y <= display.y
+        && area.x + area.width >= display.x + display.width
+        && area.y + area.height >= display.y + display.height
+    if covers { return .None }
+    .Some(Rect {
+        x: area.x - thickness
+        y: area.y - thickness
+        width: area.width + 2.0 * thickness
+        height: area.height + 2.0 * thickness
+    })
+}

@@ -1,0 +1,55 @@
+/// Cross-platform profile, history, save, and IPC socket path resolution.
+namespace anyshot.storage
+
+@derive(Eq, Show)
+pub struct AppPaths {
+    pub user_data: str
+    pub settings_file: str
+    pub history_dir: str
+    pub default_save_dir: str
+    pub default_recording_dir: str
+    pub ipc_socket: str
+}
+
+/// Resolves application directories using `ANYSHOT_USER_DATA`, XDG vars, or `%APPDATA%`.
+pub fn resolve_paths() -> AppPaths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/tmp"
+    let user_data = match std.sys.Env.var("ANYSHOT_USER_DATA") {
+        .Some(ov) if !ov.is_empty() => ov
+        _ => if std.os.target() is .Windows {
+            let appdata = std.sys.Env.var("APPDATA") ?? home.clone()
+            std.path.join(appdata, "anyshot")
+        } else {
+            let cfg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+                .Some(c) if !c.is_empty() => c
+                _ => std.path.join(home, ".config")
+            }
+            std.path.join(cfg, "anyshot")
+        }
+    }
+    let runtime_dir = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(r) if !r.is_empty() => r
+        _ => user_data.clone()
+    }
+    let pictures = std.path.join(home, "Pictures")
+    let videos = std.path.join(home, "Videos")
+    AppPaths {
+        user_data: user_data.clone()
+        settings_file: std.path.join(user_data, "settings.json")
+        history_dir: std.path.join(user_data, "history")
+        default_save_dir: std.path.join(pictures, "anyshot")
+        default_recording_dir: std.path.join(videos, "anyshot")
+        ipc_socket: std.path.join(runtime_dir, "anyshot.sock")
+    }
+}
+
+pub fn paths_for_dir(user_data: str) -> AppPaths {
+    AppPaths {
+        user_data: user_data.clone()
+        settings_file: std.path.join(user_data, "settings.json")
+        history_dir: std.path.join(user_data, "history")
+        default_save_dir: std.path.join(user_data, "captures")
+        default_recording_dir: std.path.join(user_data, "recordings")
+        ipc_socket: std.path.join(user_data, "anyshot.sock")
+    }
+}

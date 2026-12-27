@@ -1,0 +1,72 @@
+/// Unit tests for anyshot.platform (session detection, PPM/BGRA decoding, Hyprland/Omarchy monitor & client JSON, IPC).
+namespace anyshot.platform
+
+test "classify_session detects Omarchy/Hyprland, Sway, Niri, GNOME, Plasma, X11" {
+    assert classify_session("wayland-1", "wayland", "sig123", "", "", "Hyprland", ":0") == .WaylandHyprland
+    assert prefers_grim(.WaylandHyprland)
+    assert classify_session("wayland-1", "wayland", "", "/run/sway.sock", "", "sway", "") == .WaylandSway
+    assert classify_session("wayland-1", "wayland", "", "", "/run/niri.sock", "niri", "") == .WaylandNiri
+    assert classify_session("wayland-0", "wayland", "", "", "", "GNOME", "") == .WaylandGnome
+    assert !prefers_grim(.WaylandGnome)
+    assert classify_session("wayland-0", "wayland", "", "", "", "KDE", "") == .WaylandPlasma
+    assert classify_session("", "x11", "", "", "", "XFCE", ":0") == .X11
+    assert classify_session("", "", "", "", "", "", "") == .Headless
+}
+
+test "ppm_to_rgba decodes grim P6 output directly to RGBA8" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("P6\n# grim\n2 1\n255\n")
+    b.push_byte(255)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(255)
+    b.push_byte(0)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let frame = ppm_to_rgba(raw.view_of())?
+    assert frame.width == 2 && frame.height == 1
+    assert frame.data[0] == 255 && frame.data[1] == 0 && frame.data[2] == 0 && frame.data[3] == 255
+    assert frame.data[4] == 0 && frame.data[5] == 255 && frame.data[6] == 0 && frame.data[7] == 255
+}
+
+test "parse_hyprland_monitors and parse_hyprland_clients resolve focused monitor and local windows" {
+    let sample = """
+[
+  {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1200, "scale": 1.25, "transform": 0, "activeWorkspace": {"id": 1}, "focused": false},
+  {"name": "HDMI-A-1", "x": 1536, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "transform": 0, "activeWorkspace": {"id": 14}, "focused": true}
+]
+"""
+    let mons = parse_hyprland_monitors(sample)
+    assert mons.len() == 2
+    assert mons[0].name == "eDP-1" && mons[0].logical_width() == 1536.0 && mons[0].logical_height() == 960.0
+    assert mons[1].name == "HDMI-A-1" && mons[1].focused && mons[1].active_workspace_id == 14
+
+    let clients = """
+[
+  {"at": [1600, 100], "size": [800, 600], "workspace": {"id": 14}, "hidden": false, "mapped": true},
+  {"at": [1700, 200], "size": [300, 200], "workspace": {"id": 14}, "hidden": false, "mapped": true},
+  {"at": [100, 100], "size": [400, 400], "workspace": {"id": 1}, "hidden": false, "mapped": true}
+]
+"""
+    let wins = parse_hyprland_clients(clients, mons[1])
+    assert wins.len() == 2
+    // Monitor-local coords: 1600 - 1536 = 64
+    assert wins[0].x == 64.0 && wins[0].y == 100.0 && wins[0].width == 800.0
+    // Smallest window wins on overlap (exact Omarchy smart-capture rule)
+    let hit = resolve_window_at(wins.view_of(), 200.0, 250.0)
+    assert hit is .Some(r) && r.width == 300.0 && r.height == 200.0
+}
+
+test "unix socket single-instance IPC roundtrip" {
+    provide { std.sys.Host, NativeOs } {
+        let tmp = std.r#test.TempDir.with_prefix("anyshot-ipc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock = std.path.join(tmp.path(), "test.sock")
+        let fd = ipc_open_listener(sock)
+        assert fd >= 0
+        defer ipc_close_listener(fd, sock)
+        assert ipc_try_send(sock, "--capture")
+        let msg = ipc_poll_message(fd)
+        assert msg is .Some(m) && m == "--capture"
+    }
+}

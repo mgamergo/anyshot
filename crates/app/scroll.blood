@@ -1,0 +1,194 @@
+/// Scroll capture: a small control bar beside the selected area while the user scrolls the page
+/// themselves. Frames of the area are stitched into one tall image.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum ScrollMsg {
+    Cancel
+    Finish
+}
+
+pub enum ScrollOutcome {
+    Cancelled
+    Failed(str)
+    Image(anyshot.engine.RgbaFrame)
+}
+
+pub struct ScrollHud {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Frames in a row that did not overlap the stitch (scrolled too far between samples).
+    pub misses: u64 = 0
+    /// The stitch reached the height limit; scrolling further adds nothing.
+    pub full: bool = false
+    pub look: Look
+    pub choice: Option<ScrollMsg> = .None
+}
+
+const SCROLL_HUD_W: f64 = 360.0
+const SCROLL_HUD_H: f64 = 56.0
+const HUD_GAP: f64 = 10.0
+/// The Windows taskbar covers this much of the bottom of the screen, on top of every window.
+const TASKBAR_H: f64 = 48.0
+/// Wide enough for the scrollbars of Windows and the common Linux toolkits.
+const SCROLLBAR_W: f64 = 18.0
+/// Two samples must overlap, so this sets how fast the user may scroll.
+const SAMPLE_NS: u64 = 100_000_000
+/// How long the capture overlay may take to fade away before the screen is read again.
+const OVERLAY_FADE_NS: u64 = 400_000_000
+/// One frame that doesn't match is usually a passing glitch, such as a repaint halfway a scroll.
+const LOST_AFTER: u64 = 2
+
+/// Where a `w` by `h` bar fits beside `sel` on a `vw` by `vh` screen, if it does.
+pub fn bar_beside(sel: anyshot.core.Rect, w: f64, h: f64, vw: f64, vh: f64) -> Option<anyshot.core.Point> {
+    let usable = if std.os.target() is .Windows { vh - TASKBAR_H } else { vh }
+    anyshot.core.place_beside(sel, anyshot.core.Size.new(w, h), HUD_GAP, anyshot.core.Rect.new(0.0, 0.0, vw, usable))
+}
+
+pub fn scroll_hud_label(s: ScrollHud) -> str {
+    if s.misses >= LOST_AFTER { return "Lost track · scroll back a little" }
+    if s.full { "Height limit · ${s.width} × ${s.height}" } else { "Scroll now · ${s.width} × ${s.height}" }
+}
+
+pub fn draw_scroll_hud(s: ScrollHud, mut v: ui.View<ScrollMsg>) {
+    let lk = s.look
+    let st = v.style(ui.Style { bg: .Some(lk.bar), border_w: 1.0, border: .Some(lk.line), radius: 10.0, pad: ui.Insets { left: 14.0, top: 4.0, right: 10.0, bottom: 4.0 } })
+    v.row("scroll_hud", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.canvas("ic", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ => paint_icon(mut c, .Scroll, 20.0, lk.fg) }
+        let ts = v.style(ui.Style { font: ui.Font { size_pt: 13.0, face: FACE_TEXT_MEDIUM, tabular_digits: true }, color: .Some(lk.fg) })
+        v.text_box("status", scroll_hud_label(s), .Fill, .Hug, ts)
+        vector_icon_btn(mut v, "scroll_cancel", "Cancel", .Close, false, lk, .Cancel)
+        text_btn(mut v, "scroll_done", "Done", .Accent, lk, .Finish)
+    }
+}
+
+/// Stitches `sel` (logical, inside `mon`) while the user scrolls it, until they finish or cancel.
+/// `first` is the area as the capture overlay froze it.
+pub fn run_scroll_capture(
+    mut app: AppState,
+    mon: anyshot.platform.MonitorInfo,
+    sel: anyshot.core.Rect,
+    crop: anyshot.core.Rect,
+    first: anyshot.engine.RgbaFrame,
+) -> ScrollOutcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    // A selection that leaves no room beside it gets the bar on its own top edge. The first frame
+    // is already taken by then and new rows only come in at the bottom, so masking the bar in later
+    // frames keeps it out of the picture.
+    let beside = bar_beside(sel, SCROLL_HUD_W, SCROLL_HUD_H, mon.logical_width(), mon.logical_height())
+    let covered: Vec<anyshot.engine.PixelArea> = []
+    let spot = if beside is .Some(p) {
+        p
+    } else {
+        if sel.width < SCROLL_HUD_W * 2.0 + 24.0 || sel.height < SCROLL_HUD_H * 4.0 {
+            return .Failed("Select a smaller area to leave room for the scroll controls.")
+        }
+        let k = crop.width / sel.width
+        let left = (sel.width - SCROLL_HUD_W) * 0.5
+        covered.push(anyshot.engine.PixelArea {
+            top: 0, bottom: ((8.0 + SCROLL_HUD_H + 2.0) * k).ceil().to_i64()
+            left: ((left - 2.0) * k).floor().to_i64(), right: ((left + SCROLL_HUD_W + 2.0) * k).ceil().to_i64()
+        })
+        anyshot.core.Point.new((sel.x + left).round(), (sel.y + 8.0).round())
+    }
+
+    let w_pt = SCROLL_HUD_W.to_f32()
+    let h_pt = SCROLL_HUD_H.to_f32()
+    let sh = ui.Window.open_layer(
+        w_pt, h_pt, "Anyshot Scroll Capture", app.current_theme(),
+        ui.SurfaceMode.FloatingPanel { focus: .NonActivating, ignores_mouse: false },
+        // The page being scrolled keeps the keyboard.
+        ui.WaylandOptions {
+            layer: .Some(.Overlay), top: .Some(spot.y.to_i64().to_i32()), left: .Some(spot.x.to_i64().to_i32())
+            exclusive_zone: -1, keyboard: .None, output: .None
+        },
+    )
+    if !sh.is_open() { return .Failed("The scroll controls could not be shown.") }
+    defer sh.close()
+    if anyshot.platform.places_panels() {
+        anyshot.platform.bare_panel("Anyshot Scroll Capture")
+        let _ = sh.set_window_level(.ScreenSaver)
+        let corner = mon.origin()
+        let _ = sh.set_panel_origin((corner.x + spot.x).to_f32(), (corner.y + spot.y).to_f32())
+    }
+    bind_fonts(mut sh)
+
+    let stitcher = start_stitch(first, SCROLLBAR_W * crop.width / sel.width, app.settings.scroll_max_height)
+    // The page may have changed since the overlay froze it, for example by finishing to load. With
+    // nothing covering the area, the first live frame can take over as the top of the picture.
+    let may_restart = covered.is_empty()
+    let st = ScrollHud { look: app.look(), width: first.width, height: stitcher.height(), full: stitcher.is_full() }
+    let scene = ui.Scene.open<ScrollMsg>(128, w_pt, h_pt)
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let next_sample = std.sys.Clock.now() + OVERLAY_FADE_NS
+    let unread: u64 = 0
+    loop {
+        if scroll_request(mut app) is .Some(m) { st.choice = .Some(m) }
+        if st.choice is .Some(_) { break }
+
+        let now = std.sys.Clock.now()
+        if now >= next_sample {
+            let shown = scroll_hud_label(st)
+            match try anyshot.platform.grab_monitor_crop(mon, crop) {
+                .Ok(frame) => {
+                    unread = 0
+                    if stitcher.push(frame, covered.view_of()) is .Some(_) {
+                        st.misses = 0
+                        st.height = stitcher.height()
+                        st.full = stitcher.is_full()
+                    } else if may_restart {
+                        stitcher = start_stitch(frame, SCROLLBAR_W * crop.width / sel.width, app.settings.scroll_max_height)
+                    } else {
+                        // The stitch is kept, and frames match again once the view is back over it.
+                        st.misses += 1
+                    }
+                    may_restart = false
+                }
+                .Err(e) => {
+                    unread += 1
+                    if unread >= 10 { return .Failed(e.text()) }
+                }
+            }
+            if scroll_hud_label(st) != shown { scene.invalidate() }
+            next_sample = now + SAMPLE_NS
+        }
+
+        let kind = scene.step_host_with(st, mut sh, { st, mut v => draw_scroll_hud(st, mut v) })
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+        let alive = {
+            let ev: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+            sh.poll_inputs_with(30u64, mut ev, mut scene, mut st, ui.OutlineText {}, { st, mut v => draw_scroll_hud(st, mut v) }, { mut st, move msg, move sink =>
+                st.choice = .Some(msg)
+                sink.quit()
+                sink
+            })
+        }
+        if !alive || st.choice is .Some(_) { break }
+    }
+    if st.choice != .Some(.Finish) { return .Cancelled }
+    .Image(stitcher.result())
+}
+
+priv fn start_stitch(first: anyshot.engine.RgbaFrame, scrollbar: f64, max_height: u64) -> anyshot.engine.Stitcher {
+    let s = anyshot.engine.Stitcher.new(first.width, first.height, max_height)
+    s.scrollbar = scrollbar.ceil().to_u64()
+    let _ = s.push(first, [])
+    s
+}
+
+/// What another anyshot process, the tray menu or a shortcut asks of the running scroll capture.
+priv fn scroll_request(mut app: AppState) -> Option<ScrollMsg> needs { anyshot.platform.NativeOs } {
+    let raw = anyshot.platform.ipc_poll_message(app.ipc_fd) ?? anyshot.platform.tray_poll_actions() ?? return .None
+    let args = raw.lines()
+    let cmds = anyshot.core.parse_cli(args.view_of(), .None)
+    for i in 0..cmds.len() {
+        match cmds[i].action {
+            // Asking for a scroll capture again finishes the one in progress.
+            .ScrollCapture | .StopRecording => return .Some(.Finish)
+            .Quit => { app.quit_app = true; return .Some(.Cancel) }
+            _ => {}
+        }
+    }
+    .None
+}

@@ -1,0 +1,1454 @@
+/// Native Blood desktop entry point: CLI dispatch, fullscreen layer-shell capture overlay,
+/// per-monitor capture, interactive GPU editor, floating preview, OCR, and live MP4/GIF recording.
+namespace anyshot
+
+priv fn session_name(sess: anyshot.platform.DesktopSession) -> str {
+    match sess {
+        .WaylandHyprland => "Wayland (Hyprland / Omarchy)"
+        .WaylandSway => "Wayland (Sway)"
+        .WaylandNiri => "Wayland (Niri)"
+        .WaylandGnome => "Wayland (GNOME)"
+        .WaylandPlasma => "Wayland (Plasma)"
+        .WaylandOther => "Wayland"
+        .X11 => "X11"
+        .Windows => "Windows"
+        .Headless => "Headless"
+    }
+}
+
+/// The local date and time now, and the Unix time in seconds.
+priv fn now_date_parts() -> (anyshot.core.DateTimeParts, u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    // UTC is still the right moment when the time zone can't be read.
+    let dt = std.time.local(now) catch { _ => std.time.at_offset(now, 0) }
+    let secs = (now.ns / 1_000_000_000).to_u64()
+    (anyshot.core.DateTimeParts {
+        year: dt.date.year.to_u64(), month: dt.date.month.to_u64(), day: dt.date.day.to_u64()
+        hour: dt.time.hour.to_u64(), minute: dt.time.minute.to_u64(), second: dt.time.second.to_u64()
+        millis: dt.time.nano.to_u64() / 1_000_000, unix_secs: secs
+    }, secs)
+}
+
+/// A free file path for a new recording, from the folder and name set for recordings.
+priv fn recording_target(s: AppState, ext: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let dir = if !s.settings.recording.save_dir.is_empty() {
+        s.settings.recording.save_dir.clone()
+    } else {
+        s.paths.default_recording_dir.clone()
+    }
+    // The recorders write the file themselves and don't make folders.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let (dt, secs) = now_date_parts()
+    let base = anyshot.core.expand_template(s.settings.recording.filename_template, dt, secs)
+    anyshot.storage.unique_output_path(dir, base, ext)
+}
+
+priv fn sync_history_list(mut s: AppState, hist: anyshot.storage.HistoryStore) {
+    let next: Vec<anyshot.storage.HistoryEntry> = []
+    for i in 0..hist.entries.len() {
+        let e = hist.entries[i]
+        next.push(anyshot.storage.HistoryEntry {
+            id: e.id.clone()
+            created_at_ms: e.created_at_ms
+            width: e.width
+            height: e.height
+            has_project: e.has_project
+            mode: e.mode.clone()
+            saved_path: e.saved_path.clone()
+            uploaded_url: e.uploaded_url.clone()
+        })
+    }
+    s.history_entries = next
+    s.history_thumbs_dirty = true
+}
+
+priv fn load_file_into_state(mut s: AppState, mut hist: anyshot.storage.HistoryStore, path: str) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => { s.status_message = "Could not open $path: $e"; return }
+    }
+    // After reading: in a full history this can push out the very picture that is being opened.
+    if !keep_open_edit(mut s, mut hist) { return }
+    if anyshot.core.is_project_bytes(raw.view_of()) {
+        let proj = anyshot.core.unpack_project(raw.view_of()) catch {
+            e => { s.status_message = "Invalid .anyshot project: $e"; return }
+        }
+        let frame = anyshot.engine.decode_image_bytes(proj.image_bytes.view_of()) catch {
+            e => { s.status_message = "Failed to decode project image: $e"; return }
+        }
+        let doc = anyshot.engine.decode_doc_json(proj.doc_json)
+        s.active_frame = .Some(move frame)
+        s.store = anyshot.engine.DocStore.new(move doc)
+        s.recompute_render()
+        s.show_editor = true
+        s.status_message = "Opened project: $path"
+        return
+    }
+    let frame = anyshot.engine.decode_image_bytes(raw.view_of()) catch {
+        e => { s.status_message = "Failed to decode image $path: $e"; return }
+    }
+    s.active_frame = .Some(move frame)
+    s.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
+    s.recompute_render()
+    s.show_editor = true
+    s.status_message = "Opened image"
+}
+
+priv fn copy_rendered_now(mut s: AppState) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let .Some(rf) = s.rendered_frame else {
+        s.status_message = "Nothing to copy yet"
+        return false
+    }
+    let tmp_png = std.path.join(s.paths.user_data, "clipboard.png")
+    let bytes = anyshot.engine.encode_image_bytes(rf, .Png, 90) catch {
+        e => { s.status_message = "PNG encode failed: $e"; return false }
+    }
+    anyshot.storage.write_bytes_atomic(tmp_png, bytes.view_of()) catch {
+        e => { s.status_message = "Temp write failed: $e"; return false }
+    }
+    match try anyshot.platform.copy_png_to_clipboard(tmp_png) {
+        .Ok(_) => {
+            s.status_message = "Copied to clipboard"
+            true
+        }
+        .Err(e) => {
+            s.status_message = "Copy failed: $e"
+            false
+        }
+    }
+}
+
+priv fn save_rendered_to_disk(mut s: AppState, mut hist: anyshot.storage.HistoryStore) -> Option<str>
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs }
+{
+    let .Some(rendered) = s.rendered_frame else {
+        s.status_message = "Nothing to save yet"
+        return .None
+    }
+    let fmt = anyshot.core.ImageFormat.parse(s.settings.output.image_format)
+    // A long scroll capture can be taller than WebP and JPEG files may be.
+    let limit: u64 = match fmt { .Webp => 16_383, .Jpeg => 65_535, .Png => std.u64.MAX }
+    if rendered.height > limit || rendered.width > limit { fmt = .Png }
+    let encoded = anyshot.engine.encode_image_bytes(rendered, fmt, s.settings.output.image_quality) catch {
+        e => { s.status_message = "Encode failed: $e"; return .None }
+    }
+    let out_dir = if s.settings.output.save_dir.is_empty() { s.paths.default_save_dir.clone() } else { s.settings.output.save_dir.clone() }
+    let (dt, secs) = now_date_parts()
+    let base = anyshot.core.expand_template(s.settings.output.filename_template, dt, secs)
+    if s.settings.output.save_action == "ask" {
+        record_current_to_history(mut s, mut hist, "save", secs * 1000)
+        ask_where_to_save(mut s, encoded.view_of(), out_dir, base, fmt.ext())
+        return .None
+    }
+    let target = anyshot.storage.unique_output_path(out_dir, base, fmt.ext())
+    anyshot.storage.write_bytes_atomic(target, encoded.view_of()) catch {
+        e => { s.status_message = "Save failed: $e"; return .None }
+    }
+    record_current_to_history(mut s, mut hist, "save", secs * 1000)
+    anyshot.platform.send_notification("anyshot", "Saved screenshot: $target")
+    s.status_message = "Saved: $target"
+    .Some(target)
+}
+
+/// False when the picture is not in the history afterwards.
+priv fn record_current_to_history(mut s: AppState, mut hist: anyshot.storage.HistoryStore, mode: str, ts_ms: u64) -> bool
+    needs { anyshot.engine.TextOs, std.sys.Fs }
+{
+    let kept = false
+    if s.active_frame is .Some(orig) {
+        let doc_opt: Option<anyshot.engine.Doc> = if anyshot.engine.is_blank_doc(s.store.doc) {
+            .None
+        } else {
+            .Some(anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(s.store.doc)))
+        }
+        let entry: Option<anyshot.storage.HistoryEntry> = try hist.record_capture(orig, doc_opt, mode, ts_ms, s.settings.output.history_size)
+        kept = entry.is_some() && s.settings.output.history_size > 0
+        sync_history_list(mut s, hist)
+    }
+    kept
+}
+
+/// Puts edits that nobody saved in the history before another picture takes their place in the editor.
+/// False when that did not work, so the editor has to keep its picture.
+priv fn keep_open_edit(mut s: AppState, mut hist: anyshot.storage.HistoryStore) -> bool needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, anyshot.platform.NativeOs } {
+    if !s.show_editor || !s.store.can_undo() { return true }
+    let (_, secs) = now_date_parts()
+    if record_current_to_history(mut s, mut hist, "area", secs * 1000) { return true }
+    s.status_message = "Save or close this picture first. Its edits could not be kept in the history."
+    anyshot.platform.send_notification("anyshot", s.status_message)
+    false
+}
+
+priv fn run_ocr_on_rendered(mut s: AppState)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let .Some(rf) = s.rendered_frame else {
+        s.status_message = "Capture an image first to run OCR"
+        return
+    }
+    let tmp_png = std.path.join(s.paths.user_data, "ocr-input.png")
+    let bytes = anyshot.engine.encode_image_bytes(rf, .Png, 90) catch {
+        e => { s.status_message = "OCR encode failed: $e"; return }
+    }
+    anyshot.storage.write_bytes_atomic(tmp_png, bytes.view_of()) catch {
+        e => { s.status_message = "OCR temp write failed: $e"; return }
+    }
+    match try anyshot.platform.recognize_ocr_file(tmp_png) {
+        .Ok(txt) => {
+            let action = s.settings.capture.ocr_action.clone()
+            s.ocr_text = txt
+            s.show_ocr = action != "copy"
+            s.status_message = if s.ocr_text.is_empty() { "No text found" } else { "Text read" }
+            if action != "window" && !s.ocr_text.is_empty() {
+                s.status_message = match try anyshot.platform.copy_text_to_clipboard(s.ocr_text) {
+                    .Ok(_) => "Text copied"
+                    .Err(e) => "Copy failed: ${e.text()}"
+                }
+            }
+            if action == "copy" { anyshot.platform.send_notification("anyshot", s.status_message) }
+        }
+        .Err(e) => {
+            s.status_message = "Text recognition failed. ${e.text()}"
+            anyshot.platform.send_notification("anyshot", s.status_message)
+        }
+    }
+}
+
+/// Does with the current picture what the user chose, or what the quick action says.
+priv fn finish_capture(mut state: AppState, mut hist: anyshot.storage.HistoryStore, finish: OverlayFinish)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    if finish == .Edit {
+        state.show_editor = true
+        state.show_floating = false
+        state.status_message = "Editing capture — drag on image to annotate"
+        return
+    }
+    let copied = true
+    if finish is .Copy | .CopySave { copied = copy_rendered_now(mut state) }
+    let copy_note = state.status_message.clone()
+    if finish is .Save | .CopySave {
+        // It also adds the capture to the history.
+        let saved = save_rendered_to_disk(mut state, mut hist)
+        if finish == .Save && saved is .Some(path) && (state.settings.capture.quick_action == "save+copyPath" || state.settings.output.copy_path_after_save) {
+            let _ = try anyshot.platform.copy_text_to_clipboard(path)
+        }
+    } else {
+        let (_, secs) = now_date_parts()
+        record_current_to_history(mut state, mut hist, "area", secs * 1000)
+    }
+    match finish {
+        .Ocr => { run_ocr_on_rendered(mut state); return }
+        .Pin => { pin_current(mut state); state.status_message = "Pinned capture"; return }
+        .Upload => { upload_rendered(mut state); return }
+        .Keep => state.status_message = ""
+        _ => {}
+    }
+    let cap = state.settings.capture
+    // The preview says it too, and a Windows notification would cover the preview.
+    if !copied || (finish == .Copy && !(cap.show_thumbnail && !cap.open_editor_after_quick)) { anyshot.platform.send_notification("anyshot", copy_note) }
+    if cap.open_editor_after_quick {
+        state.show_editor = true
+    } else if cap.show_thumbnail {
+        add_preview(mut state)
+    }
+}
+
+/// Takes the whole screen and runs the quick action on it.
+priv fn capture_screen(mut state: AppState, mut hist: anyshot.storage.HistoryStore)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let grabbed = match try anyshot.platform.grab_focused_monitor() {
+        .Ok(g) => g
+        .Err(e) => {
+            if !e.text().is_empty() { anyshot.platform.send_notification("Could not take a screenshot", e.text()) }
+            return
+        }
+    }
+    let (monitor, frame) = move grabbed
+    let cap = state.settings.capture
+    let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_screen, state.settings)
+    let all = anyshot.core.Rect.new(0.0, 0.0, monitor.logical_width(), monitor.logical_height())
+    // "Capture last area" means the last area that was selected.
+    let area = state.last_selection
+    apply_overlay_outcome(mut state, mut hist, .Image { finish: default_finish_for_mode(.Screen, cap.quick_action), frame, doc, monitor, selection_local: all })
+    state.last_selection = area
+}
+
+/// Tiling desktops would stretch these windows over a whole workspace.
+priv fn float_in_middle(id: WinId) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    if anyshot.platform.places_panels() { return }
+    let (class, title, size) = match id {
+        .Editor => ("anyshot-editor", "Anyshot Editor", EDITOR_SIZE)
+        .Settings => ("anyshot-settings", "Anyshot Settings", SETTINGS_SIZE)
+        .History => ("anyshot-history", "Anyshot History", HISTORY_SIZE)
+        .Ocr => ("anyshot-ocr", "Anyshot OCR", OCR_SIZE)
+        .Upload => ("anyshot-upload", "Anyshot Upload", UPLOAD_SIZE)
+        _ => return
+    }
+    let mon = anyshot.platform.focused_monitor()
+    let at = mon.origin()
+    let w = std.num.min(size.w.to_f64(), mon.logical_width() - 40.0)
+    let h = std.num.min(size.h.to_f64(), mon.logical_height() - 80.0)
+    let x = at.x + (mon.logical_width() - w) / 2.0
+    let y = at.y + (mon.logical_height() - h) / 2.0
+    anyshot.platform.place_floating(class, title, x.to_i64(), y.to_i64(), w.to_u64(), h.to_u64(), true)
+}
+
+priv fn act_on_preview(mut state: AppState, asked: FloatingOutcome)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, anyshot.platform.NativeOs, anyshot.engine.TextOs }
+{
+    match asked {
+        .Edit => {
+            state.show_editor = true
+            state.editor_image_dirty = true
+        }
+        .IncomingCli(_) | .Dismissed => {}
+    }
+}
+
+priv fn apply_overlay_outcome(
+    mut state: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+    move outcome: OverlayOutcome,
+) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost } {
+    match move outcome {
+        .Cancelled => {
+            state.status_message = "Capture cancelled"
+        }
+        .Image { finish, frame, doc, monitor, selection_local } => {
+            state.last_selection = .Some(selection_local)
+            let replaces_edit = finish == .Edit || (state.settings.capture.open_editor_after_quick && !(finish is .Ocr | .Pin | .Upload))
+            let refused = replaces_edit && !keep_open_edit(mut state, mut hist)
+            let kept: Vec<ParkedPicture> = []
+            if state.show_editor && (!replaces_edit || refused) { kept.push(state.park_picture()) }
+            let corner = monitor.origin()
+            state.capture_rect = .Some(anyshot.core.Rect.new(corner.x + selection_local.x, corner.y + selection_local.y, selection_local.width, selection_local.height))
+            state.active_frame = .Some(move frame)
+            state.store = anyshot.engine.DocStore.new(move doc)
+            state.recompute_render()
+            finish_capture(mut state, mut hist, if refused && finish == .Edit { .Keep } else { finish })
+            // The new picture gets a card then, whatever the settings say.
+            if refused && (state.settings.capture.open_editor_after_quick || !state.settings.capture.show_thumbnail) { add_preview(mut state) }
+            if (try kept.pop()) is .Ok(p) { state.unpark_picture(move p) }
+        }
+        .RecordMp4 { monitor, selection_local } => {
+            state.last_selection = .Some(selection_local)
+            let area = anyshot.platform.LiveArea.of(monitor, selection_local)
+            let sound = anyshot.platform.RecordingSound {
+                computer: state.settings.recording.system_audio
+                microphone: state.settings.recording.microphone
+            }
+            let target = recording_target(state, "mp4")
+            let pid_file = std.path.join(state.paths.user_data, "recorder.pid")
+            match try anyshot.platform.start_mp4_recording(area, state.settings.recording.fps, anyshot.core.RecordingQuality.parse(state.settings.recording.quality), sound, target.clone(), pid_file.clone()) {
+                .Ok(_) => {
+                    state.recording_kind = .Mp4
+                    state.recording_paused = false
+                    state.recording_elapsed_secs = 0
+                    state.recording_tick_count = 0
+                    state.recording_hud_at = recorder_hud_spot(monitor, selection_local)
+                    state.recording_out_path = target
+                    state.recording_pid_file = pid_file
+                    state.show_recorder_hud = state.settings.recording.show_controls || !state.stay_in_tray
+                    state.status_message = "Recording MP4"
+                }
+                .Err(e) => {
+                    state.status_message = "Recording could not start: ${e.text()}"
+                    anyshot.platform.send_notification("anyshot", state.status_message)
+                }
+            }
+        }
+        .Scroll { monitor, selection_local, crop, frame } => {
+            scroll_and_deliver(mut state, mut hist, move monitor, selection_local, crop, frame)
+        }
+        .OpenSettings => {
+            state.show_settings = true
+        }
+        .OpenHistory => {
+            state.show_history = true
+        }
+        .RecordGif { monitor, selection_local } => {
+            state.last_selection = .Some(selection_local)
+            if (try anyshot.platform.begin_live(monitor)) is .Err(e) {
+                state.status_message = "Recording could not start: ${e.text()}"
+                anyshot.platform.send_notification("anyshot", state.status_message)
+                return
+            }
+            let target = recording_target(state, "gif")
+            state.recording_kind = .Gif
+            state.recording_paused = false
+            state.recording_elapsed_secs = 0
+            state.recording_tick_count = 0
+            state.recording_area = .Some(anyshot.platform.LiveArea.of(monitor, selection_local))
+            state.recording_hud_at = recorder_hud_spot(monitor, selection_local)
+            state.recording_out_path = target
+            state.recording_gif_frames = []
+            state.show_recorder_hud = true
+            state.status_message = "Recording GIF (built-in GIF89a)..."
+        }
+    }
+}
+
+/// Places the recording controls beside the area, or along its bottom edge when it fills the screen.
+priv fn recorder_hud_spot(mon: anyshot.platform.MonitorInfo, sel: anyshot.core.Rect) -> anyshot.core.Point {
+    let vw = mon.logical_width()
+    let vh = mon.logical_height()
+    let at = bar_beside(sel, RECORDER_HUD_W, RECORDER_HUD_H, vw, vh)
+        ?? anyshot.core.Point.new((vw - RECORDER_HUD_W) * 0.5, vh - RECORDER_HUD_H - 64.0)
+    let corner = mon.origin()
+    anyshot.core.Point.new(corner.x + at.x, corner.y + at.y)
+}
+
+/// Runs a scroll capture and gives its image to the quick action, like any other capture.
+priv fn scroll_and_deliver(
+    mut state: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+    move monitor: anyshot.platform.MonitorInfo,
+    sel: anyshot.core.Rect,
+    crop: anyshot.core.Rect,
+    first: anyshot.engine.RgbaFrame,
+) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost } {
+    state.last_selection = .Some(sel)
+    if (try anyshot.platform.begin_live(monitor)) is .Err(e) {
+        state.status_message = "Scroll capture could not start: ${e.text()}"
+        anyshot.platform.send_notification("anyshot", state.status_message)
+        return
+    }
+    let outcome = run_scroll_capture(mut state, monitor, sel, crop, first)
+    anyshot.platform.end_live()
+    match move outcome {
+        .Cancelled => state.status_message = "Capture cancelled"
+        .Failed(why) => {
+            state.status_message = "Could not finish the scroll capture: $why"
+            anyshot.platform.send_notification("anyshot", state.status_message)
+        }
+        .Image(frame) => {
+            let cap = state.settings.capture
+            let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_scroll, state.settings)
+            let outcome: OverlayOutcome = .Image { finish: default_finish_for_mode(.Area, cap.quick_action), frame, doc, monitor, selection_local: sel }
+            apply_overlay_outcome(mut state, mut hist, move outcome)
+        }
+    }
+}
+
+/// Tells the user where the recording is and does what "When done" asks for.
+priv fn hand_over_recording(mut st: AppState, title: str, path: str) needs { std.sys.Env, std.sys.Process, anyshot.platform.NativeOs } {
+    st.status_message = "$title: $path"
+    anyshot.platform.send_notification("anyshot", st.status_message)
+    if st.settings.recording.when_done == "copyPath" {
+        let _ = try anyshot.platform.copy_text_to_clipboard(path)
+    } else {
+        let _ = anyshot.platform.open_path(path, st.settings.recording.when_done != "open")
+    }
+}
+
+/// 24 seconds. They are all kept in memory until the recording ends.
+priv const MAX_GIF_FRAMES: u64 = 240
+
+priv fn finalize_recording(mut st: AppState)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let kind = st.recording_kind
+    st.recording_kind = .None
+    st.recording_paused = false
+    st.show_recorder_hud = false
+    if kind == .Mp4 {
+        let out = st.recording_out_path.clone()
+        let failed: Option<str> = match try anyshot.platform.stop_mp4_recording(st.recording_pid_file) {
+            .Err(e) => .Some(e.text())
+            .Ok(_) => if std.sys.Fs.exists(out) ?? false { .None } else { .Some("the recorder wrote no file") }
+        }
+        if failed is .Some(why) {
+            anyshot.platform.send_notification("anyshot", "Recording failed: $why")
+            st.status_message = "Recording failed: $why"
+            return
+        }
+        hand_over_recording(mut st, "Saved MP4", out)
+    } else if kind == .Gif {
+        if !st.recording_gif_frames.is_empty() {
+            let gif_bytes = anyshot.platform.record_gif_frames(st.recording_gif_frames.view_of(), 100)
+            let out = st.recording_out_path.clone()
+            if (try anyshot.storage.write_bytes_atomic(out, gif_bytes.view_of())) is .Ok(_) {
+                hand_over_recording(mut st, "Saved GIF", out)
+            } else {
+                st.status_message = "Recording failed: $out could not be written"
+                anyshot.platform.send_notification("anyshot", st.status_message)
+            }
+        }
+        st.recording_gif_frames = []
+        anyshot.platform.end_live()
+    }
+}
+
+
+priv fn upload_presets(mut w: ui.Window) -> Vec<ui.ImageId> needs { ui.WindowHost } {
+    let out: Vec<ui.ImageId> = []
+    for i in 0..8u64 { out.push(put_image(mut w, ui.ImageId.none(), anyshot.engine.render_background(.Preset(i), 52, 52))) }
+    out
+}
+
+/// Uploads the colour picker's square and the settings window's background tiles.
+priv fn sync_control_images(mut state: AppState, mut runner: ui.app.Runner<WinId, Msg>) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if !runner.is_open(.Settings) {
+        state.settings_preset_images = []
+    } else if state.settings_preset_images.is_empty() {
+        let _ = runner.with_window(.Settings, { mut w => state.settings_preset_images = upload_presets(mut w) })
+        runner.invalidate(.Settings)
+        changed = true
+    }
+    if state.float is .Picker(target) {
+        let in_settings = target == .Accent
+        let win: WinId = if in_settings { .Settings } else { .Editor }
+        if in_settings != state.picker_in_settings {
+            state.picker_in_settings = in_settings
+            state.picker_image = ui.ImageId.none()
+        }
+        if (state.picker_dirty || state.picker_image.is_none()) && runner.is_open(win) {
+            let px = render_picker(state.pick_hue)
+            let _ = runner.with_window(win, { mut w => state.picker_image = put_image(mut w, state.picker_image, px) })
+            state.picker_dirty = false
+            runner.invalidate(win)
+            changed = true
+        }
+    }
+    let holder: WinId = if state.picker_in_settings { .Settings } else { .Editor }
+    if !runner.is_open(holder) { state.picker_image = ui.ImageId.none() }
+    changed
+}
+
+priv fn read_system_theme(mut state: AppState) needs { anyshot.platform.NativeOs } {
+    if state.settings.general.toolbar_theme == "system" { state.system_light = anyshot.platform.prefers_light() }
+}
+
+priv fn save_settings_if_dirty(mut state: AppState) needs { std.sys.Fs, std.sys.Stdio } {
+    if !state.settings_dirty { return }
+    state.settings_dirty = false
+    if (try anyshot.storage.save_settings(state.paths.settings_file, state.settings)) is .Err(e) {
+        state.status_message = "Settings could not be saved: $e"
+        std.sys.Stdio.eprintln("anyshot: ${state.status_message}")
+    }
+}
+
+priv fn sync_window_images(mut state: AppState, mut runner: ui.app.Runner<WinId, Msg>) needs { anyshot.engine.TextOs, ui.WindowHost, std.sys.Fs } {
+    state.render_draft()
+    let any_updated = sync_control_images(mut state, mut runner)
+
+    // Reset stale per-window GPU texture handles whenever a window has been closed.
+    if !runner.is_open(.Editor) && (!state.editor_image.is_none() || state.beautify_presets_uploaded || !state.custom_grad_image.is_none()) {
+        state.editor_image = ui.ImageId.none()
+        state.editor_image_dirty = true
+        state.beautify_preset_images = []
+        state.stamp_images = []
+        state.beautify_presets_uploaded = false
+        state.custom_grad_image = ui.ImageId.none()
+        state.grad_track_image = ui.ImageId.none()
+        state.checker_image = ui.ImageId.none()
+        state.custom_grad_dirty = true
+    }
+    if !runner.is_open(.Floating) && !state.floating_image.is_none() {
+        state.floating_image = ui.ImageId.none()
+        state.floating_image_dirty = true
+    }
+    if !runner.is_open(.Pin) && !state.pin_image.is_none() {
+        state.pin_image = ui.ImageId.none()
+        state.pin_image_dirty = true
+    }
+    if !runner.is_open(.History) && !state.history_thumb_images.is_empty() {
+        state.history_thumb_images = []
+        state.history_thumb_dims = []
+        state.history_thumbs_dirty = true
+    }
+
+    // Editor window: main rendered screenshot + 8 visual preset tiles + custom gradient preview
+    if runner.is_open(.Editor) {
+        let ed_changed = false
+        if state.editor_image_dirty {
+            if state.draft_frame is .Some(df) {
+                let _ = runner.with_window(.Editor, { mut w => state.editor_image = put_image(mut w, state.editor_image, df) })
+                state.editor_image_dirty = false
+                ed_changed = true
+            } else if state.rendered_frame is .Some(rf) {
+                let _ = runner.with_window(.Editor, { mut w => state.editor_image = put_image(mut w, state.editor_image, rf) })
+                state.editor_image_dirty = false
+                ed_changed = true
+            }
+        }
+        if !state.beautify_presets_uploaded {
+            let _ = runner.with_window(.Editor, { mut w => state.beautify_preset_images = upload_presets(mut w) })
+            state.beautify_presets_uploaded = true
+            ed_changed = true
+        }
+        if state.active_tool == .Stamp && state.stamp_images.is_empty() {
+            let _ = runner.with_window(.Editor, { mut w => state.stamp_images = upload_stamps(mut w) })
+            ed_changed = true
+        }
+        let dark = state.look().dark
+        if state.checker_image.is_none() || state.checker_dark != dark {
+            let tile = render_checker(dark)
+            let _ = runner.with_window(.Editor, { mut w => state.checker_image = put_image(mut w, state.checker_image, tile) })
+            state.checker_dark = dark
+            ed_changed = true
+        }
+        if state.custom_grad_dirty {
+            let prev = anyshot.engine.render_background(.Gradient(state.custom_grad.clone_val()), GRAD_PREVIEW_W, GRAD_PREVIEW_H)
+            // The stop track always reads left to right, without the pattern or grain.
+            let strip = state.custom_grad.clone_val()
+            strip.kind = .Linear
+            strip.angle = 90
+            strip.grain = 0
+            strip.pattern.kind = .None
+            let track = anyshot.engine.render_background(.Gradient(move strip), GRAD_PREVIEW_W, GRAD_TRACK_H)
+            let _ = runner.with_window(.Editor, { mut w =>
+                state.custom_grad_image = put_image(mut w, state.custom_grad_image, prev)
+                state.grad_track_image = put_image(mut w, state.grad_track_image, track)
+            })
+            state.custom_grad_dirty = false
+            ed_changed = true
+        }
+        if ed_changed {
+            runner.invalidate(.Editor)
+            any_updated = true
+        }
+    }
+
+    // Floating Preview window
+    if state.floating_image_dirty && runner.is_open(.Floating) {
+        if state.rendered_frame is .Some(rf) {
+            let _ = runner.with_window(.Floating, { mut w => state.floating_image = put_image(mut w, state.floating_image, rf) })
+            state.floating_image_dirty = false
+            runner.invalidate(.Floating)
+            any_updated = true
+        }
+    }
+
+    // Pin window
+    if state.pin_image_dirty && runner.is_open(.Pin) {
+        if (if state.pin_frame.is_some() { state.pin_frame } else { state.rendered_frame }) is .Some(rf) {
+            let _ = runner.with_window(.Pin, { mut w => state.pin_image = put_image(mut w, state.pin_image, rf) })
+            state.pin_image_dirty = false
+            runner.invalidate(.Pin)
+            any_updated = true
+        }
+    }
+
+    // History window visual thumbnails (decoded from .thumb.webp with .png fallback)
+    if state.history_thumbs_dirty && runner.is_open(.History) {
+        let frames: Vec<Option<anyshot.engine.RgbaFrame>> = []
+        for i in 0..state.history_entries.len() {
+            let id = state.history_entries[i].id.clone()
+            let tp = anyshot.storage.entry_thumb_path(state.paths.history_dir, id.clone())
+            let ip = anyshot.storage.entry_image_path(state.paths.history_dir, id)
+            let decoded: Option<anyshot.engine.RgbaFrame> = if (try std.sys.Fs.read(tp)) is .Ok(raw) {
+                try anyshot.engine.decode_image_bytes(raw.view_of())
+            } else if (try std.sys.Fs.read(ip)) is .Ok(raw) {
+                try anyshot.engine.decode_image_bytes(raw.view_of())
+            } else {
+                .None
+            }
+            frames.push(move decoded)
+        }
+        let ids: Vec<ui.ImageId> = []
+        let dims: Vec<(u64, u64)> = []
+        let _ = runner.with_window(.History, { mut w =>
+            for i in 0..frames.len() {
+                if frames[i] is .Some(f) {
+                    ids.push(w.upload_image(f.data.view_of(), f.width, f.height))
+                    dims.push((f.width, f.height))
+                } else {
+                    ids.push(ui.ImageId.none())
+                    dims.push((1, 1))
+                }
+            }
+        })
+        state.history_thumb_images = ids
+        state.history_thumb_dims = dims
+        state.history_thumbs_dirty = false
+        runner.invalidate(.History)
+        any_updated = true
+    }
+
+    if any_updated {
+        runner.wake_now()
+    }
+}
+
+priv fn run_headless_render(src: str, dst: str) -> u8 needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read(src) catch {
+        e => { std.sys.Stdio.eprintln("anyshot: failed to read $src: $e"); return 1 }
+    }
+    let frame = if anyshot.core.is_project_bytes(raw.view_of()) {
+        let proj = anyshot.core.unpack_project(raw.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("anyshot: invalid project $src: $e"); return 1 }
+        }
+        let base = anyshot.engine.decode_image_bytes(proj.image_bytes.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("anyshot: image decode failed: $e"); return 1 }
+        }
+        let doc = anyshot.engine.decode_doc_json(proj.doc_json)
+        anyshot.engine.compose_doc(base, doc)
+    } else {
+        anyshot.engine.decode_image_bytes(raw.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("anyshot: image decode failed: $e"); return 1 }
+        }
+    }
+    let fmt = if dst.ends_with(".jpg") || dst.ends_with(".jpeg") {
+        anyshot.core.ImageFormat.Jpeg
+    } else if dst.ends_with(".webp") {
+        anyshot.core.ImageFormat.Webp
+    } else {
+        anyshot.core.ImageFormat.Png
+    }
+    let out = anyshot.engine.encode_image_bytes(frame, fmt, 90) catch {
+        e => { std.sys.Stdio.eprintln("anyshot: encode failed: $e"); return 1 }
+    }
+    anyshot.storage.write_bytes_atomic(dst, out.view_of()) catch {
+        e => { std.sys.Stdio.eprintln("anyshot: write failed: $e"); return 1 }
+    }
+    0
+}
+
+priv fn run_headless_ocr(src: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let text = anyshot.platform.recognize_ocr_file(src) catch {
+        e => { std.sys.Stdio.eprintln("anyshot OCR: $e"); return 1 }
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())
+    0
+}
+
+/// Runs a headless GPU frame smoke render (`--headless-render OUT.png`) for E2E CI verification.
+priv fn run_headless_ui_smoke(out_png: str) -> u8 needs { anyshot.engine.TextOs, ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let paths = anyshot.storage.paths_for_dir("/tmp/anyshot-smoke")
+    let s = AppState.new(move anyshot.core.default_settings(), move paths, move "Headless GPU Smoke")
+    let sample = anyshot.engine.RgbaFrame.new(320, 200)
+    for y in 0..200u64 {
+        for x in 0..320u64 {
+            let idx = (y * 320 + x) * 4
+            sample.data[idx] = ((x * 255) / 320).to_u8()
+            sample.data[idx + 1] = ((y * 255) / 200).to_u8()
+            sample.data[idx + 2] = 180
+            sample.data[idx + 3] = 255
+        }
+    }
+    let doc = anyshot.engine.empty_doc(1.0)
+    doc.effects.beautify.enabled = true
+    doc.effects.beautify.padding = 24.0
+    let composed = anyshot.engine.compose_doc(sample, doc)
+    s.active_frame = .Some(move sample)
+    s.rendered_frame = .Some(composed.clone_frame())
+    let sh = ui.Window.open(960.0, 620.0, "anyshot smoke", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("anyshot: failed to open headless GPU window")
+        return 2
+    }
+    defer sh.close()
+    s.editor_image = sh.upload_image(composed.data.view_of(), composed.width, composed.height)
+    let scene = ui.Scene.open<Msg>(512, 960.0, 620.0)
+    let text = ui.OutlineText { advance: 8.5 }
+    let kind = scene.step_with(s, mut sh, text, { st, mut v => draw_window(.Editor, st, mut v) })
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let sz = sh.pixel_size()
+    if sz.is_empty() {
+        let png = anyshot.engine.encode_image_bytes(composed, .Png, 90) catch { _ => return 3 }
+        anyshot.storage.write_bytes_atomic(out_png, png.view_of()) catch { _ => return 4 }
+        return 0
+    }
+    let total = sz.byte_len()
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return 5 }
+    let raw_vec = Vec.filled<u8>(total, 0)
+    for i in 0..total { raw_vec[i] = bgra.get(i) }
+    let rgba = anyshot.platform.bgra_to_rgba(raw_vec.view_of(), sz.w.to_u64(), sz.h.to_u64())
+    let png = anyshot.engine.encode_image_bytes(rgba, .Png, 90) catch { _ => return 6 }
+    anyshot.storage.write_bytes_atomic(out_png, png.view_of()) catch { _ => return 7 }
+    0
+}
+
+/// Captures the previous selection again without showing the overlay, or lets the user select an
+/// area when there is no previous one.
+priv fn capture_last_area(mut state: AppState, mut hist: anyshot.storage.HistoryStore)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let .Some(sel) = state.last_selection else { state.pending_capture = .Some(.Area); return }
+    let .Ok(grabbed) = try anyshot.platform.grab_focused_monitor() else { return }
+    let (monitor, frame) = move grabbed
+    let map = CanvasMapper.identity(monitor.logical_width(), monitor.logical_height(), frame.width.to_f64(), frame.height.to_f64())
+    let cropped = anyshot.engine.crop_frame(frame, map.rect_to_image(sel))
+    let cap = state.settings.capture
+    let doc = translate_doc_for_crop(anyshot.engine.empty_doc(1.0), 0.0, 0.0, cap.auto_beautify_enabled && cap.auto_beautify_last, state.settings)
+    let outcome: OverlayOutcome = .Image { finish: default_finish_for_mode(.Area, cap.quick_action), frame: cropped, doc, monitor, selection_local: sel }
+    apply_overlay_outcome(mut state, mut hist, move outcome)
+}
+
+priv fn update_dir(paths: anyshot.storage.AppPaths) -> str { std.path.join(paths.user_data, "update") }
+
+priv const CHECK_RELEASE: str = "--fetch-release"
+priv const INSTALL_RELEASE: str = "--install-release"
+
+/// The second process of an update check or install. It tells the running app how it went.
+priv fn run_update_helper(what: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs }
+{
+    let paths = anyshot.storage.resolve_paths()
+    let dir = update_dir(paths)
+    let kind = anyshot.platform.install_kind()
+    let report = if what == CHECK_RELEASE {
+        if anyshot.storage.fetch_release(dir) {
+            "update:checked"
+        } else if !anyshot.storage.has_curl() {
+            "update:failed\nUpdates need curl, which is not installed. You can also get the new version from the Releases page."
+        } else {
+            "update:failed\nCould not reach GitHub to check for updates."
+        }
+    } else if anyshot.storage.read_release(dir, kind) is .Some(r) {
+        match anyshot.storage.install_release(dir, r, kind) {
+            .Some(e) => "update:failed\n$e"
+            .None => "update:installed"
+        }
+    } else {
+        "update:failed\nCheck for updates again first."
+    }
+    if anyshot.platform.ipc_try_send(paths.ipc_socket, report) { 0 } else { 1 }
+}
+
+priv fn check_updates(mut state: AppState, asked: bool) needs { anyshot.platform.NativeOs } {
+    if state.update_phase is .Checking | .Downloading { return }
+    state.update_asked = asked
+    state.update_phase = if anyshot.platform.start_self(CHECK_RELEASE) { .Checking } else { .Idle }
+}
+
+/// Handles what `run_update_helper` reports.
+priv fn apply_update_report(mut state: AppState, report: str) needs { std.sys.Fs, anyshot.platform.NativeOs } {
+    let kind = state.install_kind
+    if report.starts_with("checked") {
+        state.update_phase = .Failed
+        state.update_error = "GitHub's answer could not be read."
+        let .Some(r) = anyshot.storage.read_release(update_dir(state.paths), kind) else { return }
+        let newer = anyshot.core.is_newer_version(anyshot.core.APP_VERSION, r.version)
+        state.update_phase = if newer { .Available } else { .Latest }
+        if newer && !(state.show_settings && state.settings_tab == .About) {
+            anyshot.platform.send_notification("anyshot ${r.version} is available", "Open Settings, About to update.")
+        }
+        state.update_release = if newer { .Some(move r) } else { .None }
+    } else if report.starts_with("installed") {
+        let file = match state.update_release {
+            .Some(r) => std.path.join(update_dir(state.paths), r.asset)
+            .None => ""
+        }
+        if anyshot.platform.finish_update(file) {
+            state.quit_app = true
+        } else {
+            state.update_phase = .Failed
+            state.update_error = "The update could not be started."
+        }
+    } else {
+        state.update_phase = if state.update_asked { .Failed } else { .Idle }
+        state.update_error = report.replace("failed\n", "").trim()
+    }
+}
+
+/// Runs one message from another anyshot process, the tray menu or a global shortcut.
+priv fn run_command_text(mut state: AppState, mut hist: anyshot.storage.HistoryStore, raw: str)
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    if raw.starts_with("recorded:") {
+        if anyshot.core.parse_chord(raw[9..].trim()) is .Some(c) { apply_hotkey_press(mut state, .Chord(move c)) }
+        return
+    }
+    if raw.starts_with("update:") {
+        apply_update_report(mut state, raw[7..].clone())
+        return
+    }
+    if apply_job_report(mut state, raw) { return }
+    let parts = raw.lines()
+    let incoming = anyshot.core.parse_cli(parts.view_of(), .None)
+    apply_cli_commands(mut state, mut hist, incoming.view_of())
+}
+
+/// Says why nothing appears, also to somebody who started the app from a menu.
+priv fn report_no_window() needs { std.sys.Stdio, anyshot.platform.NativeOs } {
+    let why = "No window could be opened. Anyshot needs a running desktop and a Vulkan graphics driver."
+    std.sys.Stdio.eprintln("anyshot: $why")
+    anyshot.platform.send_notification("anyshot", why)
+}
+
+/// Registers the shortcuts from Settings whenever they changed, and frees them while a shortcut
+/// box is recording so the pressed keys reach it.
+priv fn sync_hotkeys(mut state: AppState) needs { anyshot.platform.NativeOs } {
+    if !state.show_settings { state.hotkey_recording = .None }
+    let table = if state.hotkey_recording is .None { anyshot.core.hotkey_table(state.settings.hotkeys) } else { "record" }
+    if table == state.hotkeys_applied { return }
+    let refused = anyshot.platform.set_hotkeys(table)
+    if table != "record" { state.hotkeys_refused = refused }
+    state.hotkeys_managed = anyshot.platform.hotkeys_managed()
+    state.hotkeys_applied = table
+}
+
+priv fn apply_cli_commands(
+    mut state: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+    cmds: [anyshot.core.CliCommand],
+) needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost } {
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        match c.action {
+            .StartTray => {}
+            .Quit => state.quit_app = true
+            // An area capture already runs the quick action on release.
+            .CaptureArea | .QuickCapture => state.pending_capture = .Some(.Area)
+            .CaptureLastArea => capture_last_area(mut state, mut hist)
+            // Asking to record again stops the recording in progress.
+            .RecordArea | .RecordGif | .StopRecording if state.recording_kind != .None => finalize_recording(mut state)
+            .StopRecording => {}
+            .CaptureOcr => state.pending_capture = .Some(.Ocr)
+            .RecordArea => state.pending_capture = .Some(.RecordMp4)
+            .RecordGif => state.pending_capture = .Some(.RecordGif)
+            .ScrollCapture => state.pending_capture = .Some(.Scroll)
+            .CaptureScreen => state.pending_capture = .Some(.Screen)
+            .Settings => state.show_settings = true
+            .CheckForUpdates => {
+                state.settings_tab = .About
+                state.show_settings = true
+                check_updates(mut state, true)
+            }
+            .History => state.show_history = true
+            .OpenImage => {
+                if c.file is .Some(p) {
+                    load_file_into_state(mut state, mut hist, p)
+                }
+            }
+            .OpenClipboard => {
+                if anyshot.platform.read_png_from_clipboard() is .Some(bytes) {
+                    if (try anyshot.engine.decode_image_bytes(bytes.view_of())) is .Ok(frame) {
+                        if !keep_open_edit(mut state, mut hist) { return }
+                        state.active_frame = .Some(move frame)
+                        state.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
+                        state.recompute_render()
+                        state.show_editor = true
+                        state.status_message = "Opened clipboard image"
+                    }
+                }
+            }
+            .PinClipboard => {
+                if anyshot.platform.read_png_from_clipboard() is .Some(bytes) {
+                    if (try anyshot.engine.decode_image_bytes(bytes.view_of())) is .Ok(frame) {
+                        pin_picture(mut state, move frame, .None)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, anyshot.platform.NativeOs, anyshot.engine.TextOs } {
+        let args = std.os.args()
+        if args.len() >= 2 && args[0] == "--headless-render" {
+            return run_headless_ui_smoke(args[1])
+        }
+        if args.len() == 1 && (args[0] == CHECK_RELEASE || args[0] == INSTALL_RELEASE) {
+            return run_update_helper(args[0])
+        }
+        if args.len() == 1 && run_job_helper(args[0]) is .Some(code) { return code }
+        let cmds = anyshot.core.parse_cli(args.view_of(), .None)
+        for i in 0..cmds.len() {
+            let c = cmds[i]
+            match c.action {
+                .ShowVersion => {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("anyshot ${anyshot.core.APP_VERSION} (Blood)\n").view_of())
+                    return 0
+                }
+                .ShowHelp => {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(anyshot.core.cli_help_text()).view_of())
+                    return 0
+                }
+                .HeadlessRender => {
+                    if c.file is .Some(src) && c.output is .Some(dst) {
+                        return run_headless_render(src, dst)
+                    }
+                    return 2
+                }
+                .HeadlessOcr => {
+                    if c.file is .Some(src) {
+                        return run_headless_ocr(src)
+                    }
+                    return 2
+                }
+                _ => {}
+            }
+        }
+
+        anyshot.platform.prepare_display()
+        let paths = anyshot.storage.resolve_paths()
+        let is_tray_only = cmds.len() == 1 && cmds[0].action == .StartTray
+        let fwd_payload = if is_tray_only {
+            "--tray"
+        } else if args.is_empty() {
+            if std.os.target() is .Windows { "--settings" } else { "--capture" }
+        } else {
+            std.text.join(args, "\n")
+        }
+        if anyshot.platform.ipc_try_send(paths.ipc_socket, fwd_payload) {
+            return 0
+        }
+
+        // Before anything in the profile is read or changed: two copies started together would both write it.
+        let sock = paths.ipc_socket.clone()
+        if (try std.path.parent(sock)) is .Ok(dir) { let _ = try std.sys.Fs.make_dir_all(dir) }
+        let ipc_fd = anyshot.platform.ipc_open_listener(sock)
+        for _ in 0..30u64 {
+            if ipc_fd != anyshot.platform.IPC_TAKEN { break }
+            if anyshot.platform.ipc_try_send(sock, fwd_payload) { return 0 }
+            std.time.sleep(std.time.millis(100))
+            ipc_fd = anyshot.platform.ipc_open_listener(sock)
+        }
+        if ipc_fd == anyshot.platform.IPC_TAKEN {
+            std.sys.Stdio.eprintln("anyshot: another copy is running but does not answer")
+            return 1
+        }
+        defer anyshot.platform.ipc_close_listener(ipc_fd, sock)
+
+        let from_electron = !(std.sys.Fs.exists("${paths.settings_file}.electron") ?? false)
+        let settings = anyshot.storage.load_settings(paths.settings_file)
+        // The updater of the Electron version, and its autostart entry, start the app without
+        // arguments. That first start must not open a capture.
+        from_electron = from_electron && (std.sys.Fs.exists("${paths.settings_file}.electron") ?? false)
+        if settings.general.launch_at_login && !(std.os.target() is .Windows) { let _ = anyshot.platform.set_autostart(true) }
+        let autostart = settings.general.launch_at_login
+        let sess = anyshot.platform.detect_session()
+        let sess_lbl = session_name(sess)
+        let state = AppState.new(move settings, move paths, move sess_lbl)
+        clear_jobs(state.paths)
+        let hist = anyshot.storage.HistoryStore.open(state.paths.history_dir)
+        sync_history_list(mut state, hist)
+
+        state.ipc_fd = ipc_fd
+
+        // Start native top-bar tray icon (StatusNotifierItem + DBusMenu on Linux/Omarchy).
+        let icon_dir = std.sys.Env.var("ANYSHOT_HOME") ?? ""
+        let tray_fd = anyshot.platform.tray_start(icon_dir)
+        state.tray_fd = tray_fd
+        state.stay_in_tray = tray_fd >= 0
+        defer anyshot.platform.tray_stop()
+
+        sync_hotkeys(mut state)
+
+        state.install_kind = anyshot.platform.install_kind()
+        if state.settings.general.check_for_updates && state.stay_in_tray && state.install_kind != .Manual {
+            check_updates(mut state, false)
+        }
+
+        // Dispatch initial CLI action:
+        // - `--tray` stays quietly in system tray (Startup/autostart)
+        // - On Windows, bare launch opens Settings & stays in the system tray
+        // - On Linux/Omarchy, bare launch immediately triggers capture
+        if from_electron {
+            anyshot.platform.send_notification("anyshot", "Updated to ${anyshot.core.APP_VERSION}. Your settings and history are still here. Anyshot is in your system tray.")
+        }
+        if cmds.is_empty() {
+            if from_electron {
+            } else if std.os.target() is .Windows {
+                state.show_settings = true
+            } else {
+                state.pending_capture = .Some(.Area)
+            }
+        } else {
+            apply_cli_commands(mut state, mut hist, cmds.view_of())
+        }
+
+        // Main outer loop: alternates cleanly between fullscreen layer-shell Capture Overlay,
+        // normal desktop windows, and 0%-CPU tray daemon idle wait.
+        loop {
+            if state.quit_app { break }
+
+            if state.pending_capture is .Some(ov_mode) {
+                state.pending_capture = .None
+                if state.settings.capture.delay_seconds > 0 {
+                    std.time.sleep(std.time.seconds(state.settings.capture.delay_seconds.to_i64()))
+                }
+                if ov_mode == .Screen {
+                    capture_screen(mut state, mut hist)
+                } else {
+                    read_system_theme(mut state)
+                    let outcome = run_capture_overlay(ov_mode, mut state.settings, mut state.settings_dirty, state.last_selection, state.system_light)
+                    if state.settings_dirty {
+                        state.adopt_tool_settings()
+                        save_settings_if_dirty(mut state)
+                    }
+                    apply_overlay_outcome(mut state, mut hist, move outcome)
+                }
+                // Shortcuts pressed while the overlay was up would start a second capture now.
+                while anyshot.platform.tray_poll_actions() is .Some(_) {}
+            }
+
+            if state.quit_app { break }
+
+            if !state.previews.is_empty() && state.recording_kind == .None && !state.has_any_window_open() {
+                match run_floating_preview(mut state, mut hist) {
+                    .IncomingCli(raw) => {
+                        run_command_text(mut state, mut hist, raw)
+                        continue
+                    }
+                    other => act_on_preview(mut state, other)
+                }
+                if !state.has_any_window_open() && !state.previews.is_empty() { continue }
+            }
+
+            if state.quit_app { break }
+
+            if !state.has_any_window_open() {
+                if !state.stay_in_tray { break }
+                // Idle in top bar at 0% CPU waiting on Unix IPC or tray menu clicks.
+                let mask = anyshot.platform.wait_fds(state.ipc_fd, state.tray_fd, 500)
+                if (mask & 1) != 0 {
+                    if anyshot.platform.ipc_poll_message(state.ipc_fd) is .Some(raw) {
+                        run_command_text(mut state, mut hist, raw)
+                    }
+                }
+                if (mask & 2) != 0 {
+                    if anyshot.platform.tray_poll_actions() is .Some(raw) {
+                        run_command_text(mut state, mut hist, raw)
+                    }
+                }
+                continue
+            }
+
+            // Reset stale per-window texture IDs before opening a fresh Runner.
+            state.editor_image = ui.ImageId.none()
+            state.floating_image = ui.ImageId.none()
+            state.pin_image = ui.ImageId.none()
+            state.pin_image_dirty = true
+            state.beautify_preset_images = []
+            state.stamp_images = []
+            state.beautify_presets_uploaded = false
+            state.custom_grad_image = ui.ImageId.none()
+            state.grad_track_image = ui.ImageId.none()
+            state.custom_grad_dirty = true
+            state.picker_image = ui.ImageId.none()
+            state.settings_preset_images = []
+            state.checker_image = ui.ImageId.none()
+            state.confirm_clear = false
+            state.float = .None
+            state.panel = .None
+            state.history_thumb_images = []
+            state.history_thumb_dims = []
+            state.history_thumbs_dirty = true
+            state.mark_images_dirty()
+
+            if state.show_editor && !state.settings.capture.remember_last_tool { state.active_tool = .Arrow }
+            if state.show_settings && state.settings_tab == .Uploads { refresh_upload_keys(mut state) }
+
+            read_system_theme(mut state)
+            let runner = ui.app.Runner.open<WinId, Msg>()
+            defer runner.close()
+            bind_runner_fonts(mut runner)
+            // Pre-open declared windows (still hidden until Frame 1) and upload GPU textures
+            // so Editor, Pin, and History render their images immediately on Frame 1 with zero flash!
+            declare_shell(state, mut runner.sh)
+            runner.reconcile_windows()
+            sync_window_images(mut state, mut runner)
+            if state.recording_kind == .Gif {
+                runner.set_idle_wait_ms(80u64)
+            } else if std.os.target() is .Windows {
+                runner.set_idle_wait_ms(120u64)
+            } else if state.recording_kind == .Mp4 || state.show_floating {
+                runner.set_idle_wait_ms(250u64)
+            }
+            if state.show_recorder_hud && anyshot.platform.places_panels() {
+                anyshot.platform.bare_panel("Anyshot Recording")
+                let at = state.recording_hud_at
+                let _ = runner.with_window(.RecorderHud, { mut w => let _ = w.set_panel_origin(at.x.to_f32(), at.y.to_f32()) })
+            }
+            let rec_start_ns = std.sys.Clock.now()
+            let last_gif_ns: u64 = 0
+            let float_start_ns = std.sys.Clock.now()
+            let theme_read_ns = float_start_ns
+
+            let opened = false
+            let pin_placed = false
+            let floated: Vec<WinId> = []
+            // Holds the preview window while it is open.
+            let panels: Vec<PreviewPanel> = []
+            defer { for i in 0..panels.len() { panels[i].sh.close() } }
+            let turns: u64 = 0
+            while runner.next(
+                mut state,
+                declare_shell,
+                draw_window,
+                { mut st, move msg, mut ui_cmds =>
+                    match msg {
+                        .TriggerCaptureScreen => {
+                            match try anyshot.platform.grab_focused_monitor() {
+                                .Ok((_, frame)) => {
+                                    st.active_frame = .Some(move frame)
+                                    st.store = anyshot.engine.DocStore.new(anyshot.engine.empty_doc(1.0))
+                                    st.recompute_render()
+                                    st.show_editor = true
+                                    st.status_message = "Captured focused monitor"
+                                }
+                                .Err(e) => st.status_message = "Capture error: $e"
+                            }
+                        }
+                        .TriggerOcr => run_ocr_on_rendered(mut st)
+                        .OpenWindow(.Pin) => pin_current(mut st)
+                        .UploadRendered => upload_rendered(mut st)
+                        .UploadHistoryItem(idx) => upload_history_item(mut st, idx)
+                        .StartUpload => {
+                            start_upload(mut st)
+                            if !st.has_any_window_open() { ui_cmds.quit() }
+                        }
+                        .CloseWindow(.Upload) => {
+                            drop_upload(mut st)
+                            for i in 0..st.previews.len() { if st.previews[i].waiting { st.previews[i].waiting = false; st.previews[i].status = "" } }
+                            if !st.has_any_window_open() { ui_cmds.quit() }
+                        }
+                        .TestUpload => test_upload(mut st)
+                        .SaveUploadKey(ix) => { let key = st.upload_drafts[ix].clone(); store_upload_key(mut st, ix, key) }
+                        .SaveUploadKeys => store_typed_keys(mut st)
+                        .ForgetUploadKey(ix) => store_upload_key(mut st, ix, "")
+                        .SetBool(.UploadsAllowWeakSecrets) => toggle_weak_secrets(mut st)
+                        .SelectSettingsTab(.Uploads) => {
+                            st.settings_tab = .Uploads
+                            refresh_upload_keys(mut st)
+                        }
+                        .CopyRendered => { let _ = copy_rendered_now(mut st) }
+                        .CopyOcrText => {
+                            match try anyshot.platform.copy_text_to_clipboard(st.ocr_text) {
+                                .Ok(_) => st.status_message = "Copied OCR text"
+                                .Err(e) => st.status_message = "Copy failed: $e"
+                            }
+                        }
+                        .CheckUpdates => check_updates(mut st, true)
+                        .OpenReleasePage => {
+                            if st.update_release is .Some(r) { let _ = anyshot.platform.open_path(anyshot.core.release_url(r.version), false) }
+                        }
+                        .InstallUpdate => {
+                            st.update_asked = true
+                            if st.recording_kind != .None {
+                                st.update_phase = .Failed
+                                st.update_error = "Stop your recording before installing the update."
+                            } else if anyshot.platform.start_self(INSTALL_RELEASE) {
+                                st.update_phase = .Downloading
+                            }
+                        }
+                        .CopyAboutDetails => {
+                            let details = "anyshot ${anyshot.core.APP_VERSION} (Blood 0.0.25)\nSession: ${st.session_label}\nRenderer: Vulkan / wgpu-native v29\nConfig: ${st.paths.settings_file}"
+                            match try anyshot.platform.copy_text_to_clipboard(details) {
+                                .Ok(_) => st.status_message = "Copied system details"
+                                .Err(e) => st.status_message = "Copy failed: $e"
+                            }
+                        }
+                        .SaveRendered => { let _ = save_rendered_to_disk(mut st, mut hist) }
+                        .SaveSettingsNow => {
+                            match try anyshot.storage.save_settings(st.paths.settings_file, st.settings) {
+                                .Ok(_) => st.status_message = "Settings saved"
+                                .Err(e) => st.status_message = "Settings save failed: $e"
+                            }
+                        }
+                        .RecordTick => {}
+                        .StopRecording => {
+                            finalize_recording(mut st)
+                            if !st.has_any_window_open() { ui_cmds.quit() }
+                        }
+                        .SelectHistoryItem(idx) => {
+                            if idx < st.history_entries.len() {
+                                let entry = st.history_entries[idx]
+                                let p = if entry.has_project {
+                                    anyshot.storage.entry_project_path(st.paths.history_dir, entry.id)
+                                } else {
+                                    anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
+                                }
+                                load_file_into_state(mut st, mut hist, p)
+                                st.show_history = false
+                            }
+                        }
+                        .CopyHistoryItem(idx) => {
+                            if idx < st.history_entries.len() {
+                                let entry = st.history_entries[idx]
+                                let p = anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
+                                match try anyshot.platform.copy_png_to_clipboard(p) {
+                                    .Ok(_) => {
+                                        anyshot.platform.send_notification("anyshot", "Copied capture from history")
+                                        st.status_message = "Copied capture from history"
+                                    }
+                                    .Err(e) => st.status_message = "Copy failed: $e"
+                                }
+                            }
+                        }
+                        .PinHistoryItem(idx) => {
+                            if idx < st.history_entries.len() {
+                                let entry = st.history_entries[idx]
+                                let p = anyshot.storage.entry_image_path(st.paths.history_dir, entry.id)
+                                if (try std.sys.Fs.read(p)) is .Ok(raw) {
+                                    if (try anyshot.engine.decode_image_bytes(raw.view_of())) is .Ok(frame) {
+                                        pin_picture(mut st, move frame, .None)
+                                        st.show_history = false
+                                        st.status_message = "Pinned capture from history"
+                                    }
+                                }
+                            }
+                        }
+                        .DeleteHistoryItem(idx) => {
+                            if idx < st.history_entries.len() {
+                                let id = st.history_entries[idx].id.clone()
+                                let _ = try hist.remove(id)
+                                sync_history_list(mut st, hist)
+                                st.status_message = "Deleted capture"
+                            }
+                        }
+                        .ClearHistory => {
+                            let ids: Vec<str> = []
+                            for i in 0..st.history_entries.len() { ids.push(st.history_entries[i].id.clone()) }
+                            for id in ids { let _ = try hist.remove(id) }
+                            sync_history_list(mut st, hist)
+                            st.confirm_clear = false
+                        }
+                        .IpcWake => {
+                            if anyshot.platform.ipc_poll_message(st.ipc_fd) is .Some(raw) {
+                                run_command_text(mut st, mut hist, raw)
+                                if st.quit_app || st.pending_capture is .Some(_) || !st.has_any_window_open() { ui_cmds.quit() }
+                            }
+                        }
+                        .TrayWake => {
+                            if anyshot.platform.tray_poll_actions() is .Some(raw) {
+                                run_command_text(mut st, mut hist, raw)
+                                if st.quit_app || st.pending_capture is .Some(_) || !st.has_any_window_open() { ui_cmds.quit() }
+                            }
+                        }
+                        other => reduce_pure(mut st, move other, mut ui_cmds)
+                    }
+                },
+            ) {
+                if !opened {
+                    for i in 0..runner.sh.items.len() {
+                        let id = runner.sh.items[i].id
+                        if runner.with_window(id, { mut w => if w.is_open() { opened = true } }) && opened { break }
+                    }
+                    turns += 1
+                    if turns > 20 && !opened { break }
+                }
+                sync_window_images(mut state, mut runner)
+                if opened && state.recording_kind == .None && (!state.previews.is_empty() || !panels.is_empty()) {
+                    runner.set_idle_wait_ms(40u64)
+                    if panels.is_empty() && open_preview_panel(state) is .Some(p) { panels.push(p) }
+                    if panels.is_empty() { state.previews = [] }
+                    let step: PreviewStep = if panels.is_empty() { .Stale } else { step_preview_panel(mut state, mut hist, mut panels[0], 0u64) }
+                    if !(step is .Waiting) {
+                        for i in 0..panels.len() { panels[i].sh.close() }
+                        panels.clear()
+                        runner.set_idle_wait_ms(if std.os.target() is .Windows { 120u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+                    }
+                    if step is .Done(out) {
+                        act_on_preview(mut state, out)
+                        runner.invalidate_all()
+                    }
+                }
+                if !state.show_pin {
+                    pin_placed = false
+                } else if !pin_placed && runner.is_open(.Pin) {
+                    pin_placed = true
+                    let r = state.pin_rect
+                    if anyshot.platform.places_panels() {
+                        let _ = runner.with_window(.Pin, { mut w => let _ = w.set_panel_origin(r.x.to_f32(), r.y.to_f32()) })
+                    } else {
+                        anyshot.platform.place_floating("anyshot-pin", "Anyshot Pin", r.x.to_i64(), r.y.to_i64(), r.width.to_u64(), r.height.to_u64(), false)
+                    }
+                }
+                for id in [WinId.Editor, .Settings, .History, .Ocr, .Upload] {
+                    let was = floated.contains(id)
+                    if runner.is_open(id) && !was {
+                        floated.push(id)
+                        float_in_middle(id)
+                    } else if was && !runner.is_open(id) {
+                        floated = floated.filter { x => x != id }
+                    }
+                }
+                // Only on a change: turning it on also undoes Task Manager's "disabled".
+                if state.settings.general.launch_at_login != autostart {
+                    autostart = state.settings.general.launch_at_login
+                    let _ = anyshot.platform.set_autostart(autostart)
+                }
+                save_settings_if_dirty(mut state)
+                sync_hotkeys(mut state)
+                if std.os.target() is .Windows {
+                    if anyshot.platform.ipc_poll_message(state.ipc_fd) is .Some(raw) {
+                        run_command_text(mut state, mut hist, raw)
+                        runner.invalidate_all()
+                        if state.quit_app || state.pending_capture is .Some(_) || !state.has_any_window_open() { runner.request_quit() }
+                    }
+                    if anyshot.platform.tray_poll_actions() is .Some(raw) {
+                        run_command_text(mut state, mut hist, raw)
+                        runner.invalidate_all()
+                        if state.quit_app || state.pending_capture is .Some(_) || !state.has_any_window_open() { runner.request_quit() }
+                    }
+                }
+                let now_ns = std.sys.Clock.now()
+                if state.recording_kind == .Mp4 {
+                    let secs = (now_ns - rec_start_ns) / 1_000_000_000u64
+                    if secs != state.recording_elapsed_secs {
+                        state.recording_elapsed_secs = secs
+                        runner.invalidate(.RecorderHud)
+                    }
+                } else if state.recording_kind == .Gif {
+                    if !state.recording_paused && now_ns - last_gif_ns >= 100_000_000u64 {
+                        // Counted from when the last frame was due, or a late frame would shorten the GIF.
+                        last_gif_ns = if now_ns - last_gif_ns < 300_000_000u64 { last_gif_ns + 100_000_000u64 } else { now_ns }
+                        if state.recording_area is .Some(area) {
+                            if (try anyshot.platform.grab_live(area)) is .Ok(frame) { state.recording_gif_frames.push(move frame) }
+                        }
+                        state.recording_tick_count += 1
+                        let secs = state.recording_tick_count / 10
+                        if secs != state.recording_elapsed_secs {
+                            state.recording_elapsed_secs = secs
+                        }
+                        runner.invalidate(.RecorderHud)
+                        if state.recording_gif_frames.len() >= MAX_GIF_FRAMES {
+                            finalize_recording(mut state)
+                            anyshot.platform.send_notification("anyshot", "The GIF reached its limit of 24 seconds, so the recording stopped.")
+                            if !state.has_any_window_open() { runner.request_quit() }
+                        }
+                    }
+                }
+                if state.settings.general.toolbar_theme == "system" && now_ns - theme_read_ns >= 1_000_000_000u64 {
+                    theme_read_ns = now_ns
+                    let before = state.system_light
+                    read_system_theme(mut state)
+                    if before != state.system_light { runner.invalidate_all() }
+                }
+                if state.show_floating && !state.show_editor {
+                    let dismiss = state.settings.capture.thumbnail_dismiss_seconds
+                    if dismiss > 0 && now_ns - float_start_ns >= dismiss * 1_000_000_000u64 {
+                        state.show_floating = false
+                        if !state.has_any_window_open() && state.pending_capture is .None {
+                            runner.request_quit()
+                        }
+                    }
+                }
+            }
+
+            // The message that closed the last window may also have changed a setting.
+            save_settings_if_dirty(mut state)
+            state.hotkey_recording = .None
+            sync_hotkeys(mut state)
+
+            if state.recording_kind != .None && (state.quit_app || state.show_recorder_hud) {
+                finalize_recording(mut state)
+            }
+            if !opened && state.has_any_window_open() {
+                report_no_window()
+                return 1
+            }
+            if state.quit_app || (!state.stay_in_tray && state.pending_capture is .None) {
+                break
+            }
+        }
+        if state.recording_kind != .None { finalize_recording(mut state) }
+        0
+    }
+}

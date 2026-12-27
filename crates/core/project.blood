@@ -1,0 +1,88 @@
+/// `.anyshot` binary project container (`ANYSHOT1` + LE u32 json len + UTF-8 JSON + raw image bytes).
+namespace anyshot.core
+
+pub const PROJECT_EXTENSION: str = "anyshot"
+priv const PROJECT_MAGIC: str = "ANYSHOT1"
+priv const PROJECT_HEADER_LEN: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum ProjectError {
+    NotAProject
+    Truncated
+    MalformedMeta
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectImageMeta {
+    pub mime: str = "image/png"
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+pub struct ProjectFile {
+    pub doc_json: str
+    pub image: ProjectImageMeta
+    pub image_bytes: Vec<u8>
+}
+
+/// Returns true if `bytes` starts with the `ANYSHOT1` header magic.
+pub fn is_project_bytes(bytes: [u8]) -> bool {
+    if bytes.len() < PROJECT_HEADER_LEN { return false }
+    for i in 0..8 {
+        if bytes[i] != PROJECT_MAGIC.byte(i) { return false }
+    }
+    true
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16)
+        | (bytes[at + 3].to_u64() << 24)
+}
+
+/// Packs a `.anyshot` binary container without base64 overhead.
+pub fn pack_project(doc_json: str, move image: ProjectImageMeta, image_bytes: [u8]) -> Vec<u8> {
+    let image_json = std.json.encode<ProjectImageMeta>(image)
+    let meta_json = "{\"doc\":$doc_json,\"image\":$image_json}"
+    let meta_len = meta_json.len()
+    let out = std.bytes.Bytes.with_capacity(PROJECT_HEADER_LEN + meta_len + image_bytes.len())
+    out.push_str(PROJECT_MAGIC)
+    out.push_u32_le(meta_len.to_u32())
+    out.push_str(meta_json)
+    out.push_bytes(image_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_image_meta(cur: std.json.Cursor) -> ProjectImageMeta fails { std.json.Bad } {
+    cur.field("image")?.decode<ProjectImageMeta>()?
+}
+
+/// The document as JSON text. Test builds of 0.6.0 stored it as a string in `doc_json`.
+priv fn read_doc_text(cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    if cur.opt_str("doc_json")? is .Some(text) { return text }
+    let raw = cur.field("doc")?.raw()?
+    std.text.from_utf8_slice(raw) ?? "null"
+}
+
+/// Unpacks a `.anyshot` binary container and validates its envelope.
+pub fn unpack_project(bytes: [u8]) -> ProjectFile fails { ProjectError } {
+    if !is_project_bytes(bytes) { fail .NotAProject }
+    let meta_len = read_u32_le(bytes, 8)
+    if PROJECT_HEADER_LEN + meta_len > bytes.len() { fail .Truncated }
+    let meta_slice = bytes[PROJECT_HEADER_LEN..(PROJECT_HEADER_LEN + meta_len)]
+    let cur = std.json.Cursor.new(meta_slice)
+    let image = decode_image_meta(cur) catch { _ => fail .MalformedMeta }
+    let doc_json = read_doc_text(cur) catch { _ => fail .MalformedMeta }
+    if image.mime.is_empty() || image.width == 0 || image.height == 0 {
+        fail .MalformedMeta
+    }
+    let img_start = PROJECT_HEADER_LEN + meta_len
+    let img_bytes = std.bytes.Bytes.with_capacity(bytes.len() - img_start)
+    img_bytes.push_bytes(bytes[img_start..bytes.len()])
+    ProjectFile {
+        doc_json
+        image
+        image_bytes: std.bytes.Bytes.into_vec(move img_bytes)
+    }
+}

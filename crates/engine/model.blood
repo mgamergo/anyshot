@@ -1,0 +1,312 @@
+/// Annotation document model, effects, color adjustments, and JSON serialization.
+namespace anyshot.engine
+
+@derive(Eq, Show)
+pub struct Stroke {
+    pub color: str = "#ff3b30"
+    pub width: f64 = 4.0
+    pub style: anyshot.core.LineStyle = .Solid
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextStyle {
+    pub font: anyshot.core.TextFont = .Sans
+    pub bold: bool = true
+    pub italic: bool = false
+    pub underline: bool = false
+    pub outline: bool = true
+}
+
+pub fn default_text_style() -> TextStyle {
+    TextStyle {}
+}
+
+@derive(Show)
+pub struct PathAnnotation {
+    pub id: str
+    pub is_marker: bool
+    pub points: Vec<anyshot.core.Point>
+    pub stroke: Stroke
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentKind {
+    Line
+    Arrow
+    Measure
+}
+
+@derive(Show)
+pub struct SegmentAnnotation {
+    pub id: str
+    pub kind: SegmentKind
+    pub a: anyshot.core.Point
+    pub b: anyshot.core.Point
+    pub stroke: Stroke
+}
+
+@derive(Show)
+pub struct BoxAnnotation {
+    pub id: str
+    pub is_ellipse: bool
+    pub rect: anyshot.core.Rect
+    pub stroke: Stroke
+    pub fill: anyshot.core.FillMode = .Stroke
+    pub radius: f64 = 0.0
+}
+
+@derive(Show)
+pub struct TextAnnotation {
+    pub id: str
+    pub at: anyshot.core.Point
+    pub text: str
+    pub size: f64 = 28.0
+    pub color: str = "#ff3b30"
+    pub background: bool = false
+    pub style: TextStyle = TextStyle {}
+}
+
+@derive(Show)
+pub struct NumberAnnotation {
+    pub id: str
+    pub at: anyshot.core.Point
+    pub value: u64
+    pub size: f64 = 32.0
+    pub color: str = "#ff3b30"
+}
+
+@derive(Show)
+pub struct CensorAnnotation {
+    pub id: str
+    pub rect: anyshot.core.Rect
+    pub mode: anyshot.core.CensorMode = .Pixelate
+}
+
+@derive(Show)
+pub struct SpotlightAnnotation {
+    pub id: str
+    pub rect: anyshot.core.Rect
+    pub dim: f64 = 0.55
+}
+
+@derive(Show)
+pub struct MagnifyAnnotation {
+    pub id: str
+    pub at: anyshot.core.Point
+    pub radius: f64 = 64.0
+    pub zoom: f64 = 2.0
+    pub color: str = "#ff3b30"
+}
+
+@derive(Show)
+pub struct StampAnnotation {
+    pub id: str
+    pub at: anyshot.core.Point
+    pub label: str
+    pub size: f64 = 48.0
+}
+
+@derive(Show)
+pub enum Annotation {
+    Path(PathAnnotation)
+    Segment(SegmentAnnotation)
+    Box(BoxAnnotation)
+    Text(TextAnnotation)
+    Number(NumberAnnotation)
+    Censor(CensorAnnotation)
+    Spotlight(SpotlightAnnotation)
+    Magnify(MagnifyAnnotation)
+    Stamp(StampAnnotation)
+}
+
+pub fn Annotation.id(a: Annotation) -> str {
+    match a {
+        .Path(x) => x.id.clone()
+        .Segment(x) => x.id.clone()
+        .Box(x) => x.id.clone()
+        .Text(x) => x.id.clone()
+        .Number(x) => x.id.clone()
+        .Censor(x) => x.id.clone()
+        .Spotlight(x) => x.id.clone()
+        .Magnify(x) => x.id.clone()
+        .Stamp(x) => x.id.clone()
+    }
+}
+
+pub fn Annotation.with_id(move a: Annotation, new_id: str) -> Annotation {
+    match move a {
+        .Path(x) => .Path(PathAnnotation { id: new_id.clone(), ..x })
+        .Segment(x) => .Segment(SegmentAnnotation { id: new_id.clone(), ..x })
+        .Box(x) => .Box(BoxAnnotation { id: new_id.clone(), ..x })
+        .Text(x) => .Text(TextAnnotation { id: new_id.clone(), ..x })
+        .Number(x) => .Number(NumberAnnotation { id: new_id.clone(), ..x })
+        .Censor(x) => .Censor(CensorAnnotation { id: new_id.clone(), ..x })
+        .Spotlight(x) => .Spotlight(SpotlightAnnotation { id: new_id.clone(), ..x })
+        .Magnify(x) => .Magnify(MagnifyAnnotation { id: new_id.clone(), ..x })
+        .Stamp(x) => .Stamp(StampAnnotation { id: new_id.clone(), ..x })
+    }
+}
+
+pub fn Annotation.clone_item(a: Annotation) -> Annotation {
+    match a {
+        .Path(x) => {
+            let pts: Vec<anyshot.core.Point> = []
+            for i in 0..x.points.len() { pts.push(x.points[i]) }
+            .Path(PathAnnotation {
+                id: x.id.clone()
+                is_marker: x.is_marker
+                points: pts
+                stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+            })
+        }
+        .Segment(x) => .Segment(SegmentAnnotation {
+            id: x.id.clone()
+            kind: x.kind
+            a: x.a
+            b: x.b
+            stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+        })
+        .Box(x) => .Box(BoxAnnotation {
+            id: x.id.clone()
+            is_ellipse: x.is_ellipse
+            rect: x.rect
+            stroke: Stroke { color: x.stroke.color.clone(), width: x.stroke.width, style: x.stroke.style }
+            fill: x.fill
+            radius: x.radius
+        })
+        .Text(x) => .Text(TextAnnotation {
+            id: x.id.clone()
+            at: x.at
+            text: x.text.clone()
+            size: x.size
+            color: x.color.clone()
+            background: x.background
+            style: x.style
+        })
+        .Number(x) => .Number(NumberAnnotation {
+            id: x.id.clone()
+            at: x.at
+            value: x.value
+            size: x.size
+            color: x.color.clone()
+        })
+        .Censor(x) => .Censor(CensorAnnotation { id: x.id.clone(), rect: x.rect, mode: x.mode })
+        .Spotlight(x) => .Spotlight(SpotlightAnnotation { id: x.id.clone(), rect: x.rect, dim: x.dim })
+        .Magnify(x) => .Magnify(MagnifyAnnotation {
+            id: x.id.clone()
+            at: x.at
+            radius: x.radius
+            zoom: x.zoom
+            color: x.color.clone()
+        })
+        .Stamp(x) => .Stamp(StampAnnotation {
+            id: x.id.clone()
+            at: x.at
+            label: x.label.clone()
+            size: x.size
+        })
+    }
+}
+
+@derive(Copy, Show)
+pub struct Adjust {
+    pub brightness: f64 = 0.0
+    pub contrast: f64 = 1.0
+    pub saturation: f64 = 1.0
+    pub sharpness: f64 = 0.0
+}
+
+pub fn neutral_adjust() -> Adjust { Adjust {} }
+
+pub fn is_adjust_neutral(a: Adjust) -> bool {
+    a.brightness == 0.0 && a.contrast == 1.0 && a.saturation == 1.0 && a.sharpness == 0.0
+}
+
+@derive(Show)
+pub struct Beautify {
+    pub enabled: bool = false
+    pub padding: f64 = 48.0
+    pub radius: f64 = 12.0
+    pub shadow: f64 = 40.0
+    pub background: anyshot.core.Background = .Preset(0)
+}
+
+pub fn Beautify.clone_val(b: Beautify) -> Beautify {
+    let bg = match b.background {
+        .Preset(idx) => anyshot.core.Background.Preset(idx)
+        .Gradient(g) => {
+            let stops: Vec<anyshot.core.GradientStop> = []
+            for i in 0..g.stops.len() {
+                stops.push(anyshot.core.GradientStop { color: g.stops[i].color.clone(), position: g.stops[i].position })
+            }
+            let points: Vec<anyshot.core.MeshPoint> = []
+            for i in 0..g.points.len() {
+                points.push(anyshot.core.MeshPoint { color: g.points[i].color.clone(), x: g.points[i].x, y: g.points[i].y })
+            }
+            anyshot.core.Background.Gradient(anyshot.core.GradientBackground {
+                kind: g.kind
+                angle: g.angle
+                x: g.x
+                y: g.y
+                stops
+                points
+                softness: g.softness
+                grain: g.grain
+                pattern: anyshot.core.PatternConfig {
+                    kind: g.pattern.kind
+                    color: g.pattern.color.clone()
+                    opacity: g.pattern.opacity
+                    scale: g.pattern.scale
+                    angle: g.pattern.angle
+                    blend: g.pattern.blend
+                }
+            })
+        }
+        .Image(im) => anyshot.core.Background.Image(anyshot.core.ImageBackground {
+            data: im.data.clone()
+            fit: im.fit
+            x: im.x
+            y: im.y
+            matte: im.matte.clone()
+        })
+    }
+    Beautify { enabled: b.enabled, padding: b.padding, radius: b.radius, shadow: b.shadow, background: bg }
+}
+
+@derive(Show)
+pub struct Effects {
+    pub invert: bool = false
+    pub adjust: Adjust = Adjust {}
+    pub beautify: Beautify = Beautify {}
+}
+
+pub fn Effects.clone_val(e: Effects) -> Effects {
+    Effects { invert: e.invert, adjust: e.adjust, beautify: e.beautify.clone_val() }
+}
+
+@derive(Show)
+pub struct Doc {
+    pub version: u64 = 1
+    pub unit: f64 = 1.0
+    pub annotations: Vec<Annotation> = []
+    pub effects: Effects = Effects {}
+    pub crop: Option<anyshot.core.Rect> = .None
+}
+
+pub fn empty_doc(unit: f64) -> Doc {
+    Doc { unit: if unit > 0.0 { unit } else { 1.0 } }
+}
+
+pub fn is_blank_doc(doc: Doc) -> bool {
+    doc.annotations.is_empty()
+        && doc.crop.is_none()
+        && !doc.effects.invert
+        && is_adjust_neutral(doc.effects.adjust)
+        && !doc.effects.beautify.enabled
+}
+
+/// Computes the output framed dimensions when Beautify is enabled.
+pub fn beautified_size(width: u64, height: u64, b: Beautify, unit: f64) -> (u64, u64, u64) {
+    let pad = (b.padding * unit).round().max(0.0).to_u64()
+    (width + pad * 2, height + pad * 2, pad)
+}

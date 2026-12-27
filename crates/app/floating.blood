@@ -1,0 +1,385 @@
+/// Corner-anchored Floating Preview panel (`zwlr_layer_shell_v1` anchored to `thumbnail_corner`)
+/// matching Electron Anyshot's post-capture preview card with hover-paused auto-dismiss.
+namespace anyshot
+
+@derive(Copy, Eq, Show)
+pub enum CardAct {
+    Edit
+    Copy
+    Save
+    Pin
+    Ocr
+    Upload
+    Dismiss
+}
+
+@derive(Copy, Eq, Show)
+pub enum FloatingMsg {
+    Noop
+    /// An action on the card with this index.
+    On(u64, CardAct)
+}
+
+pub enum FloatingOutcome {
+    /// Nothing left to do for the caller.
+    Dismissed
+    Edit
+    IncomingCli(str)
+}
+
+/// A capture whose preview is on screen.
+pub struct PreviewCard {
+    pub id: u64
+    pub active: Option<anyshot.engine.RgbaFrame> = .None
+    pub doc: anyshot.engine.Doc
+    pub rendered: anyshot.engine.RgbaFrame
+    pub capture_rect: Option<anyshot.core.Rect> = .None
+    pub status: str = ""
+    /// Its upload or save dialog has not reported back yet.
+    pub waiting: bool = false
+    pub remaining_ns: u64 = 0
+}
+
+struct CardFace {
+    id: u64 = 0
+    thumb: ui.ImageId = ui.ImageId.none()
+    img_w: f64 = 320.0
+    img_h: f64 = 180.0
+    status: str = ""
+}
+
+pub struct FloatingState {
+    pub cards: Vec<CardFace> = []
+    pub can_upload: bool = false
+    pub newest_last: bool = true
+    pub look: Look
+    pub asked: Option<(u64, CardAct)> = .None
+}
+
+const MAX_CARDS: u64 = 4
+const CARD_GAP: f32 = 10.0
+const CARD_W: f32 = 248.0
+const CARD_H: f32 = 156.0
+
+/// White pill action in the middle of the card.
+priv fn pill_btn(mut v: ui.View<FloatingMsg>, key: str, label: str, lk: Look, msg: FloatingMsg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_TEXT_SEMIBOLD), corners: .Capsule, text_align: .Some(.Center), pad: ui.Insets.xy(13.0, 5.0)
+        bg: .Some(ui.Color.srgb(255, 255, 255, 0.95)), color: .Some(ui.Color.srgb(24, 24, 27, 1.0))
+        hover_bg: .Some(lk.accent), hover_color: .Some(lk.on_accent), pressed_bg: .Some(lk.accent_press)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 27.0 }, st, msg)
+}
+
+/// The capture previews, newest nearest to the corner of the screen.
+pub fn draw_floating_cards(s: FloatingState, mut v: ui.View<FloatingMsg>) {
+    v.col("flt_outer", ui.Box { w: .Fill, h: .Fill, gap: CARD_GAP }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .On(0, .Dismiss))
+        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .On(0, .Edit))
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .On(0, .Copy))
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .On(0, .Save))
+        if s.can_upload { v.key(ui.KeyIn.Char { ch: 'u' }, ui.Mods {}, .On(0, .Upload)) }
+        for i in 0..s.cards.len() {
+            let ix = if s.newest_last { s.cards.len() - 1 - i } else { i }
+            draw_floating_card(s, mut v, ix)
+        }
+    }
+}
+
+/// Screenshot card. Its actions appear while the pointer is over it.
+priv fn draw_floating_card(s: FloatingState, mut v: ui.View<FloatingMsg>, ix: u64) {
+    let lk = s.look
+    let f = s.cards[ix]
+    let map = CanvasMapper.fit_centered(f.img_w, f.img_h, CARD_W.to_f64(), CARD_H.to_f64())
+    let hot = v.hover_within(v.scope_id().child("card_$ix"))
+    let card = v.style(ui.Style { bg: .Some(lk.well), radius: 12.0, clip_children: true })
+    v.stack("card_$ix", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, style: card }) { mut v =>
+        if !f.thumb.is_none() {
+            placed(mut v, "flt_img", map.origin_x.to_f32(), map.origin_y.to_f32()) { mut v =>
+                v.image("flt_thumb", ui.Size { w: map.draw_w.to_f32(), h: map.draw_h.to_f32() }, f.thumb)
+            }
+        }
+        let veil = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.05))
+            bg: .Some(ui.Color.srgb(0, 0, 0, if hot { 0.45 } else { 0.0 }))
+        })
+        v.button_box("flt_veil", "Capture preview", .Fill, .Fill, veil, .Noop)
+        if hot {
+            placed(mut v, "f_tl", 8.0, 8.0) { mut v => image_btn(mut v, "f_close", "Dismiss (Esc)", .Close, lk, .On(ix, .Dismiss)) }
+            placed(mut v, "f_tr", CARD_W - 34.0, 8.0) { mut v => image_btn(mut v, "f_pin", "Pin to the screen", .Pin, lk, .On(ix, .Pin)) }
+            placed(mut v, "f_br", CARD_W - 34.0, CARD_H - 34.0) { mut v => image_btn(mut v, "f_ocr", "Copy text from the image", .Ocr, lk, .On(ix, .Ocr)) }
+            if s.can_upload {
+                placed(mut v, "f_bl", 8.0, CARD_H - 34.0) { mut v => image_btn(mut v, "f_up", "Upload (U)", .Upload, lk, .On(ix, .Upload)) }
+            }
+            v.col("f_mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.row("flt_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                    pill_btn(mut v, "f_edit", "Edit", lk, .On(ix, .Edit))
+                    pill_btn(mut v, "f_copy", "Copy", lk, .On(ix, .Copy))
+                    pill_btn(mut v, "f_save", "Save", lk, .On(ix, .Save))
+                }
+            }
+        } else {
+            v.col("f_size", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.decorative()
+                let ss = v.style(ui.Style {
+                    font: ui.Font.sized(11.0, FACE_TEXT_MEDIUM), color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                    bg: .Some(ui.Color.srgb(0, 0, 0, 0.7)), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0)
+                })
+                v.row("b", ui.Box { w: .Hug, h: .Hug, style: ss }) { mut v =>
+                    let ts = text_style(mut v, 11.0, FACE_TEXT_MEDIUM, ui.Color.srgb(255, 255, 255, 1.0))
+                    v.text("t", "${f.img_w.to_u64()} × ${f.img_h.to_u64()}", ts)
+                }
+            }
+        }
+        if !f.status.is_empty() {
+            v.col("f_status", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 40.0, top: 10.0, right: 40.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                let ps = v.style(ui.Style { font: ui.Font.sized(11.5, FACE_TEXT_SEMIBOLD), corners: .Capsule, bg: .Some(lk.accent), color: .Some(lk.on_accent), pad: ui.Insets.xy(10.0, 3.0) })
+                v.row("b", ui.Box { w: .Hug, h: .Hug, style: ps }) { mut v =>
+                    let ts = text_style(mut v, 11.5, FACE_TEXT_SEMIBOLD, lk.on_accent)
+                    // The saved path is too long for the card; the notification carries it.
+                    v.text("t", if f.status.starts_with("Saved") { "Saved" } else { f.status }, ts)
+                }
+            }
+        }
+    }
+}
+
+priv fn corner_wayland_options(corner: str) -> ui.WaylandOptions {
+    let m: i32 = 20
+    if corner == "bottom-left" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), bottom: .Some(m), left: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    if corner == "top-right" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), top: .Some(m), right: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    if corner == "top-left" {
+        return ui.WaylandOptions {
+            layer: .Some(.Top), top: .Some(m), left: .Some(m)
+            exclusive_zone: 0, keyboard: .OnDemand, output: .None
+        }
+    }
+    // Default: bottom-right
+    ui.WaylandOptions {
+        layer: .Some(.Top), bottom: .Some(m), right: .Some(m)
+        exclusive_zone: 0, keyboard: .OnDemand, output: .None
+    }
+}
+
+/// Adds the current capture to the previews.
+priv fn add_preview(mut s: AppState) {
+    let .Some(rf) = s.rendered_frame else { return }
+    let active: Option<anyshot.engine.RgbaFrame> = match s.active_frame {
+        .Some(f) => .Some(f.clone_frame())
+        .None => .None
+    }
+    if s.settings.capture.thumbnail_stacking == "replace" { s.previews = [] }
+    s.next_card += 1
+    let card = PreviewCard {
+        id: s.next_card
+        active
+        doc: anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(s.store.doc))
+        rendered: rf.clone_frame()
+        capture_rect: s.capture_rect
+        status: s.status_message.clone()
+        remaining_ns: s.settings.capture.thumbnail_dismiss_seconds * 1_000_000_000
+    }
+    let _ = try s.previews.insert(0, move card)
+    while s.previews.len() > MAX_CARDS { drop_preview(mut s, MAX_CARDS) }
+}
+
+priv fn drop_preview(mut s: AppState, ix: u64) { let _: Option<PreviewCard> = try s.previews.remove(ix) }
+
+/// Makes the capture of card `ix` the current one again.
+priv fn select_preview(mut s: AppState, ix: u64) {
+    let c = s.previews[ix]
+    s.active_frame = match c.active {
+        .Some(f) => .Some(f.clone_frame())
+        .None => .None
+    }
+    s.store = anyshot.engine.DocStore.new(anyshot.engine.decode_doc_json(anyshot.engine.encode_doc_json(c.doc)))
+    s.rendered_frame = .Some(c.rendered.clone_frame())
+    s.capture_rect = c.capture_rect
+    s.mark_images_dirty()
+}
+
+/// The window that holds the preview cards.
+pub struct PreviewPanel {
+    sh: ui.Window
+    scene: ui.Scene<FloatingMsg>
+    st: FloatingState
+    last_tick_ns: u64
+}
+
+pub enum PreviewStep {
+    Waiting
+    /// Other cards than before. The window can't change its size, so it has to open again.
+    Stale
+    Done(FloatingOutcome)
+}
+
+/// Shows the previews until the last one is gone or something else has to happen. Cards that are
+/// still there afterwards stay in `app.previews`.
+pub fn run_floating_preview(
+    mut app: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+) -> FloatingOutcome
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    loop {
+        let .Some(panel) = open_preview_panel(app) else { app.previews = []; return .Dismissed }
+        defer panel.sh.close()
+        loop {
+            // Another trigger, from a shortcut, the tray or a second process, goes first.
+            if anyshot.platform.ipc_poll_message(app.ipc_fd) is .Some(raw) { return .IncomingCli(raw) }
+            if anyshot.platform.tray_poll_actions() is .Some(raw) { return .IncomingCli(raw) }
+            match step_preview_panel(mut app, mut hist, mut panel, 50u64) {
+                .Waiting => {}
+                .Stale => break
+                .Done(out) => return out
+            }
+        }
+        if app.previews.is_empty() { return .Dismissed }
+    }
+}
+
+/// Opens the window for the cards in `app.previews`, or nothing when there are none.
+pub fn open_preview_panel(app: AppState) -> Option<PreviewPanel>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    let count = app.previews.len()
+    if count == 0 { return .None }
+    let w_pt = CARD_W
+    let h_pt = count.to_f32() * (CARD_H + CARD_GAP) - CARD_GAP
+    let corner = app.settings.capture.thumbnail_corner.clone()
+
+    let sh = ui.Window.open_layer(
+        w_pt,
+        h_pt,
+        "Anyshot Preview",
+        app.current_theme(),
+        ui.SurfaceMode.FloatingPanel { focus: .NonActivating, ignores_mouse: false },
+        corner_wayland_options(corner),
+    )
+    if !sh.is_open() { sh.close(); return .None }
+    if anyshot.platform.places_panels() {
+        anyshot.platform.bare_panel("Anyshot Preview")
+        let _ = sh.set_window_level(.Floating)
+        let mon = anyshot.platform.focused_monitor()
+        let corner_at = mon.origin()
+        let ox = corner_at.x.to_f32()
+        let oy = corner_at.y.to_f32()
+        // Clear of the top bar most Linux desktops have.
+        let top = if std.os.target() is .Windows { 20.0 } else { 48.0 }
+        let lw = mon.logical_width().to_f32()
+        let lh = mon.logical_height().to_f32()
+        let fx = if corner == "bottom-left" || corner == "top-left" { ox + 20.0 } else { ox + (lw - w_pt - 20.0).max(20.0) }
+        let fy = if corner == "top-left" || corner == "top-right" { oy + top } else { oy + (lh - h_pt - 64.0).max(20.0) }
+        let _ = sh.set_panel_origin(fx, fy)
+    }
+    bind_fonts(mut sh)
+
+    let st = FloatingState { can_upload: can_upload(app.settings), newest_last: !corner.starts_with("top"), look: app.look() }
+    for i in 0..count {
+        let c = app.previews[i]
+        st.cards.push(CardFace {
+            id: c.id
+            thumb: put_image(mut sh, ui.ImageId.none(), c.rendered)
+            img_w: c.rendered.width.to_f64()
+            img_h: c.rendered.height.to_f64()
+            status: c.status.clone()
+        })
+    }
+
+    let scene = ui.Scene.open<FloatingMsg>(512, w_pt, h_pt)
+    .Some(PreviewPanel { sh, scene, st, last_tick_ns: std.sys.Clock.now() })
+}
+
+/// One turn of the preview window. `Window.run_with` only returns when there is something to draw
+/// or handle, so with an idle pointer it would never look at the countdown.
+pub fn step_preview_panel(
+    mut app: AppState,
+    mut hist: anyshot.storage.HistoryStore,
+    mut p: PreviewPanel,
+    wait_ms: u64,
+) -> PreviewStep
+    needs { anyshot.engine.TextOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, anyshot.platform.NativeOs, ui.WindowHost, ui.WaylandHost }
+{
+    // First, or a click would go to another card than the one it was on.
+    if app.previews.len() != p.st.cards.len() { return .Stale }
+    for i in 0..p.st.cards.len() {
+        if p.st.cards[i].id != app.previews[i].id { return .Stale }
+    }
+    if p.st.asked is .Some((ix, act)) {
+        p.st.asked = .None
+        match act {
+            .Dismiss => { drop_preview(mut app, ix); return .Stale }
+            .Edit => {
+                if !keep_open_edit(mut app, mut hist) { return .Done(.Dismissed) }
+                select_preview(mut app, ix)
+                drop_preview(mut app, ix)
+                return .Done(.Edit)
+            }
+            .Copy | .Save | .Upload | .Pin | .Ocr => {
+                // An open editor keeps its own picture.
+                let kept = app.park_picture()
+                select_preview(mut app, ix)
+                match act {
+                    .Copy => { let _ = copy_rendered_now(mut app) }
+                    .Save => app.previews[ix].waiting = save_rendered_to_disk(mut app, mut hist) is .None
+                    .Upload => { app.previews[ix].waiting = true; upload_rendered(mut app) }
+                    .Pin => pin_current(mut app)
+                    _ => run_ocr_on_rendered(mut app)
+                }
+                app.unpark_picture(move kept)
+                if act is .Pin | .Ocr {
+                    drop_preview(mut app, ix)
+                    return .Done(.Dismissed)
+                }
+                app.previews[ix].status = if act == .Upload { "Uploading..." } else { app.status_message.clone() }
+                if act == .Upload { return .Done(.Dismissed) }
+            }
+        }
+    }
+    for i in 0..p.st.cards.len() {
+        if p.st.cards[i].status != app.previews[i].status {
+            p.st.cards[i].status = app.previews[i].status.clone()
+            p.scene.invalidate()
+        }
+    }
+
+    // The countdown pauses while the pointer is over the previews.
+    let now_ns = std.sys.Clock.now()
+    let dt_ns = if now_ns > p.last_tick_ns { now_ns - p.last_tick_ns } else { 0u64 }
+    p.last_tick_ns = now_ns
+    // Windows never reports the pointer leaving, which would leave the card hovered for good.
+    let is_hovered = anyshot.platform.pointer_over_app() ?? (p.scene.hovered() != ui.NO_KEY)
+    if app.settings.capture.thumbnail_dismiss_seconds > 0 && !is_hovered {
+        let gone: Option<u64> = .None
+        for i in 0..app.previews.len() {
+            let left = app.previews[i].remaining_ns
+            if dt_ns >= left { gone = .Some(i) }
+            app.previews[i].remaining_ns = left - std.num.min(dt_ns, left)
+        }
+        if gone is .Some(i) { drop_preview(mut app, i); return .Stale }
+    }
+
+    let kind = p.scene.step_host_with(p.st, mut p.sh, { st, mut v => draw_floating_cards(st, mut v) })
+    let _ = p.sh.present(mut p.scene, kind, p.scene.wants_frame())
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let alive = {
+        let ev: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+        p.sh.poll_inputs_with(wait_ms, mut ev, mut p.scene, mut p.st, ui.OutlineText {}, { st, mut v => draw_floating_cards(st, mut v) }, { mut st, move msg, move sink =>
+            if msg is .On(ix, act) { st.asked = .Some((ix, act)) }
+            sink
+        })
+    }
+    if !alive { app.previews = []; return .Done(.Dismissed) }
+    .Waiting
+}

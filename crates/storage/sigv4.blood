@@ -1,0 +1,249 @@
+/// Pure-Blood SHA-256, HMAC-SHA256, and AWS Signature Version 4 for S3-compatible uploads.
+namespace anyshot.storage
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+@overflow(wrap)
+pub fn sha256_bytes(msg: [u8]) -> Vec<u8> {
+    let h0: u32 = 0x6a09e667
+    let h1: u32 = 0xbb67ae85
+    let h2: u32 = 0x3c6ef372
+    let h3: u32 = 0xa54ff53a
+    let h4: u32 = 0x510e527f
+    let h5: u32 = 0x9b05688c
+    let h6: u32 = 0x1f83d9ab
+    let h7: u32 = 0x5be0cd19
+
+    let bit_len: u64 = msg.len() * 8
+    let pad_buf = std.bytes.Bytes.with_capacity(msg.len() + 72)
+    pad_buf.push_bytes(msg)
+    pad_buf.push_byte(0x80)
+    while (pad_buf.len() % 64) != 56 {
+        pad_buf.push_byte(0)
+    }
+    pad_buf.push_u64_be(bit_len)
+    let data = std.bytes.Bytes.into_vec(move pad_buf)
+
+    let w = Vec.filled<u32>(64, 0)
+    let off: u64 = 0
+    while off < data.len() {
+        for i in 0..16u64 {
+            let p = off + i * 4
+            w[i] = (data[p].to_u32() << 24)
+                | (data[p + 1].to_u32() << 16)
+                | (data[p + 2].to_u32() << 8)
+                | data[p + 3].to_u32()
+        }
+        for i in 16..64u64 {
+            let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0..64u64 {
+            let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xffff_ffffu32) & g)
+            let temp1 = h + s1 + ch + SHA256_K[i] + w[i]
+            let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += h
+        off += 64
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    out.push_u32_be(h5)
+    out.push_u32_be(h6)
+    out.push_u32_be(h7)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let v = bytes[i].to_u64()
+        b.push_byte(digits.byte(v >> 4))
+        b.push_byte(digits.byte(v & 15))
+    }
+    b.to_str() ?? ""
+}
+
+pub fn sha256_hex(msg: [u8]) -> str {
+    let d = sha256_bytes(msg)
+    hex_encode(d.view_of())
+}
+
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> {
+    let k_block = Vec.filled<u8>(64, 0)
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key)
+        for i in 0..32u64 { k_block[i] = hashed[i] }
+    } else {
+        for i in 0..key.len() { k_block[i] = key[i] }
+    }
+    let inner = std.bytes.Bytes.with_capacity(64 + msg.len())
+    for i in 0..64u64 { inner.push_byte(k_block[i] ^ 0x36) }
+    inner.push_bytes(msg)
+    let inner_vec = std.bytes.Bytes.into_vec(move inner)
+    let inner_hash = sha256_bytes(inner_vec.view_of())
+
+    let outer = std.bytes.Bytes.with_capacity(96)
+    for i in 0..64u64 { outer.push_byte(k_block[i] ^ 0x5c) }
+    outer.push_bytes(inner_hash.view_of())
+    let outer_vec = std.bytes.Bytes.into_vec(move outer)
+    sha256_bytes(outer_vec.view_of())
+}
+
+/// RFC 3986 percent-encoding for AWS SigV4 (`keep_slash` preserves `/` in object paths).
+pub fn aws_encode(value: str, keep_slash: bool) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16)
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let unreserved = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+            || (keep_slash && c == '/')
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct SigV4Input {
+    pub method: str
+    pub host: str
+    pub path: str
+    pub query: str = ""
+    pub content_type: str
+    pub payload_hash: str
+    pub public_read: bool = false
+    pub r#region: str
+    pub service: str = "s3"
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub amz_date: str
+}
+
+@derive(Eq, Show)
+pub struct SigV4Headers {
+    pub amz_date: str
+    pub authorization: str
+    pub signed_headers: str
+}
+
+/// Produces AWS Signature Version 4 Authorization header for S3-compatible PUT requests.
+pub fn sign_v4(input: SigV4Input) -> SigV4Headers {
+    let day_v: view str = input.amz_date[0..8]
+    let day = day_v.to_owned()
+    let encoded_path = if input.path.is_empty() { "/" } else { aws_encode(input.path, true) }
+    let canon_hdrs = std.bytes.Bytes.with_capacity(256)
+    canon_hdrs.push_str("content-type:")
+    canon_hdrs.push_str(input.content_type)
+    canon_hdrs.push_str("\nhost:")
+    canon_hdrs.push_str(input.host)
+    canon_hdrs.push_str("\n")
+    if input.public_read {
+        canon_hdrs.push_str("x-amz-acl:public-read\n")
+    }
+    canon_hdrs.push_str("x-amz-content-sha256:")
+    canon_hdrs.push_str(input.payload_hash)
+    canon_hdrs.push_str("\nx-amz-date:")
+    canon_hdrs.push_str(input.amz_date)
+    canon_hdrs.push_str("\n")
+    let signed_headers = if input.public_read {
+        "content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date"
+    } else {
+        "content-type;host;x-amz-content-sha256;x-amz-date"
+    }
+    let ch_str = canon_hdrs.to_str() ?? ""
+    let canonical = "${input.method}\n$encoded_path\n${input.query}\n$ch_str\n$signed_headers\n${input.payload_hash}"
+    let canon_hash = sha256_hex(std.bytes.of_str(canonical).view_of())
+    let scope = "$day/${input.r#region}/${input.service}/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n${input.amz_date}\n$scope\n$canon_hash"
+
+    let k_secret = std.bytes.of_str("AWS4${input.secret_access_key}")
+    let k_date = hmac_sha256(k_secret.view_of(), std.bytes.of_str(day).view_of())
+    let k_region = hmac_sha256(k_date.view_of(), std.bytes.of_str(input.r#region).view_of())
+    let k_service = hmac_sha256(k_region.view_of(), std.bytes.of_str(input.service).view_of())
+    let k_signing = hmac_sha256(k_service.view_of(), std.bytes.of_str("aws4_request").view_of())
+    let sig_bytes = hmac_sha256(k_signing.view_of(), std.bytes.of_str(to_sign).view_of())
+    let sig_hex = hex_encode(sig_bytes.view_of())
+
+    let auth = "AWS4-HMAC-SHA256 Credential=${input.access_key_id}/$scope, SignedHeaders=$signed_headers, Signature=$sig_hex"
+    SigV4Headers { amz_date: input.amz_date.clone(), authorization: auth, signed_headers }
+}
+
+/// Extracts a dotted path (`data.url` or `items.0.link`) from a JSON payload.
+pub fn pick_json_path(json_text: str, dotted_path: str) -> Option<str> {
+    let val = std.json.Value.parse(json_text) catch { _ => return .None }
+    let parts = dotted_path.split(".")
+    let cur = val
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        match cur.get_view(seg) {
+            .Some(next_v) => { cur = next_v.to_owned() }
+            .None => {
+                let idx = std.num.parse_u64(seg) catch { _ => return .None }
+                match cur.at_view(idx) {
+                    .Some(elem_v) => { cur = elem_v.to_owned() }
+                    .None => return .None
+                }
+            }
+        }
+    }
+    match cur {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}

@@ -1,0 +1,343 @@
+/// JSON serialization and validated deserialization for annotation documents.
+namespace anyshot.engine
+
+@derive(std.Json)
+priv struct JsonPoint {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct JsonRect {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct JsonStroke {
+    color: str = "#ff3b30"
+    width: f64 = 4.0
+    style: str = "solid"
+}
+
+@derive(std.Json)
+priv struct JsonTextStyle {
+    font: str = "sans"
+    bold: bool = true
+    italic: bool = false
+    underline: bool = false
+    outline: bool = true
+}
+
+@derive(std.Json)
+priv struct JsonAnnotation {
+    id: str = ""
+    kind: str = ""
+    points: Vec<JsonPoint> = []
+    a: Option<JsonPoint> = .None
+    b: Option<JsonPoint> = .None
+    rect: Option<JsonRect> = .None
+    at: Option<JsonPoint> = .None
+    stroke: Option<JsonStroke> = .None
+    fill: str = "stroke"
+    radius: f64 = 0.0
+    text: str = ""
+    size: f64 = 28.0
+    color: str = "#ff3b30"
+    background: bool = false
+    style: Option<JsonTextStyle> = .None
+    value: u64 = 1
+    mode: str = "pixelate"
+    dim: f64 = 0.55
+    zoom: f64 = 2.0
+    emoji: str = ""
+}
+
+@derive(std.Json)
+priv struct JsonAdjust {
+    brightness: f64 = 0.0
+    contrast: f64 = 1.0
+    saturation: f64 = 1.0
+    sharpness: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct JsonBeautify {
+    enabled: bool = false
+    padding: f64 = 48.0
+    radius: f64 = 12.0
+    shadow: f64 = 40.0
+    background: Option<std.json.Value> = .None
+    /// What test builds of 0.6.0 wrote instead of `background`.
+    preset: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct JsonEffects {
+    invert: bool = false
+    adjust: JsonAdjust = JsonAdjust {}
+    beautify: JsonBeautify = JsonBeautify {}
+}
+
+@derive(std.Json)
+priv struct JsonDoc {
+    version: u64 = 1
+    unit: f64 = 1.0
+    annotations: Vec<JsonAnnotation> = []
+    effects: JsonEffects = JsonEffects {}
+    crop: Option<JsonRect> = .None
+}
+
+priv fn to_jp(p: anyshot.core.Point) -> JsonPoint { JsonPoint { x: p.x, y: p.y } }
+priv fn from_jp(p: JsonPoint) -> anyshot.core.Point { anyshot.core.Point.new(p.x, p.y) }
+priv fn to_jr(r: anyshot.core.Rect) -> JsonRect { JsonRect { x: r.x, y: r.y, width: r.width, height: r.height } }
+priv fn from_jr(r: JsonRect) -> anyshot.core.Rect { anyshot.core.Rect.new(r.x, r.y, r.width, r.height) }
+
+priv fn to_js(s: Stroke) -> JsonStroke {
+    JsonStroke { color: s.color.clone(), width: s.width, style: s.style.as_str() }
+}
+
+priv fn from_js(s: JsonStroke) -> Option<Stroke> {
+    if !anyshot.core.is_valid_hex_color(s.color) || !(s.width > 0.0) { return .None }
+    let style = anyshot.core.LineStyle.parse(s.style) ?? .Solid
+    .Some(Stroke { color: s.color.clone(), width: s.width, style })
+}
+
+priv fn encode_ann(a: Annotation) -> JsonAnnotation {
+    match a {
+        .Path(x) => {
+            let pts: Vec<JsonPoint> = []
+            for i in 0..x.points.len() { pts.push(to_jp(x.points[i])) }
+            JsonAnnotation {
+                id: x.id.clone()
+                kind: if x.is_marker { "marker" } else { "pencil" }
+                points: pts
+                stroke: .Some(to_js(x.stroke))
+            }
+        }
+        .Segment(x) => {
+            let k = match x.kind {
+                .Line => "line"
+                .Arrow => "arrow"
+                .Measure => "measure"
+            }
+            JsonAnnotation {
+                id: x.id.clone()
+                kind: k
+                a: .Some(to_jp(x.a))
+                b: .Some(to_jp(x.b))
+                stroke: .Some(to_js(x.stroke))
+            }
+        }
+        .Box(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: if x.is_ellipse { "ellipse" } else { "rect" }
+            rect: .Some(to_jr(x.rect))
+            stroke: .Some(to_js(x.stroke))
+            fill: x.fill.as_str()
+            radius: x.radius
+        }
+        .Text(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "text"
+            at: .Some(to_jp(x.at))
+            text: x.text.clone()
+            size: x.size
+            color: x.color.clone()
+            background: x.background
+            style: .Some(JsonTextStyle {
+                font: x.style.font.as_str()
+                bold: x.style.bold
+                italic: x.style.italic
+                underline: x.style.underline
+                outline: x.style.outline
+            })
+        }
+        .Number(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "number"
+            at: .Some(to_jp(x.at))
+            value: x.value
+            size: x.size
+            color: x.color.clone()
+        }
+        .Censor(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "censor"
+            rect: .Some(to_jr(x.rect))
+            mode: x.mode.as_str()
+        }
+        .Spotlight(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "spotlight"
+            rect: .Some(to_jr(x.rect))
+            dim: x.dim
+        }
+        .Magnify(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "magnify"
+            at: .Some(to_jp(x.at))
+            radius: x.radius
+            zoom: x.zoom
+            color: x.color.clone()
+        }
+        .Stamp(x) => JsonAnnotation {
+            id: x.id.clone()
+            kind: "stamp"
+            at: .Some(to_jp(x.at))
+            emoji: x.label.clone()
+            size: x.size
+        }
+    }
+}
+
+priv fn decode_ann(j: JsonAnnotation) -> Option<Annotation> {
+    if j.id.is_empty() { return .None }
+    if j.kind == "pencil" || j.kind == "marker" {
+        let .Some(st_raw) = j.stroke else { return .None }
+        let .Some(st) = from_js(st_raw) else { return .None }
+        if j.points.is_empty() { return .None }
+        let pts: Vec<anyshot.core.Point> = []
+        for i in 0..j.points.len() { pts.push(from_jp(j.points[i])) }
+        return .Some(.Path(PathAnnotation { id: j.id.clone(), is_marker: j.kind == "marker", points: pts, stroke: st }))
+    }
+    if j.kind == "line" || j.kind == "arrow" || j.kind == "measure" {
+        let .Some(pa) = j.a else { return .None }
+        let .Some(pb) = j.b else { return .None }
+        let .Some(st_raw) = j.stroke else { return .None }
+        let .Some(st) = from_js(st_raw) else { return .None }
+        let sk = if j.kind == "arrow" { SegmentKind.Arrow } else if j.kind == "measure" { SegmentKind.Measure } else { SegmentKind.Line }
+        return .Some(.Segment(SegmentAnnotation { id: j.id.clone(), kind: sk, a: from_jp(pa), b: from_jp(pb), stroke: st }))
+    }
+    if j.kind == "rect" || j.kind == "ellipse" {
+        let .Some(rr) = j.rect else { return .None }
+        let .Some(st_raw) = j.stroke else { return .None }
+        let .Some(st) = from_js(st_raw) else { return .None }
+        let fill = anyshot.core.FillMode.parse(j.fill) ?? .Stroke
+        let norm = anyshot.core.rect_from_points(anyshot.core.Point.new(rr.x, rr.y), anyshot.core.Point.new(rr.x + rr.width, rr.y + rr.height))
+        let rad = if j.radius < 0.0 { 0.0 } else { j.radius }
+        return .Some(.Box(BoxAnnotation { id: j.id.clone(), is_ellipse: j.kind == "ellipse", rect: norm, stroke: st, fill, radius: rad }))
+    }
+    if j.kind == "text" {
+        let .Some(at) = j.at else { return .None }
+        if !anyshot.core.is_valid_hex_color(j.color) || !(j.size > 0.0) { return .None }
+        let ts = match j.style {
+            .Some(s) => TextStyle {
+                font: anyshot.core.TextFont.parse(s.font) ?? .Sans
+                bold: s.bold
+                italic: s.italic
+                underline: s.underline
+                outline: s.outline
+            }
+            .None => default_text_style()
+        }
+        return .Some(.Text(TextAnnotation { id: j.id.clone(), at: from_jp(at), text: j.text.clone(), size: j.size, color: j.color.clone(), background: j.background, style: ts }))
+    }
+    if j.kind == "number" {
+        let .Some(at) = j.at else { return .None }
+        if !anyshot.core.is_valid_hex_color(j.color) || !(j.size > 0.0) { return .None }
+        return .Some(.Number(NumberAnnotation { id: j.id.clone(), at: from_jp(at), value: j.value, size: j.size, color: j.color.clone() }))
+    }
+    if j.kind == "censor" {
+        let .Some(rr) = j.rect else { return .None }
+        let norm = anyshot.core.rect_from_points(anyshot.core.Point.new(rr.x, rr.y), anyshot.core.Point.new(rr.x + rr.width, rr.y + rr.height))
+        let mode = anyshot.core.CensorMode.parse(j.mode) ?? .Pixelate
+        return .Some(.Censor(CensorAnnotation { id: j.id.clone(), rect: norm, mode }))
+    }
+    if j.kind == "spotlight" {
+        let .Some(rr) = j.rect else { return .None }
+        let norm = anyshot.core.rect_from_points(anyshot.core.Point.new(rr.x, rr.y), anyshot.core.Point.new(rr.x + rr.width, rr.y + rr.height))
+        let dim = j.dim.clamp(0.0, 1.0)
+        return .Some(.Spotlight(SpotlightAnnotation { id: j.id.clone(), rect: norm, dim }))
+    }
+    if j.kind == "magnify" {
+        let .Some(at) = j.at else { return .None }
+        if !anyshot.core.is_valid_hex_color(j.color) || !(j.radius > 0.0) || !(j.zoom > 0.0) { return .None }
+        return .Some(.Magnify(MagnifyAnnotation { id: j.id.clone(), at: from_jp(at), radius: j.radius, zoom: j.zoom, color: j.color.clone() }))
+    }
+    if j.kind == "stamp" {
+        let .Some(at) = j.at else { return .None }
+        if !(j.size > 0.0) { return .None }
+        return .Some(.Stamp(StampAnnotation { id: j.id.clone(), at: from_jp(at), label: j.emoji.clone(), size: j.size }))
+    }
+    .None
+}
+
+/// Encodes `Doc` to compact JSON for storage inside `.anyshot` project files.
+pub fn encode_doc_json(doc: Doc) -> str {
+    let anns: Vec<JsonAnnotation> = []
+    for i in 0..doc.annotations.len() {
+        anns.push(encode_ann(doc.annotations[i]))
+    }
+    let background = (try std.json.decode<std.json.Value>(anyshot.core.encode_background_json(doc.effects.beautify.background))).ok()
+    let crop: Option<JsonRect> = match doc.crop {
+        .Some(r) => .Some(to_jr(r))
+        .None => .None
+    }
+    let jd = JsonDoc {
+        version: 1
+        unit: doc.unit
+        annotations: anns
+        effects: JsonEffects {
+            invert: doc.effects.invert
+            adjust: JsonAdjust {
+                brightness: doc.effects.adjust.brightness
+                contrast: doc.effects.adjust.contrast
+                saturation: doc.effects.adjust.saturation
+                sharpness: doc.effects.adjust.sharpness
+            }
+            beautify: JsonBeautify {
+                enabled: doc.effects.beautify.enabled
+                padding: doc.effects.beautify.padding
+                radius: doc.effects.beautify.radius
+                shadow: doc.effects.beautify.shadow
+                background
+            }
+        }
+        crop
+    }
+    std.json.encode<JsonDoc>(jd)
+}
+
+/// Decodes `Doc` from JSON, validating all fields and dropping malformed annotations.
+pub fn decode_doc_json(raw: str) -> Doc {
+    let jd = std.json.decode<JsonDoc>(raw) catch { _ => return empty_doc(1.0) }
+    let anns: Vec<Annotation> = []
+    for i in 0..jd.annotations.len() {
+        if decode_ann(jd.annotations[i]) is .Some(a) {
+            anns.push(move a)
+        }
+    }
+    let crop: Option<anyshot.core.Rect> = match jd.crop {
+        .Some(r) => .Some(from_jr(r))
+        .None => .None
+    }
+    let background: anyshot.core.Background = match jd.effects.beautify.background {
+        .Some(v) => anyshot.core.parse_background_json(std.json.encode<std.json.Value>(v))
+        .None => .Preset((jd.effects.beautify.preset ?? 0) % 100)
+    }
+    Doc {
+        version: 1
+        unit: if jd.unit > 0.0 { jd.unit } else { 1.0 }
+        annotations: anns
+        effects: Effects {
+            invert: jd.effects.invert
+            adjust: Adjust {
+                brightness: jd.effects.adjust.brightness.clamp(-0.5, 0.5)
+                contrast: jd.effects.adjust.contrast.clamp(0.5, 2.0)
+                saturation: jd.effects.adjust.saturation.clamp(0.0, 2.0)
+                sharpness: jd.effects.adjust.sharpness.clamp(0.0, 2.0)
+            }
+            beautify: Beautify {
+                enabled: jd.effects.beautify.enabled
+                padding: jd.effects.beautify.padding.clamp(0.0, 200.0)
+                radius: jd.effects.beautify.radius.clamp(0.0, 60.0)
+                shadow: jd.effects.beautify.shadow.clamp(0.0, 100.0)
+                background
+            }
+        }
+        crop
+    }
+}

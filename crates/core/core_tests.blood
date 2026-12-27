@@ -1,0 +1,168 @@
+/// Unit tests for anyshot.core.
+namespace anyshot.core
+
+test "geometry rect_from_points and clamp" {
+    let r = rect_from_points(Point.new(100.0, 80.0), Point.new(20.0, 10.0))
+    assert r.x == 20.0
+    assert r.y == 10.0
+    assert r.width == 80.0
+    assert r.height == 70.0
+
+    let c = clamp_rect(Rect.new(-10.0, 5.0, 50.0, 100.0), Size.new(30.0, 60.0))
+    assert c.x == 0.0
+    assert c.y == 5.0
+    assert c.width == 30.0
+    assert c.height == 55.0
+}
+
+test "geometry snap45 and even_rect" {
+    let s = snap45(Point.new(0.0, 0.0), Point.new(10.0, 1.0))
+    assert s.y == 0.0
+    assert s.x > 9.9
+    let e = even_rect(Rect.new(1.4, 2.6, 101.0, 1.0))
+    assert e.x == 1.0
+    assert e.y == 3.0
+    assert e.width == 100.0
+    assert e.height == 2.0
+}
+
+test "geometry place_beside prefers below then above" {
+    let bounds = Rect.new(0.0, 0.0, 1000.0, 800.0)
+    let below = place_beside(Rect.new(100.0, 100.0, 200.0, 100.0), Size.new(216.0, 44.0), 10.0, bounds)
+    assert below is .Some(p) && p.y == 210.0
+    let above = place_beside(Rect.new(100.0, 700.0, 200.0, 90.0), Size.new(216.0, 44.0), 10.0, bounds)
+    assert above is .Some(p2) && p2.y == 646.0
+}
+
+test "color hex parse, format, contrast, and blend" {
+    let c = parse_hex_color("#ff3b30")
+    assert c is .Some(v) && v.r == 255 && v.g == 59 && v.b == 48 && v.a == 255
+    assert format_hex_color(Rgba8.rgba(0x14, 0xb8, 0xa6, 0x80)) == "#14b8a680"
+    assert contrast_hex("#ffffff") == "#111111"
+    assert contrast_hex("#000000") == "#ffffff"
+    let blended = blend_over(Rgba8.rgb(0, 0, 0), Rgba8.rgba(255, 0, 0, 128), 255)
+    assert blended.r >= 127 && blended.r <= 129 && blended.g == 0
+}
+
+test "filename expand_template sanitizes and guards windows devices" {
+    let dt = DateTimeParts {
+        year: 2026, month: 12, day: 25
+        hour: 9, minute: 5, second: 3
+        millis: 42, unix_secs: 1_798_189_503
+    }
+    let name = expand_template("anyshot {date} at {time}", dt, 0x1a2b3c)
+    assert name == "anyshot 2026-12-25 at 09.05.03"
+    let sub = expand_template("../{yyyy}/{MM}/CON.txt", dt, 0)
+    assert sub == "2026/12/_CON.txt"
+    let rnd = expand_template("shot-{random}-{ms}", dt, 0x00ab12)
+    assert rnd == "shot-00ab12-042"
+}
+
+test "cli parse_cli handles flags, files, and file URLs" {
+    let args: Vec<str> = ["--capture", "--open", "shot.png", "file:///tmp/my%20pic.anyshot", "--render-project", "a.anyshot", "out.png"]
+    let cmds = parse_cli(args.view_of(), .Some("/work"))
+    assert cmds.len() == 4
+    assert cmds[0].action == .CaptureArea
+    assert cmds[1].action == .OpenImage
+    assert cmds[1].file is .Some(f1) && f1 == "/work/shot.png"
+    assert cmds[2].file is .Some(f2) && f2 == "/tmp/my pic.anyshot"
+    assert cmds[3].action == .HeadlessRender
+    assert cmds[3].output is .Some(o) && o == "/work/out.png"
+}
+
+test "settings json roundtrip and clamping" {
+    let s = default_settings()
+    s.output.image_quality = 5
+    s.tools.stroke_width = 999
+    let norm = normalize_settings(move s)
+    assert norm.output.image_quality == 10
+    assert norm.tools.stroke_width == 30
+    let encoded = encode_settings_json(norm)
+    let decoded = parse_settings_json(encoded)
+    assert decoded.output.image_quality == 10
+    assert decoded.tools.stroke_width == 30
+    assert decoded.general.accent == "#14b8a6"
+}
+
+test "project pack and unpack roundtrip" {
+    let img: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]
+    let packed = pack_project("{\"version\":1}", move ProjectImageMeta { mime: "image/png", width: 640, height: 480 }, img.view_of())
+    assert is_project_bytes(packed.view_of())
+    let unpacked = unpack_project(packed.view_of())?
+    assert unpacked.doc_json == "{\"version\":1}"
+    assert unpacked.image.width == 640
+    assert unpacked.image.height == 480
+    assert unpacked.image_bytes.len() == 8
+    assert unpacked.image_bytes[0] == 0x89
+}
+
+test "recording_size and update version compare" {
+    let sz = recording_size(3840, 2160, .Standard)
+    assert sz.0 == 1920 && sz.1 == 1080
+    let odd = recording_size(501, 301, .Ultra)
+    assert odd.0 == 500 && odd.1 == 300
+    assert is_newer_version("0.5.0", "1.0.0")
+    assert !is_newer_version("1.0.0", "1.0.0")
+    assert !is_newer_version("1.0.0", "0.5.9")
+}
+
+test "shortcut text round-trips and maps to the keys Windows registers" {
+    let .Some(c) = parse_chord("Alt+Shift+X") else { assert false; return }
+    assert c.text() == "Alt+Shift+X"
+    assert c.modifier_bits() == 5
+    assert c.virtual_key() == .Some(0x58)
+    // What the Electron version saved for Ctrl and Enter.
+    let .Some(old) = parse_chord("CommandOrControl+Shift+Return") else { assert false; return }
+    assert old.text() == "Ctrl+Shift+Enter"
+    let .Some(f) = parse_chord("F12") else { assert false; return }
+    assert f.is_usable() && f.virtual_key() == .Some(0x7B)
+    assert parse_chord("") is .None
+    assert parse_chord("Alt+Shift+Xalt") is .None
+    assert key_name_of_char('!') == .Some("1")
+    assert key_name_of_char('"') == .Some("'")
+
+    let h = default_settings().hotkeys
+    h.history = "shift+alt+x"
+    assert hotkey_conflict(h, 8) == .Some(0)
+    assert hotkey_table(h).starts_with("1 5 88 Alt+Shift+X\n")
+    assert !hotkey_table(h).contains("\n9 ")
+}
+
+test "Electron settings carry over" {
+    let raw = "{\"version\":1,\"general\":{\"launchAtLogin\":true,\"accent\":\"#007aff\",\"checkForUpdates\":false},\"capture\":{\"quickAction\":\"copy+save\",\"beautify\":{\"enabled\":true,\"background\":{\"kind\":\"gradient\",\"type\":\"mesh\",\"angle\":20,\"x\":50,\"y\":50,\"stops\":[],\"points\":[{\"color\":\"#112233\",\"x\":1,\"y\":2},{\"color\":\"#445566\",\"x\":3,\"y\":4}],\"softness\":61,\"grain\":7,\"pattern\":{\"type\":\"waves\",\"color\":\"#ffffff\",\"opacity\":24,\"scale\":34,\"angle\":0,\"blend\":\"screen\"}},\"modes\":{\"scroll\":false},\"padding\":70},\"delaySeconds\":3},\"output\":{\"saveDir\":\"/home/x/Bilder\",\"imageFormat\":\"webp\",\"historySize\":200},\"hotkeys\":{\"captureArea\":\"CommandOrControl+Shift+S\",\"history\":\"\"},\"tools\":{\"magnifyZoom\":2.5,\"presetColors\":[\"#ff3b30\"],\"enabledTools\":[\"arrow\",\"text\"],\"strokeWidth\":\"bad\"},\"editor\":{\"saveMode\":\"copy\"},\"scroll\":{\"maxHeight\":12000},\"uploads\":{\"provider\":\"s3\",\"s3\":{\"region\":\"eu-1\",\"bucket\":\"b\"}}}"
+    assert is_electron_settings(raw)
+    let s = parse_electron_settings(raw)
+    assert s.general.launch_at_login && !s.general.check_for_updates && s.general.accent == "#007aff"
+    assert s.capture.quick_action == "copy+save" && s.capture.delay_seconds == 3
+    assert s.capture.auto_beautify_enabled && !s.capture.auto_beautify_scroll && s.capture.auto_beautify_padding == 70
+    assert s.capture.auto_beautify_custom.contains("\"type\":\"mesh\"") && s.capture.auto_beautify_custom.contains("#445566")
+    assert s.output.save_dir == "/home/x/Bilder" && s.output.image_format == "webp" && s.output.history_size == 200
+    assert s.hotkeys.capture_area == "CommandOrControl+Shift+S" && s.hotkeys.history.is_empty()
+    assert s.tools.magnify_zoom_tenths == 25 && s.tools.enabled_tools.len() == 2 && s.tools.stroke_width == 4
+    assert s.editor_save_mode == "copy" && s.scroll_max_height == 12000
+    assert s.uploads.provider == "s3" && s.uploads.s3.r#region == "eu-1" && s.uploads.s3.bucket == "b"
+    assert !is_electron_settings(encode_settings_json(s))
+}
+
+test "a project written by the Electron version opens" {
+    let meta = "{\"doc\":{\"version\":1,\"annotations\":[]},\"image\":{\"mime\":\"image/png\",\"width\":2,\"height\":3}}"
+    let b = std.bytes.Bytes.new()
+    b.push_str("ANYSHOT1")
+    b.push_u32_le(meta.len().to_u32())
+    b.push_str(meta)
+    b.push_byte(9)
+    let p = unpack_project(b.view_of())?
+    assert p.doc_json == "{\"version\":1,\"annotations\":[]}" && p.image.height == 3 && p.image_bytes.len() == 1
+}
+
+test "Latest release picks the file and checksum of this install" {
+    let raw = "{\"tag_name\":\"v1.2.0\",\"body\":\"## New\\n- One\\n- Two\",\"assets\":[{\"name\":\"anyshot_1.2.0_amd64.deb\",\"digest\":\"sha256:ab12\",\"browser_download_url\":\"https://x/d\"},{\"name\":\"anyshot-1.2.0-x86_64.AppImage\",\"digest\":null,\"browser_download_url\":\"https://x/a\"}]}"
+    let got: Option<Release> = try parse_release(raw, .Deb)
+    let .Some(deb) = got else { assert false; return }
+    assert deb.version == "1.2.0" && deb.notes.len() == 2 && deb.url == "https://x/d" && deb.sha256 == "ab12"
+    // No checksum, so nothing that could be installed unverified.
+    let image: Option<Release> = try parse_release(raw, .AppImage)
+    assert image is .Some(r) && r.url.is_empty()
+    assert is_newer_version("0.9.9", "1.0.0") && is_newer_version("1.0.0", "1.0.10")
+    assert !is_newer_version("1.0.0", "1.0.0") && !is_newer_version("1.0.1", "1.0.0")
+}

@@ -1,0 +1,290 @@
+/// Beautify popover: background tiles, frame sliders and the gradient designer.
+namespace anyshot
+
+const PANEL_W: f32 = 344.0
+pub const GRAD_PREVIEW_W: u64 = 344
+pub const GRAD_PREVIEW_H: u64 = 161
+pub const GRAD_TRACK_H: u64 = 15
+
+priv fn dial_row(s: AppState, mut v: ui.View<Msg>, key: str, label: str, unit: str, d: Dial, label_w: f32, width: f32, lk: Look) {
+    let (lo, hi, step) = dial_range(d)
+    let now = dial_value(s, d)
+    slider_row(mut v, key, label, "$now$unit", now, lo, hi, step, label_w, width, lk, { x, done => .TurnDial(d, x, done) })
+}
+
+/// Slider for the options bar.
+pub fn dial_inline(s: AppState, mut v: ui.View<Msg>, key: str, label: str, shown: str, d: Dial, lk: Look) {
+    let (lo, hi, step) = dial_range(d)
+    slider_row(mut v, key, label, shown, dial_value(s, d), lo, hi, step, 0.0, 84.0, lk, { x, done => .TurnDial(d, x, done) })
+}
+
+priv fn preset_on(b: anyshot.engine.Beautify, ix: u64) -> bool {
+    b.enabled && b.background is .Preset(p) && p == ix
+}
+
+priv fn frame_is_default(s: AppState) -> bool {
+    let b = s.store.doc.effects.beautify
+    let c = s.settings.capture
+    b.padding.round().to_u64() == c.auto_beautify_padding
+        && b.radius.round().to_u64() == c.auto_beautify_radius
+        && b.shadow.round().to_u64() == c.auto_beautify_shadow
+        && std.text.show(b.background) == std.text.show(default_frame_background(c))
+}
+
+/// Small on/off pill in the accent colour.
+priv fn on_pill(mut v: ui.View<Msg>, key: str, on: bool, lk: Look, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_TEXT_MEDIUM), pad: ui.Insets.xy(12.0, 3.0), corners: .Capsule, text_align: .Some(.Center)
+        bg: .Some(if on { lk.accent } else { lk.hover })
+        hover_bg: .Some(if on { lk.accent_hover } else { lk.press })
+        color: .Some(if on { lk.on_accent } else { lk.muted })
+    })
+    v.button_box(key, if on { "On" } else { "Off" }, .Hug, .Fixed { pt: 24.0 }, st, move msg)
+}
+
+priv fn panel_title(mut v: ui.View<Msg>, text: str, lk: Look) {
+    let st = text_style(mut v, 13.0, FACE_TEXT_SEMIBOLD, lk.fg)
+    v.text("title", text, st)
+}
+
+pub fn draw_beautify_panel(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    if s.beautify_designer_open { draw_designer(s, mut v, lk) } else { draw_frame_panel(s, mut v, lk) }
+}
+
+priv fn draw_frame_panel(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let b = s.store.doc.effects.beautify
+    v.col("frame", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Hug, gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            panel_title(mut v, "Background", lk)
+            v.space()
+            on_pill(mut v, "on", b.enabled, lk, .ToggleBeautify)
+        }
+        v.row("tiles", ui.Box { w: .Fill, h: .Hug, gap: 4.7, align: .Center }) { mut v =>
+            background_tile(mut v, "none", "No background", ui.ImageId.none(), !b.enabled, lk, if b.enabled { .ToggleBeautify } else { .Noop })
+            for i in 0..8u64 {
+                let img = if i < s.beautify_preset_images.len() { s.beautify_preset_images[i] } else { ui.ImageId.none() }
+                background_tile(mut v, "p$i", "Background ${i + 1}", img, preset_on(b, i), lk, .SelectBeautifyPreset(i))
+            }
+        }
+        v.row("custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if b.background is .Gradient(_) {
+                background_tile(mut v, "mine", "Edit this gradient", s.custom_grad_image, b.enabled, lk, .ToggleBeautifyDesigner)
+                icon_text_btn(mut v, "edit", "Edit gradient", .Edit, .Plain, lk, .ToggleBeautifyDesigner)
+            } else {
+                icon_text_btn(mut v, "new", "New gradient", .Plus, .Plain, lk, .ToggleBeautifyDesigner)
+            }
+        }
+        let dim = v.style(ui.Style { opacity: if b.enabled { 1.0 } else { 0.45 } })
+        v.col("dials", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: dim }) { mut v =>
+            dial_row(s, mut v, "pad", "Padding", "", .Padding, 74.0, 210.0, lk)
+            dial_row(s, mut v, "rad", "Corners", "", .Radius, 74.0, 210.0, lk)
+            dial_row(s, mut v, "shd", "Shadow", "", .Shadow, 74.0, 210.0, lk)
+        }
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let saved = b.enabled && frame_is_default(s)
+            let hs = text_style(mut v, 12.0, FACE_TEXT, lk.muted)
+            v.text_box("hint", if b.enabled { "Applied when you copy, save or pin." } else { "Pick a background to frame the image." }, .Fill, .Hug, hs)
+            if saved {
+                v.text("saved", "Saved as default", hs)
+            } else if b.enabled {
+                text_btn(mut v, "save", "Save as default", .Plain, lk, .SaveBeautifyDefault)
+            }
+        }
+    }
+}
+
+/// Round drag handle centred on `(x, y)`.
+priv fn grad_handle(mut v: ui.View<Msg>, ix: u64, x: f32, y: f32, fill: ui.Color, on: bool, lk: Look) {
+    let r: f32 = if on { 10.0 } else { 8.0 }
+    let pad = v.style(ui.Style { pad: ui.Insets { left: (x - r).max(0.0), top: (y - r).max(0.0), right: 0.0, bottom: 0.0 } })
+    v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, style: pad }) { mut v =>
+        v.decorative()
+        let ring = v.style(ui.Style {
+            corners: .Circle, pad: ui.Insets.all(2.0)
+            bg: .Some(if on { lk.accent } else { ui.Color.srgb(34, 34, 34, 0.55) })
+            shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.45
+        })
+        v.col("o", ui.Box { w: .Fixed { pt: r * 2.0 }, h: .Fixed { pt: r * 2.0 }, style: ring }) { mut v =>
+            let st = v.style(ui.Style { corners: .Circle, bg: .Some(fill), border_w: 2.0, border: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+            v.rect("i", ui.Box { w: .Fill, h: .Fill, style: st })
+        }
+    }
+}
+
+priv fn near(px: f32, py: f32, x: f32, y: f32) -> f32 { ((px - x) * (px - x) + (py - y) * (py - y)).sqrt() }
+
+/// Large preview. Mesh points and the radial or conic centre are dragged directly on it.
+priv fn draw_preview(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let g = s.custom_grad
+    let w = GRAD_PREVIEW_W.to_f32()
+    let h = GRAD_PREVIEW_H.to_f32()
+    let mesh = g.kind == .Mesh
+    let centred = g.kind == .Radial || g.kind == .Conic
+    v.stack("preview", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let clip = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(lk.well) })
+        v.stack("img", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            if !s.custom_grad_image.is_none() { v.image("i", ui.Size { w, h }, s.custom_grad_image) }
+        }
+        if mesh || centred {
+            let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), radius: 9.0 })
+            v.button_box("pad", if mesh { "Gradient points" } else { "Gradient centre" }, .Fill, .Fill, clear, .Noop)
+            v.on_drag({ ev =>
+                let x = ev.x - ev.rect.x
+                let y = ev.y - ev.rect.y
+                if ev.kind is .Start {
+                    if centred { return .Some(.GrabGrad(.Center, 0)) }
+                    let best: u64 = 0
+                    let best_d: f32 = 1.0e9
+                    for i in 0..g.points.len() {
+                        let d = near(x, y, g.points[i].x.to_f32() / 100.0 * w, g.points[i].y.to_f32() / 100.0 * h)
+                        if d < best_d { best_d = d; best = i }
+                    }
+                    return .Some(.GrabGrad(if best_d <= 18.0 { .Slot } else { .None }, best))
+                }
+                .Some(.DragGrad {
+                    x: (ev.ratio_x() * 100.0).round().to_i64(), y: (ev.ratio_y() * 100.0).round().to_i64()
+                    done: ev.kind is .End | .Cancel
+                })
+            })
+            if mesh {
+                v.on_key(.Left, ui.Mods {}, .NudgeGradSlot(-1, 0))
+                v.on_key(.Right, ui.Mods {}, .NudgeGradSlot(1, 0))
+                v.on_key(.Up, ui.Mods {}, .NudgeGradSlot(0, -1))
+                v.on_key(.Down, ui.Mods {}, .NudgeGradSlot(0, 1))
+                for i in 0..g.points.len() {
+                    grad_handle(mut v, i, g.points[i].x.to_f32() / 100.0 * w, g.points[i].y.to_f32() / 100.0 * h, hex_to_ui_color(g.points[i].color, 1.0), i == s.active_grad_slot, lk)
+                }
+            } else {
+                grad_handle(mut v, 0, g.x.to_f32() / 100.0 * w, g.y.to_f32() / 100.0 * h, ui.Color.srgb(255, 255, 255, 0.35), true, lk)
+            }
+        }
+    }
+}
+
+/// Gradient strip with one draggable handle per colour stop.
+priv fn draw_track(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let g = s.custom_grad
+    let w = GRAD_PREVIEW_W.to_f32()
+    let inset: f32 = 10.0
+    let run = w - inset * 2.0
+    v.stack("track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 } }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.5) })
+        v.col("strip", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+            let clip = v.style(ui.Style { corners: .Capsule, clip_children: true, bg: .Some(lk.well) })
+            v.stack("img", ui.Box { w: .Fill, h: .Fixed { pt: GRAD_TRACK_H.to_f32() }, style: clip }) { mut v =>
+                if !s.grad_track_image.is_none() { v.image("i", ui.Size { w, h: GRAD_TRACK_H.to_f32() }, s.grad_track_image) }
+            }
+        }
+        let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), radius: 7.0 })
+        v.button_box("pad", "Colour stops", .Fill, .Fill, clear, .Noop)
+        v.on_drag({ ev =>
+            let x = ev.x - ev.rect.x - inset
+            if ev.kind is .Start {
+                let best: u64 = 0
+                let best_d: f32 = 1.0e9
+                for i in 0..g.stops.len() {
+                    let d = near(x, 0.0, g.stops[i].position.to_f32() / 100.0 * run, 0.0)
+                    // On a tie keep the selected stop, so two stacked stops can be pulled apart.
+                    if d < best_d || (d == best_d && i == s.active_grad_slot) { best_d = d; best = i }
+                }
+                return .Some(.GrabGrad(if best_d <= 14.0 { .Slot } else { .None }, best))
+            }
+            .Some(.DragGrad { x: (ui.clamp01(x / run) * 100.0).round().to_i64(), y: 0, done: ev.kind is .End | .Cancel })
+        })
+        v.on_key(.Left, ui.Mods {}, .NudgeGradSlot(-1, 0))
+        v.on_key(.Right, ui.Mods {}, .NudgeGradSlot(1, 0))
+        v.on_key(.Left, ui.Mods { shift: true }, .NudgeGradSlot(-10, 0))
+        v.on_key(.Right, ui.Mods { shift: true }, .NudgeGradSlot(10, 0))
+        for i in 0..g.stops.len() {
+            if i != s.active_grad_slot {
+                grad_handle(mut v, i, inset + g.stops[i].position.to_f32() / 100.0 * run, 12.0, hex_to_ui_color(g.stops[i].color, 1.0), false, lk)
+            }
+        }
+        let a = s.active_grad_slot
+        if a < g.stops.len() {
+            grad_handle(mut v, a, inset + g.stops[a].position.to_f32() / 100.0 * run, 12.0, hex_to_ui_color(g.stops[a].color, 1.0), true, lk)
+        }
+    }
+}
+
+priv fn draw_designer(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let g = s.custom_grad
+    let mesh = g.kind == .Mesh
+    let count = grad_slot_count(s)
+    v.col("designer", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Hug, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            small_icon_btn(mut v, "back", "Back to backgrounds", .Back, lk, .ToggleBeautifyDesigner)
+            panel_title(mut v, "Gradient", lk)
+            v.space()
+            small_icon_btn(mut v, "swap", "Reverse the colours", .Swap, lk, .ReverseGradColors)
+            small_icon_btn(mut v, "rand", "Random gradient", .Shuffle, lk, .RandomizeGrad)
+        }
+        draw_preview(s, mut v, lk)
+        if !mesh { draw_track(s, mut v, lk) }
+        v.row("color", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            color_field(mut v, "cf", if mesh { "Point colour" } else { "Stop colour" }, grad_slot_color(s), .GradSlot, lk)
+            v.space()
+            let ns = text_style(mut v, 12.0, FACE_TEXT, lk.muted)
+            v.text("n", "$count colours", ns)
+            small_icon_btn(mut v, "rem", if mesh { "Remove point" } else { "Remove stop" }, .Minus, lk, .RemoveGradSlot)
+            small_icon_btn(mut v, "add", if mesh { "Add point" } else { "Add stop" }, .Plus, lk, .AddGradSlot)
+        }
+        hairline(mut v, "h1", lk)
+        v.col("shape", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("type", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let ls = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+                v.text_box("l", "Type", .Fixed { pt: 74.0 }, .Hug, ls)
+                select_box(s, mut v, "sel", "Gradient type", .GradType, 260.0, lk)
+            }
+            if g.kind == .Linear || g.kind == .Conic { dial_row(s, mut v, "angle", "Angle", "°", .GradAngle, 74.0, 210.0, lk) }
+            if mesh { dial_row(s, mut v, "soft", "Softness", "", .GradSoftness, 74.0, 210.0, lk) }
+        }
+        hairline(mut v, "h2", lk)
+        v.col("texture", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("pat", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let ls = text_style(mut v, 12.5, FACE_TEXT, lk.muted)
+                v.text_box("l", "Pattern", .Fixed { pt: 74.0 }, .Hug, ls)
+                if g.pattern.kind == .None {
+                    select_box(s, mut v, "sel", "Pattern", .GradPattern, 260.0, lk)
+                } else {
+                    select_box(s, mut v, "sel", "Pattern", .GradPattern, 100.0, lk)
+                    select_box(s, mut v, "blend", "Blend mode", .GradBlend, 100.0, lk)
+                    color_well(mut v, "ink", "Pattern colour", g.pattern.color, .PatternInk, lk)
+                }
+            }
+            if g.pattern.kind != .None {
+                dial_row(s, mut v, "op", "Opacity", "", .PatternOpacity, 74.0, 210.0, lk)
+                dial_row(s, mut v, "sc", "Scale", "", .PatternScale, 74.0, 210.0, lk)
+                dial_row(s, mut v, "ro", "Rotation", "°", .PatternAngle, 74.0, 210.0, lk)
+            }
+            dial_row(s, mut v, "grain", "Grain", "", .GradGrain, 74.0, 210.0, lk)
+        }
+    }
+}
+
+pub fn draw_adjust_panel(s: AppState, mut v: ui.View<Msg>, lk: Look) {
+    let fx = s.store.doc.effects
+    v.col("adjust", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Hug, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            panel_title(mut v, "Adjust", lk)
+            v.space()
+            text_btn(mut v, "reset", "Reset", .Ghost, lk, .ResetAdjustments)
+        }
+        let bx = seg_box(mut v, lk)
+        v.row("chips", bx) { mut v =>
+            for i in 0..ADJUST_PRESETS.len() {
+                let p = adjust_preset(i)
+                let a = fx.adjust
+                let on = (a.brightness - p.brightness).abs() < 0.001 && (a.contrast - p.contrast).abs() < 0.001
+                    && (a.saturation - p.saturation).abs() < 0.001 && (a.sharpness - p.sharpness).abs() < 0.001
+                seg_item(mut v, "c$i", ADJUST_PRESETS[i], on, lk, .ApplyAdjustPreset(i))
+            }
+        }
+        v.col("dials", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            dial_row(s, mut v, "bri", "Brightness", "", .Brightness, 74.0, 210.0, lk)
+            dial_row(s, mut v, "con", "Contrast", "", .Contrast, 74.0, 210.0, lk)
+            dial_row(s, mut v, "sat", "Saturation", "", .Saturation, 74.0, 210.0, lk)
+            dial_row(s, mut v, "shp", "Sharpness", "", .Sharpness, 74.0, 210.0, lk)
+        }
+    }
+}

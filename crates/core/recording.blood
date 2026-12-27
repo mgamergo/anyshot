@@ -1,0 +1,113 @@
+/// Recording quality presets and audio source resolution.
+namespace anyshot.core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RecordingQuality {
+    Compact
+    Standard
+    High
+    Ultra
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingBitrate {
+    Low
+    Medium
+    High
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordingPreset {
+    pub max_long: u64
+    pub max_short: u64
+    pub bitrate: RecordingBitrate
+}
+
+pub fn RecordingQuality.as_str(q: RecordingQuality) -> str {
+    match q {
+        .Compact => "compact"
+        .Standard => "standard"
+        .High => "high"
+        .Ultra => "ultra"
+    }
+}
+
+pub fn RecordingQuality.label(q: RecordingQuality) -> str {
+    match q {
+        .Compact => "Compact · 720p"
+        .Standard => "Standard · 1080p"
+        .High => "High · 1440p"
+        .Ultra => "Ultra · 4K (2160p)"
+    }
+}
+
+pub fn RecordingQuality.parse(s: str) -> RecordingQuality {
+    if s == "compact" { return .Compact }
+    if s == "standard" { return .Standard }
+    if s == "high" { return .High }
+    .Ultra
+}
+
+pub fn RecordingQuality.preset(q: RecordingQuality) -> RecordingPreset {
+    match q {
+        .Compact => RecordingPreset { max_long: 1280, max_short: 720, bitrate: .Low }
+        .Standard => RecordingPreset { max_long: 1920, max_short: 1080, bitrate: .Medium }
+        .High => RecordingPreset { max_long: 2560, max_short: 1440, bitrate: .High }
+        .Ultra => RecordingPreset { max_long: 3840, max_short: 2160, bitrate: .High }
+    }
+}
+
+priv fn even_dim(v: f64) -> u64 {
+    let n = v.to_u64()
+    let e = (n / 2) * 2
+    if e < 2 { 2 } else { e }
+}
+
+/// Computes the H.264-even encoded dimensions capped by the quality preset without upscaling.
+pub fn recording_size(width: u64, height: u64, quality: RecordingQuality) -> (u64, u64) {
+    let p = quality.preset()
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let long_side = if w > h { w } else { h }
+    let short_side = if w < h { w } else { h }
+    let safe_long = if long_side < 1.0 { 1.0 } else { long_side }
+    let safe_short = if short_side < 1.0 { 1.0 } else { short_side }
+    let s1 = p.max_long.to_f64() / safe_long
+    let s2 = p.max_short.to_f64() / safe_short
+    let s = if s1 < s2 { s1 } else { s2 }
+    let scale = if s < 1.0 { s } else { 1.0 }
+    (even_dim(w * scale), even_dim(h * scale))
+}
+
+/// H.264 bits per second for a screen recording of this size.
+pub fn recording_bitrate(width: u64, height: u64, fps: u64, quality: RecordingQuality) -> u64 {
+    let milli_bits_per_pixel: u64 = match quality.preset().bitrate {
+        .Low => 50
+        .Medium => 80
+        .High => 120
+    }
+    std.num.clamp(width * height * fps * milli_bits_per_pixel / 1000, 1_000_000, 50_000_000)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordingAudioChoice {
+    pub microphone: bool
+    pub system_audio: bool
+}
+
+/// Resolves effective microphone & system audio toggles (GIF never records audio).
+pub fn resolve_recording_audio(
+    default_mic: bool,
+    default_sys: bool,
+    chosen_mic: Option<bool>,
+    chosen_sys: Option<bool>,
+    gif: bool,
+    system_audio_available: bool,
+) -> RecordingAudioChoice {
+    if gif {
+        return RecordingAudioChoice { microphone: false, system_audio: false }
+    }
+    let mic = chosen_mic ?? default_mic
+    let sys = if system_audio_available { chosen_sys ?? default_sys } else { false }
+    RecordingAudioChoice { microphone: mic, system_audio: sys }
+}

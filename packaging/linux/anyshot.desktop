@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=anyshot
+GenericName=Screenshot & Screen Recorder
+Comment=Capture, annotate, pin, OCR, and record your screen (native Blood edition)
+Exec=anyshot %U
+Icon=anyshot
+Terminal=false
+Categories=Graphics;Utility;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;
+StartupWMClass=anyshot
+Actions=capture-area;capture-screen;history;
+
+[Desktop Action capture-area]
+Name=Capture Area
+Exec=anyshot --capture
+
+[Desktop Action capture-screen]
+Name=Capture Screen
+Exec=anyshot --capture-screen
+
+[Desktop Action history]
+Name=History
+Exec=anyshot --history

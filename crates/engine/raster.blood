@@ -1,0 +1,1063 @@
+/// Fast pure-Blood RGBA8 renderer, color adjustments, Beautify compositor, and image codec bridge.
+namespace anyshot.engine
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5).to_u64().to_u8() }
+}
+
+priv fn blend_pixel(mut frame: RgbaFrame, x: i64, y: i64, color: anyshot.core.Rgba8, alpha_scale: u8) {
+    if alpha_scale == 0 { return }
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= frame.width || yu >= frame.height { return }
+    let idx = (yu * frame.width + xu) * 4
+    let dst = anyshot.core.Rgba8.rgba(frame.data[idx], frame.data[idx + 1], frame.data[idx + 2], frame.data[idx + 3])
+    let out = anyshot.core.blend_over(dst, color, alpha_scale)
+    frame.data[idx] = out.r
+    frame.data[idx + 1] = out.g
+    frame.data[idx + 2] = out.b
+    frame.data[idx + 3] = out.a
+}
+
+priv fn get_pixel_clamped(frame: RgbaFrame, x: i64, y: i64) -> anyshot.core.Rgba8 {
+    if frame.width == 0 || frame.height == 0 { return anyshot.core.Rgba8.rgba(0, 0, 0, 0) }
+    let cx = std.num.min(std.num.max(x, 0), (frame.width - 1).to_i64()).to_u64()
+    let cy = std.num.min(std.num.max(y, 0), (frame.height - 1).to_i64()).to_u64()
+    let idx = (cy * frame.width + cx) * 4
+    anyshot.core.Rgba8.rgba(frame.data[idx], frame.data[idx + 1], frame.data[idx + 2], frame.data[idx + 3])
+}
+
+/// Crops an `RgbaFrame` to `rect` (clamped to bounds).
+pub fn crop_frame(src: RgbaFrame, rect: anyshot.core.Rect) -> RgbaFrame {
+    let clamped = anyshot.core.clamp_rect(rect, anyshot.core.Size.new(src.width.to_f64(), src.height.to_f64()))
+    let x0 = clamped.x.floor().to_u64()
+    let y0 = clamped.y.floor().to_u64()
+    let max_w: u64 = if src.width > x0 { src.width - x0 } else { 1 }
+    let max_h: u64 = if src.height > y0 { src.height - y0 } else { 1 }
+    let w = std.num.min(clamped.width.round().max(1.0).to_u64(), max_w)
+    let h = std.num.min(clamped.height.round().max(1.0).to_u64(), max_h)
+    let out = RgbaFrame.new(w, h)
+    for y in 0..h {
+        let sb = ((y0 + y) * src.width + x0) * 4
+        let db = y * w * 4
+        for b in 0..(w * 4) {
+            out.data[db + b] = src.data[sb + b]
+        }
+    }
+    out
+}
+
+/// Applies brightness, contrast, saturation, unsharp-mask sharpness, and invert.
+pub fn apply_adjustments(src: RgbaFrame, adj: Adjust, invert: bool) -> RgbaFrame {
+    if !invert && is_adjust_neutral(adj) { return src.clone_frame() }
+    let w = src.width
+    let h = src.height
+    let out = RgbaFrame.new(w, h)
+    let do_sharp = adj.sharpness > 0.0
+    let bright_mul = 1.0 + adj.brightness
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4
+            let r = src.data[idx].to_f64() / 255.0
+            let g = src.data[idx + 1].to_f64() / 255.0
+            let b = src.data[idx + 2].to_f64() / 255.0
+            let a = src.data[idx + 3]
+            if do_sharp {
+                let xi = x.to_i64()
+                let yi = y.to_i64()
+                let up = get_pixel_clamped(src, xi, yi - 1)
+                let dn = get_pixel_clamped(src, xi, yi + 1)
+                let lt = get_pixel_clamped(src, xi - 1, yi)
+                let rt = get_pixel_clamped(src, xi + 1, yi)
+                let nr = (up.r.to_f64() + dn.r.to_f64() + lt.r.to_f64() + rt.r.to_f64()) / 255.0
+                let ng = (up.g.to_f64() + dn.g.to_f64() + lt.g.to_f64() + rt.g.to_f64()) / 255.0
+                let nb = (up.b.to_f64() + dn.b.to_f64() + lt.b.to_f64() + rt.b.to_f64()) / 255.0
+                r = r + adj.sharpness * (4.0 * r - nr) * 0.5
+                g = g + adj.sharpness * (4.0 * g - ng) * 0.5
+                b = b + adj.sharpness * (4.0 * b - nb) * 0.5
+            }
+            r = (r * bright_mul - 0.5) * adj.contrast + 0.5
+            g = (g * bright_mul - 0.5) * adj.contrast + 0.5
+            b = (b * bright_mul - 0.5) * adj.contrast + 0.5
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            r = luma + (r - luma) * adj.saturation
+            g = luma + (g - luma) * adj.saturation
+            b = luma + (b - luma) * adj.saturation
+            if invert {
+                r = 1.0 - r
+                g = 1.0 - g
+                b = 1.0 - b
+            }
+            out.data[idx] = clamp_u8_f64(r * 255.0)
+            out.data[idx + 1] = clamp_u8_f64(g * 255.0)
+            out.data[idx + 2] = clamp_u8_f64(b * 255.0)
+            out.data[idx + 3] = a
+        }
+    }
+    out
+}
+
+/// Anti-aliased signed-distance rounded rectangle coverage (0..=255).
+priv fn round_rect_sdf(px: f64, py: f64, r: anyshot.core.Rect, radius: f64) -> f64 {
+    let half_w = r.width * 0.5
+    let half_h = r.height * 0.5
+    let rr = radius.max(0.0).min(half_w).min(half_h)
+    let cx = r.x + half_w
+    let cy = r.y + half_h
+    let qx = anyshot.core.f64_abs(px - cx) - (half_w - rr)
+    let qy = anyshot.core.f64_abs(py - cy) - (half_h - rr)
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    ox.hypot(oy) + qx.max(qy).min(0.0) - rr
+}
+
+priv fn coverage_from_sdf(d: f64) -> u8 {
+    let c = (0.5 - d).clamp(0.0, 1.0)
+    (c * 255.0 + 0.5).to_u64().to_u8()
+}
+
+priv fn fill_round_rect(mut frame: RgbaFrame, r: anyshot.core.Rect, radius: f64, color: anyshot.core.Rgba8) {
+    if r.width <= 0.0 || r.height <= 0.0 { return }
+    let x0 = std.num.max(r.x.floor().to_i64() - 1, 0)
+    let y0 = std.num.max(r.y.floor().to_i64() - 1, 0)
+    let x1 = std.num.min((r.x + r.width).ceil().to_i64() + 1, frame.width.to_i64())
+    let y1 = std.num.min((r.y + r.height).ceil().to_i64() + 1, frame.height.to_i64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let d = round_rect_sdf(x.to_f64() + 0.5, y.to_f64() + 0.5, r, radius)
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn stroke_round_rect(mut frame: RgbaFrame, r: anyshot.core.Rect, radius: f64, color: anyshot.core.Rgba8, stroke_w: f64) {
+    if r.width <= 0.0 || r.height <= 0.0 { return }
+    let half = (stroke_w * 0.5).max(0.5)
+    let pad = half.ceil().to_i64() + 2
+    let x0 = std.num.max(r.x.floor().to_i64() - pad, 0)
+    let y0 = std.num.max(r.y.floor().to_i64() - pad, 0)
+    let x1 = std.num.min((r.x + r.width).ceil().to_i64() + pad, frame.width.to_i64())
+    let y1 = std.num.min((r.y + r.height).ceil().to_i64() + pad, frame.height.to_i64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let d = anyshot.core.f64_abs(round_rect_sdf(x.to_f64() + 0.5, y.to_f64() + 0.5, r, radius)) - half
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn draw_circle_fill(mut frame: RgbaFrame, cx: f64, cy: f64, radius: f64, color: anyshot.core.Rgba8) {
+    let x0 = std.num.max((cx - radius).floor().to_i64() - 1, 0)
+    let y0 = std.num.max((cy - radius).floor().to_i64() - 1, 0)
+    let x1 = std.num.min((cx + radius).ceil().to_i64() + 1, frame.width.to_i64())
+    let y1 = std.num.min((cy + radius).ceil().to_i64() + 1, frame.height.to_i64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let d = (x.to_f64() + 0.5 - cx).hypot(y.to_f64() + 0.5 - cy) - radius
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn draw_circle_ring(mut frame: RgbaFrame, cx: f64, cy: f64, radius: f64, stroke_w: f64, color: anyshot.core.Rgba8) {
+    let half = (stroke_w * 0.5).max(0.5)
+    let pad = (radius + half).ceil().to_i64() + 2
+    let x0 = std.num.max(cx.floor().to_i64() - pad, 0)
+    let y0 = std.num.max(cy.floor().to_i64() - pad, 0)
+    let x1 = std.num.min(cx.ceil().to_i64() + pad, frame.width.to_i64())
+    let y1 = std.num.min(cy.ceil().to_i64() + pad, frame.height.to_i64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let d = anyshot.core.f64_abs((x.to_f64() + 0.5 - cx).hypot(y.to_f64() + 0.5 - cy) - radius) - half
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Anti-aliased capsule segment with optional dashed/dotted pattern.
+priv fn draw_segment(
+    mut frame: RgbaFrame,
+    a: anyshot.core.Point,
+    b: anyshot.core.Point,
+    width: f64,
+    style: anyshot.core.LineStyle,
+    color: anyshot.core.Rgba8,
+) {
+    let half = (width * 0.5).max(0.5)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx.hypot(dy)
+    let len2 = dx * dx + dy * dy
+    let pad = half.ceil().to_i64() + 2
+    let x0 = std.num.max(a.x.min(b.x).floor().to_i64() - pad, 0)
+    let y0 = std.num.max(a.y.min(b.y).floor().to_i64() - pad, 0)
+    let x1 = std.num.min(a.x.max(b.x).ceil().to_i64() + pad, frame.width.to_i64())
+    let y1 = std.num.min(a.y.max(b.y).ceil().to_i64() + pad, frame.height.to_i64())
+    let dash_on = match style {
+        .Dashed => width * 2.5
+        .Dotted => width * 0.8
+        .Solid => 0.0
+    }
+    let dash_period = match style {
+        .Dashed => width * 4.5
+        .Dotted => width * 2.4
+        .Solid => 0.0
+    }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let px = x.to_f64() + 0.5
+            let py = y.to_f64() + 0.5
+            let t = if len2 == 0.0 { 0.0 } else { (((px - a.x) * dx + (py - a.y) * dy) / len2).clamp(0.0, 1.0) }
+            if dash_period > 0.0 && len > 0.0 {
+                let along = t * len
+                let cycle = along - (along / dash_period).floor() * dash_period
+                if cycle > dash_on {
+                    x += 1
+                    continue
+                }
+            }
+            let d = (px - (a.x + t * dx)).hypot(py - (a.y + t * dy)) - half
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn fill_triangle(
+    mut frame: RgbaFrame,
+    p0: anyshot.core.Point,
+    p1: anyshot.core.Point,
+    p2: anyshot.core.Point,
+    color: anyshot.core.Rgba8,
+) {
+    let x0 = std.num.max(p0.x.min(p1.x).min(p2.x).floor().to_i64() - 1, 0)
+    let y0 = std.num.max(p0.y.min(p1.y).min(p2.y).floor().to_i64() - 1, 0)
+    let x1 = std.num.min(p0.x.max(p1.x).max(p2.x).ceil().to_i64() + 1, frame.width.to_i64())
+    let y1 = std.num.min(p0.y.max(p1.y).max(p2.y).ceil().to_i64() + 1, frame.height.to_i64())
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+    if anyshot.core.f64_abs(area) < 1e-6 { return }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+    let e0 = (p1.x - p0.x).hypot(p1.y - p0.y).max(1e-6)
+    let e1 = (p2.x - p1.x).hypot(p2.y - p1.y).max(1e-6)
+    let e2 = (p0.x - p2.x).hypot(p0.y - p2.y).max(1e-6)
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let px = x.to_f64() + 0.5
+            let py = y.to_f64() + 0.5
+            let d0 = sign * ((p1.x - p0.x) * (py - p0.y) - (p1.y - p0.y) * (px - p0.x)) / e0
+            let d1 = sign * ((p2.x - p1.x) * (py - p1.y) - (p2.y - p1.y) * (px - p1.x)) / e1
+            let d2 = sign * ((p0.x - p2.x) * (py - p2.y) - (p0.y - p2.y) * (px - p2.x)) / e2
+            let d = -(d0.min(d1).min(d2))
+            let cov = coverage_from_sdf(d)
+            if cov > 0 { blend_pixel(mut frame, x, y, color, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Applies pixelate, separable Gaussian blur, or solid fill onto `frame` inside `rect`.
+priv fn apply_censor(mut frame: RgbaFrame, rect: anyshot.core.Rect, mode: anyshot.core.CensorMode) {
+    let clamped = anyshot.core.clamp_rect(rect, anyshot.core.Size.new(frame.width.to_f64(), frame.height.to_f64()))
+    let x0 = clamped.x.floor().to_u64()
+    let y0 = clamped.y.floor().to_u64()
+    let max_w: u64 = if frame.width > x0 { frame.width - x0 } else { 0 }
+    let max_h: u64 = if frame.height > y0 { frame.height - y0 } else { 0 }
+    let w = std.num.min(clamped.width.ceil().to_u64(), max_w)
+    let h = std.num.min(clamped.height.ceil().to_u64(), max_h)
+    if w == 0 || h == 0 { return }
+    match mode {
+        .Solid => {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    let idx = (y * frame.width + x) * 4
+                    frame.data[idx] = 17
+                    frame.data[idx + 1] = 17
+                    frame.data[idx + 2] = 17
+                    frame.data[idx + 3] = 255
+                }
+            }
+        }
+        .Pixelate => {
+            let min_side = if w < h { w } else { h }
+            let block = std.num.max(min_side / 12, 6)
+            let by = y0
+            while by < y0 + h {
+                let bh = std.num.min(block, y0 + h - by)
+                let bx = x0
+                while bx < x0 + w {
+                    let bw = std.num.min(block, x0 + w - bx)
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let cnt = bw * bh
+                    for py in by..(by + bh) {
+                        for px in bx..(bx + bw) {
+                            let idx = (py * frame.width + px) * 4
+                            sr += frame.data[idx].to_u64()
+                            sg += frame.data[idx + 1].to_u64()
+                            sb += frame.data[idx + 2].to_u64()
+                        }
+                    }
+                    let ar = (sr / cnt).to_u8()
+                    let ag = (sg / cnt).to_u8()
+                    let ab = (sb / cnt).to_u8()
+                    for py in by..(by + bh) {
+                        for px in bx..(bx + bw) {
+                            let idx = (py * frame.width + px) * 4
+                            frame.data[idx] = ar
+                            frame.data[idx + 1] = ag
+                            frame.data[idx + 2] = ab
+                            frame.data[idx + 3] = 255
+                        }
+                    }
+                    bx += block
+                }
+                by += block
+            }
+        }
+        .Blur => {
+            let min_side = if w < h { w } else { h }
+            let rad = std.num.clamp((min_side.to_f64() * 0.12).round().to_u64(), 6, 24)
+            let tmp = Vec.filled<u8>(w * h * 4, 0)
+            // Horizontal box blur pass (repeated twice approximates Gaussian cleanly & fast).
+            for y in 0..h {
+                for x in 0..w {
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let cnt: u64 = 0
+                    let lx = if x > rad { x - rad } else { 0 }
+                    let rx = std.num.min(x + rad, w - 1)
+                    for sx in lx..=rx {
+                        let idx = ((y0 + y) * frame.width + (x0 + sx)) * 4
+                        sr += frame.data[idx].to_u64()
+                        sg += frame.data[idx + 1].to_u64()
+                        sb += frame.data[idx + 2].to_u64()
+                        cnt += 1
+                    }
+                    let di = (y * w + x) * 4
+                    tmp[di] = (sr / cnt).to_u8()
+                    tmp[di + 1] = (sg / cnt).to_u8()
+                    tmp[di + 2] = (sb / cnt).to_u8()
+                    tmp[di + 3] = 255
+                }
+            }
+            // Vertical pass back into frame.
+            for y in 0..h {
+                for x in 0..w {
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let cnt: u64 = 0
+                    let ty = if y > rad { y - rad } else { 0 }
+                    let by_i = std.num.min(y + rad, h - 1)
+                    for sy in ty..=by_i {
+                        let si = (sy * w + x) * 4
+                        sr += tmp[si].to_u64()
+                        sg += tmp[si + 1].to_u64()
+                        sb += tmp[si + 2].to_u64()
+                        cnt += 1
+                    }
+                    let idx = ((y0 + y) * frame.width + (x0 + x)) * 4
+                    frame.data[idx] = (sr / cnt).to_u8()
+                    frame.data[idx + 1] = (sg / cnt).to_u8()
+                    frame.data[idx + 2] = (sb / cnt).to_u8()
+                    frame.data[idx + 3] = 255
+                }
+            }
+        }
+    }
+}
+
+/// Renders all annotations onto a copy of `base` (censors first so magnifier never leaks).
+pub fn render_annotations(base: RgbaFrame, doc: Doc) -> RgbaFrame needs { anyshot.engine.TextOs } {
+    let out = base.clone_frame()
+    // 1. Censors first on `out` so every downstream reader sees censored pixels.
+    for i in 0..doc.annotations.len() {
+        if doc.annotations[i] is .Censor(c) {
+            apply_censor(mut out, c.rect, c.mode)
+        }
+    }
+    let censored_snapshot = out.clone_frame()
+
+    // 2. Spotlights dim everything outside their rounded cutouts.
+    let spots: Vec<SpotlightAnnotation> = []
+    let max_dim: f64 = 0.0
+    for i in 0..doc.annotations.len() {
+        if doc.annotations[i] is .Spotlight(sp) {
+            if sp.dim > max_dim { max_dim = sp.dim }
+            spots.push(SpotlightAnnotation { id: sp.id.clone(), rect: sp.rect, dim: sp.dim })
+        }
+    }
+    if !spots.is_empty() {
+        let dim_color = anyshot.core.Rgba8.rgba(0, 0, 0, clamp_u8_f64(max_dim * 255.0))
+        for y in 0..out.height {
+            let py = y.to_f64() + 0.5
+            for x in 0..out.width {
+                let px = x.to_f64() + 0.5
+                let min_d: f64 = 1e9
+                for si in 0..spots.len() {
+                    let sr = spots[si].rect
+                    let rad = (16.0 * doc.unit).min(sr.width * 0.25).min(sr.height * 0.25)
+                    let d = round_rect_sdf(px, py, sr, rad)
+                    if d < min_d { min_d = d }
+                }
+                let outside_cov = (min_d + 0.5).clamp(0.0, 1.0)
+                if outside_cov > 0.0 {
+                    let a = (outside_cov * 255.0 + 0.5).to_u64().to_u8()
+                    blend_pixel(mut out, x.to_i64(), y.to_i64(), dim_color, a)
+                }
+            }
+        }
+    }
+
+    // 3. Draw vector marks, badges, magnifiers, and text in order.
+    for i in 0..doc.annotations.len() {
+        match doc.annotations[i] {
+            .Path(p) => {
+                let c0 = anyshot.core.parse_hex_color(p.stroke.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                let c = if p.is_marker { c0.with_alpha(97) } else { c0 }
+                let w = if p.is_marker { marker_width(p.stroke.width) } else { p.stroke.width }
+                let st = if p.is_marker { anyshot.core.LineStyle.Solid } else { p.stroke.style }
+                if p.points.len() == 1 {
+                    draw_circle_fill(mut out, p.points[0].x, p.points[0].y, w * 0.5, c)
+                } else {
+                    for pi in 1..p.points.len() {
+                        draw_segment(mut out, p.points[pi - 1], p.points[pi], w, st, c)
+                    }
+                }
+            }
+            .Segment(s) => {
+                let c = anyshot.core.parse_hex_color(s.stroke.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                match s.kind {
+                    .Line => draw_segment(mut out, s.a, s.b, s.stroke.width, s.stroke.style, c)
+                    .Arrow => {
+                        let len = anyshot.core.distance(s.a, s.b)
+                        if len >= 1.0 {
+                            let head = (len * 0.6).min((s.stroke.width * 3.4).max(14.0))
+                            let ux = (s.b.x - s.a.x) / len
+                            let uy = (s.b.y - s.a.y) / len
+                            let base_pt = anyshot.core.Point.new(s.b.x - ux * head * 0.8, s.b.y - uy * head * 0.8)
+                            draw_segment(mut out, s.a, base_pt, s.stroke.width, s.stroke.style, c)
+                            let half = head * 0.52
+                            let back = anyshot.core.Point.new(s.b.x - ux * head, s.b.y - uy * head)
+                            let left = anyshot.core.Point.new(back.x - uy * half, back.y + ux * half)
+                            let right = anyshot.core.Point.new(back.x + uy * half, back.y - ux * half)
+                            fill_triangle(mut out, s.b, left, base_pt, c)
+                            fill_triangle(mut out, s.b, base_pt, right, c)
+                        }
+                    }
+                    .Measure => {
+                        draw_segment(mut out, s.a, s.b, s.stroke.width, .Solid, c)
+                        let len = anyshot.core.distance(s.a, s.b)
+                        if len >= 1.0 {
+                            let nx = -(s.b.y - s.a.y) / len
+                            let ny = (s.b.x - s.a.x) / len
+                            let tick = (s.stroke.width * 2.5).max(6.0)
+                            draw_segment(mut out, anyshot.core.Point.new(s.a.x - nx * tick, s.a.y - ny * tick), anyshot.core.Point.new(s.a.x + nx * tick, s.a.y + ny * tick), s.stroke.width, .Solid, c)
+                            draw_segment(mut out, anyshot.core.Point.new(s.b.x - nx * tick, s.b.y - ny * tick), anyshot.core.Point.new(s.b.x + nx * tick, s.b.y + ny * tick), s.stroke.width, .Solid, c)
+                            let lbl = measure_label(s)
+                            let sz = 12.0 * doc.unit
+                            let tw = text_width(lbl, sz, .Sans, WEIGHT_SEMIBOLD)
+                            let pad = 5.0 * doc.unit
+                            let mx = (s.a.x + s.b.x) * 0.5
+                            let my = (s.a.y + s.b.y) * 0.5
+                            fill_round_rect(mut out, anyshot.core.Rect.new(mx - tw * 0.5 - pad, my - sz * 0.5 - pad, tw + pad * 2.0, sz + pad * 2.0), 6.0 * doc.unit, anyshot.core.Rgba8.rgba(17, 17, 17, 217))
+                            draw_label(mut out, mx, my + 0.5, lbl, sz, WEIGHT_SEMIBOLD, anyshot.core.Rgba8.rgb(255, 255, 255))
+                        }
+                    }
+                }
+            }
+            .Box(b) => {
+                let c = anyshot.core.parse_hex_color(b.stroke.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                let fill_c = if b.fill == .Fill { c } else { c.with_alpha(71) }
+                if !b.is_ellipse {
+                    if b.fill != .Stroke { fill_round_rect(mut out, b.rect, b.radius, fill_c) }
+                    if b.fill != .Fill { stroke_round_rect(mut out, b.rect, b.radius, c, b.stroke.width) }
+                } else {
+                    let rx = b.rect.width * 0.5
+                    let ry = b.rect.height * 0.5
+                    let cx = b.rect.x + rx
+                    let cy = b.rect.y + ry
+                    if rx >= 0.5 && ry >= 0.5 {
+                        let pad = (b.stroke.width * 0.5).ceil().to_i64() + 2
+                        let x0 = std.num.max(b.rect.x.floor().to_i64() - pad, 0)
+                        let y0 = std.num.max(b.rect.y.floor().to_i64() - pad, 0)
+                        let x1 = std.num.min((b.rect.x + b.rect.width).ceil().to_i64() + pad, out.width.to_i64())
+                        let y1 = std.num.min((b.rect.y + b.rect.height).ceil().to_i64() + pad, out.height.to_i64())
+                        let min_r = rx.min(ry)
+                        let half = (b.stroke.width * 0.5).max(0.5)
+                        let y = y0
+                        while y < y1 {
+                            let x = x0
+                            while x < x1 {
+                                let nx = (x.to_f64() + 0.5 - cx) / rx
+                                let ny = (y.to_f64() + 0.5 - cy) / ry
+                                let dist = (nx.hypot(ny) - 1.0) * min_r
+                                if b.fill != .Stroke {
+                                    let fc = coverage_from_sdf(dist)
+                                    if fc > 0 { blend_pixel(mut out, x, y, fill_c, fc) }
+                                }
+                                if b.fill != .Fill {
+                                    let sc = coverage_from_sdf(anyshot.core.f64_abs(dist) - half)
+                                    if sc > 0 { blend_pixel(mut out, x, y, c, sc) }
+                                }
+                                x += 1
+                            }
+                            y += 1
+                        }
+                    }
+                }
+            }
+            .Text(t) => {
+                let c = anyshot.core.parse_hex_color(t.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                let text_c = if t.background {
+                    fill_round_rect(mut out, text_box(t), t.size * 0.25, c)
+                    anyshot.core.contrast_color(c)
+                } else {
+                    c
+                }
+                let flags = style_flags(t.style)
+                let outlined = !t.background && t.style.outline
+                let oc = if anyshot.core.contrast_color(c).r > 128 { anyshot.core.Rgba8.rgba(255, 255, 255, 217) } else { anyshot.core.Rgba8.rgba(0, 0, 0, 153) }
+                let ow = if outlined { (t.size * 0.12).max(2.0) } else { 0.0 }
+                let lines = t.text.split("\n")
+                for li in 0..lines.len() {
+                    let ly = t.at.y + li.to_f64() * t.size * TEXT_LINE_HEIGHT + t.size * 0.08
+                    draw_text(mut out, t.at.x, ly, lines[li], t.size, t.style.font, flags, text_c, ow, oc)
+                    if t.style.underline && !lines[li].trim().is_empty() {
+                        let bar = anyshot.core.Rect.new(t.at.x, ly + t.size * 0.95, text_width(lines[li], t.size, t.style.font, flags), (t.size * 0.07).max(1.0))
+                        if outlined { fill_round_rect(mut out, anyshot.core.Rect.new(bar.x - ow * 0.5, bar.y - ow * 0.5, bar.width + ow, bar.height + ow), 0.0, oc) }
+                        fill_round_rect(mut out, bar, 0.0, text_c)
+                    }
+                }
+            }
+            .Number(n) => {
+                let c = anyshot.core.parse_hex_color(n.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                let r = n.size * 0.5
+                draw_circle_fill(mut out, n.at.x, n.at.y, r, c)
+                draw_circle_ring(mut out, n.at.x, n.at.y, r, (n.size * 0.06).max(1.5), anyshot.core.Rgba8.rgba(255, 255, 255, 230))
+                let lbl = std.text.show(n.value)
+                draw_label(mut out, n.at.x, n.at.y + n.size * 0.03, lbl, n.size * 0.55, WEIGHT_BOLD, anyshot.core.contrast_color(c))
+            }
+            .Magnify(m) => {
+                let ring_c = anyshot.core.parse_hex_color(m.color) ?? anyshot.core.Rgba8.rgb(255, 59, 48)
+                let x0 = std.num.max((m.at.x - m.radius).floor().to_i64() - 1, 0)
+                let y0 = std.num.max((m.at.y - m.radius).floor().to_i64() - 1, 0)
+                let x1 = std.num.min((m.at.x + m.radius).ceil().to_i64() + 1, out.width.to_i64())
+                let y1 = std.num.min((m.at.y + m.radius).ceil().to_i64() + 1, out.height.to_i64())
+                let y = y0
+                while y < y1 {
+                    let x = x0
+                    while x < x1 {
+                        let dx = x.to_f64() + 0.5 - m.at.x
+                        let dy = y.to_f64() + 0.5 - m.at.y
+                        let cov = coverage_from_sdf(dx.hypot(dy) - m.radius)
+                        if cov > 0 {
+                            let sx = (m.at.x + dx / m.zoom).floor().to_i64()
+                            let sy = (m.at.y + dy / m.zoom).floor().to_i64()
+                            let sample = get_pixel_clamped(censored_snapshot, sx, sy)
+                            blend_pixel(mut out, x, y, sample, cov)
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+                draw_circle_ring(mut out, m.at.x, m.at.y, m.radius, 3.0 * doc.unit, ring_c)
+            }
+            .Stamp(st) => {
+                draw_stamp(mut out, st.at.x, st.at.y, st.label, st.size)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv const RAMP_STEPS: u64 = 1024
+
+priv fn sample_gradient_stops(stops: [anyshot.core.GradientStop], t_in: f64) -> anyshot.core.Rgba8 {
+    let t = t_in.clamp(0.0, 1.0)
+    if stops.is_empty() { return anyshot.core.Rgba8.rgb(94, 234, 212) }
+    if stops.len() == 1 {
+        return anyshot.core.parse_hex_color(stops[0].color) ?? anyshot.core.Rgba8.rgb(94, 234, 212)
+    }
+    let pos_pct = t * 100.0
+    let first_c = anyshot.core.parse_hex_color(stops[0].color) ?? anyshot.core.Rgba8.rgb(94, 234, 212)
+    if pos_pct <= stops[0].position.to_f64() { return first_c }
+    let last_i = stops.len() - 1
+    let last_c = anyshot.core.parse_hex_color(stops[last_i].color) ?? anyshot.core.Rgba8.rgb(99, 102, 241)
+    if pos_pct >= stops[last_i].position.to_f64() { return last_c }
+    for i in 0..last_i {
+        let p0 = stops[i].position.to_f64()
+        let p1 = stops[i + 1].position.to_f64()
+        if pos_pct >= p0 && pos_pct <= p1 {
+            let span = (p1 - p0).max(0.001)
+            let local_t = ((pos_pct - p0) / span).clamp(0.0, 1.0)
+            let c0 = anyshot.core.parse_hex_color(stops[i].color) ?? first_c
+            let c1 = anyshot.core.parse_hex_color(stops[i + 1].color) ?? last_c
+            return anyshot.core.lerp_rgba(c0, c1, local_t)
+        }
+    }
+    last_c
+}
+
+/// Colors along the gradient at evenly spaced positions, so pixels never re-parse stop hex strings.
+priv fn gradient_ramp(stops: [anyshot.core.GradientStop]) -> Vec<anyshot.core.Rgba8> {
+    let sorted = anyshot.core.sorted_stops(stops)
+    let out: Vec<anyshot.core.Rgba8> = []
+    for i in 0..RAMP_STEPS {
+        out.push(sample_gradient_stops(sorted.view_of(), i.to_f64() / (RAMP_STEPS - 1).to_f64()))
+    }
+    out
+}
+
+priv fn ramp_at(ramp: [anyshot.core.Rgba8], t: f64) -> anyshot.core.Rgba8 {
+    ramp[(t.clamp(0.0, 1.0) * (RAMP_STEPS - 1).to_f64() + 0.5).to_u64()]
+}
+
+priv fn blend_channel(mode: anyshot.core.BlendMode, base: f64, top: f64) -> f64 {
+    let b = (base / 255.0).clamp(0.0, 1.0)
+    let t = (top / 255.0).clamp(0.0, 1.0)
+    let r = match mode {
+        .Normal => t
+        .Multiply => b * t
+        .Screen => 1.0 - (1.0 - b) * (1.0 - t)
+        .Overlay => if b < 0.5 { 2.0 * b * t } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - t) }
+        .SoftLight => (1.0 - 2.0 * t) * b * b + 2.0 * t * b
+    }
+    (r * 255.0).clamp(0.0, 255.0)
+}
+
+priv fn hash_grain(x: u64, y: u64) -> i64 {
+    let a = ((x & 0xFFFFu64) * 374761393u64) & 0xFFFFFFFFu64
+    let b = ((y & 0xFFFFu64) * 668265263u64) & 0xFFFFFFFFu64
+    let h = a ^ b
+    let m = ((h ^ (h >> 13)) * 1274126177u64) & 0xFFFFFFFFu64
+    let v = ((m ^ (m >> 16)) & 255u64).to_i64()
+    v - 128
+}
+
+priv fn pattern_alpha(pat: anyshot.core.PatternConfig, x: f64, y: f64) -> f64 {
+    if pat.kind == .None || pat.opacity == 0 { return 0.0 }
+    let sc = std.num.max(pat.scale, 6).to_f64()
+    let rad = pat.angle.to_f64() * 3.141592653589793 / 180.0
+    let ca = rad.cos()
+    let sa = rad.sin()
+    let rx = x * ca - y * sa
+    let ry = x * sa + y * ca
+    let fx = rx - (rx / sc).floor() * sc
+    let fy = ry - (ry / sc).floor() * sc
+    let hit = match pat.kind {
+        .None => 0.0
+        .Dots => {
+            let dx = fx - sc * 0.5
+            let dy = fy - sc * 0.5
+            let r = (sc * 0.14).max(1.5)
+            let d = dx.hypot(dy) - r
+            (0.5 - d).clamp(0.0, 1.0)
+        }
+        .Grid => {
+            let d = fx.min(sc - fx).min(fy.min(sc - fy))
+            (1.1 - d).clamp(0.0, 1.0)
+        }
+        .Stripes => {
+            let d = (fx - sc * 0.5).abs()
+            (sc * 0.16 - d).clamp(0.0, 1.0)
+        }
+        .Waves => {
+            let wave_y = sc * 0.5 + (rx / sc * 6.283185307179586).sin() * (sc * 0.22)
+            let d = (fy - wave_y).abs()
+            (1.4 - d).clamp(0.0, 1.0)
+        }
+        .Diamonds => {
+            let dx = (fx - sc * 0.5).abs()
+            let dy = (fy - sc * 0.5).abs()
+            let d = (dx + dy - sc * 0.36).abs()
+            (1.2 - d).clamp(0.0, 1.0)
+        }
+    }
+    hit * (std.num.min(pat.opacity, 100).to_f64() / 100.0)
+}
+
+/// The picture inside a `data:image/...;base64,` address.
+priv fn background_picture(data: str) -> Option<RgbaFrame> {
+    let at = data.find("base64,") catch { _ => return .None }
+    let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(data).view_of()[(at + 7)..data.len()], .Standard, .Lenient) catch { _ => return .None }
+    (try decode_image_bytes(raw.view_of())).ok()
+}
+
+/// Covers `out` with `pic`, or fits it inside, at the position set for the background.
+priv fn place_picture(mut out: RgbaFrame, pic: RgbaFrame, im: anyshot.core.ImageBackground) {
+    let (ow, oh) = (out.width.to_f64(), out.height.to_f64())
+    let (pw, ph) = (pic.width.to_f64(), pic.height.to_f64())
+    let (kx, ky) = (ow / pw, oh / ph)
+    let k = if im.fit == .Cover { kx.max(ky) } else { kx.min(ky) }
+    let small = if k < 1.0 { shrink_frame(pic, k) } else { pic.clone_frame() }
+    let (sw, sh) = (small.width.to_f64(), small.height.to_f64())
+    let (dw, dh) = (pw * k, ph * k)
+    let x0 = (ow - dw) * im.x.to_f64() / 100.0
+    let y0 = (oh - dh) * im.y.to_f64() / 100.0
+    for y in 0..out.height {
+        let v = (y.to_f64() + 0.5 - y0) / dh
+        if v < 0.0 || v >= 1.0 { continue }
+        for x in 0..out.width {
+            let u = (x.to_f64() + 0.5 - x0) / dw
+            if u < 0.0 || u >= 1.0 { continue }
+            let c = sample_smooth(small, u * sw - 0.5, v * sh - 0.5)
+            blend_pixel(mut out, x.to_i64(), y.to_i64(), c, 255)
+        }
+    }
+}
+
+priv fn sample_smooth(f: RgbaFrame, x: f64, y: f64) -> anyshot.core.Rgba8 {
+    let ix = x.floor()
+    let iy = y.floor()
+    let a = anyshot.core.lerp_rgba(get_pixel_clamped(f, ix.to_i64(), iy.to_i64()), get_pixel_clamped(f, ix.to_i64() + 1, iy.to_i64()), x - ix)
+    let b = anyshot.core.lerp_rgba(get_pixel_clamped(f, ix.to_i64(), iy.to_i64() + 1), get_pixel_clamped(f, ix.to_i64() + 1, iy.to_i64() + 1), x - ix)
+    anyshot.core.lerp_rgba(a, b, y - iy)
+}
+
+/// Renders any `anyshot.core.Background` (built-in preset, linear/radial/conic/mesh custom gradient,
+/// optional pattern overlay & film grain) into an `RgbaFrame` of `(out_w, out_h)`.
+/// `unit` is output pixels per document pixel, so patterns keep their size in scaled-down previews.
+pub fn render_background(bg: anyshot.core.Background, out_w: u64, out_h: u64, unit: f64 = 1.0) -> RgbaFrame {
+    let w = std.num.max(out_w, 1)
+    let h = std.num.max(out_h, 1)
+    let out = RgbaFrame.new(w, h)
+    let wf = std.num.max(w - 1, 1).to_f64()
+    let hf = std.num.max(h - 1, 1).to_f64()
+
+    match bg {
+        .Preset(idx) => {
+            let (c_from, c_to) = anyshot.core.preset_colors(idx)
+            for y in 0..h {
+                let ty = y.to_f64() / hf
+                for x in 0..w {
+                    let tx = x.to_f64() / wf
+                    let c = anyshot.core.lerp_rgba(c_from, c_to, (tx + ty) * 0.5)
+                    let o = (y * w + x) * 4
+                    out.data[o] = c.r
+                    out.data[o + 1] = c.g
+                    out.data[o + 2] = c.b
+                    out.data[o + 3] = 255
+                }
+            }
+        }
+        .Image(im) => {
+            let m = anyshot.core.parse_hex_color(im.matte) ?? anyshot.core.Rgba8.rgb(22, 24, 29)
+            for i in 0..(w * h) {
+                let o = i * 4
+                out.data[o] = m.r
+                out.data[o + 1] = m.g
+                out.data[o + 2] = m.b
+                out.data[o + 3] = 255
+            }
+            if background_picture(im.data) is .Some(pic) { place_picture(mut out, pic, im) }
+        }
+        .Gradient(g) => {
+            // Pre-parse mesh point colors once outside the pixel loop.
+            let m_cols: Vec<anyshot.core.Rgba8> = []
+            for i in 0..g.points.len() {
+                m_cols.push(anyshot.core.parse_hex_color(g.points[i].color) ?? anyshot.core.Rgba8.rgb(99, 102, 241))
+            }
+            let ramp = gradient_ramp(g.stops.view_of())
+            let rad_ang = g.angle.to_f64() * 3.141592653589793 / 180.0
+            let dx_dir = rad_ang.sin()
+            let dy_dir = -rad_ang.cos()
+            let cx = std.num.min(g.x, 100).to_f64() / 100.0
+            let cy = std.num.min(g.y, 100).to_f64() / 100.0
+            let sigma = (0.18 + (std.num.min(g.softness, 100).to_f64() / 100.0) * 0.72)
+            let inv_2sig2 = 1.0 / (2.0 * sigma * sigma)
+            let pat_c = anyshot.core.parse_hex_color(g.pattern.color) ?? anyshot.core.Rgba8.rgb(255, 255, 255)
+            let grain_amp = std.num.min(g.grain, 100).to_f64() * 0.45
+
+            for y in 0..h {
+                let ny = y.to_f64() / hf
+                for x in 0..w {
+                    let nx = x.to_f64() / wf
+                    let base_c = match g.kind {
+                        .Linear => {
+                            let t = 0.5 + (nx - 0.5) * dx_dir + (ny - 0.5) * dy_dir
+                            ramp_at(ramp.view_of(), t)
+                        }
+                        .Radial => {
+                            let d = ((nx - cx).hypot(ny - cy)) / 0.78
+                            ramp_at(ramp.view_of(), d)
+                        }
+                        .Conic => {
+                            let ang = (ny - cy).atan2(nx - cx) - rad_ang
+                            let norm = ang / 6.283185307179586
+                            let frac = norm - norm.floor()
+                            ramp_at(ramp.view_of(), frac)
+                        }
+                        .Mesh => {
+                            if g.points.is_empty() {
+                                anyshot.core.Rgba8.rgb(24, 34, 62)
+                            } else {
+                                let sum_r: f64 = 0.0
+                                let sum_g: f64 = 0.0
+                                let sum_b: f64 = 0.0
+                                let sum_w: f64 = 0.0
+                                for k in 0..g.points.len() {
+                                    let px = std.num.min(g.points[k].x, 100).to_f64() / 100.0
+                                    let py = std.num.min(g.points[k].y, 100).to_f64() / 100.0
+                                    let d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py)
+                                    let wt = (-(d2 * inv_2sig2)).exp() + 0.0005
+                                    let mc = m_cols[k]
+                                    sum_r += mc.r.to_f64() * wt
+                                    sum_g += mc.g.to_f64() * wt
+                                    sum_b += mc.b.to_f64() * wt
+                                    sum_w += wt
+                                }
+                                anyshot.core.Rgba8.rgb(
+                                    (sum_r / sum_w).clamp(0.0, 255.0).to_u64().to_u8(),
+                                    (sum_g / sum_w).clamp(0.0, 255.0).to_u64().to_u8(),
+                                    (sum_b / sum_w).clamp(0.0, 255.0).to_u64().to_u8(),
+                                )
+                            }
+                        }
+                    }
+                    let rf = base_c.r.to_f64()
+                    let gf = base_c.g.to_f64()
+                    let bf = base_c.b.to_f64()
+                    if g.pattern.kind != .None && g.pattern.opacity > 0 {
+                        let pa = pattern_alpha(g.pattern, x.to_f64() / unit, y.to_f64() / unit)
+                        if pa > 0.001 {
+                            let br = blend_channel(g.pattern.blend, rf, pat_c.r.to_f64())
+                            let bg_c = blend_channel(g.pattern.blend, gf, pat_c.g.to_f64())
+                            let bb = blend_channel(g.pattern.blend, bf, pat_c.b.to_f64())
+                            rf = rf * (1.0 - pa) + br * pa
+                            gf = gf * (1.0 - pa) + bg_c * pa
+                            bf = bf * (1.0 - pa) + bb * pa
+                        }
+                    }
+                    if grain_amp > 0.1 {
+                        let gn = (hash_grain(x, y).to_f64() / 128.0) * grain_amp
+                        rf = (rf + gn).clamp(0.0, 255.0)
+                        gf = (gf + gn).clamp(0.0, 255.0)
+                        bf = (bf + gn).clamp(0.0, 255.0)
+                    }
+                    let o = (y * w + x) * 4
+                    out.data[o] = rf.to_u64().to_u8()
+                    out.data[o + 1] = gf.to_u64().to_u8()
+                    out.data[o + 2] = bf.to_u64().to_u8()
+                    out.data[o + 3] = 255
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Renders a Beautify background + rounded clipped screenshot + drop shadow.
+pub fn apply_beautify(src: RgbaFrame, b: Beautify, unit: f64) -> RgbaFrame {
+    if !b.enabled { return src.clone_frame() }
+    let (out_w, out_h, pad) = beautified_size(src.width, src.height, b, unit)
+    let out = render_background(b.background, out_w, out_h, unit)
+    let frame_rect = anyshot.core.Rect.new(pad.to_f64(), pad.to_f64(), src.width.to_f64(), src.height.to_f64())
+    let rad = b.radius * unit
+
+    // 2. Soft analytical SDF drop shadow.
+    if b.shadow > 0.0 {
+        let blur = (b.shadow * unit).max(1.0)
+        let off_y = blur * 0.25
+        let shadow_rect = anyshot.core.Rect.new(frame_rect.x, frame_rect.y + off_y, frame_rect.width, frame_rect.height)
+        let shadow_c = anyshot.core.Rgba8.rgba(0, 0, 0, 115)
+        let reach = (blur * 1.5).ceil().to_i64()
+        let x0 = std.num.max(shadow_rect.x.floor().to_i64() - reach, 0)
+        let y0 = std.num.max(shadow_rect.y.floor().to_i64() - reach, 0)
+        let x1 = std.num.min((shadow_rect.x + shadow_rect.width).ceil().to_i64() + reach, out_w.to_i64())
+        let y1 = std.num.min((shadow_rect.y + shadow_rect.height).ceil().to_i64() + reach, out_h.to_i64())
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let d = round_rect_sdf(x.to_f64() + 0.5, y.to_f64() + 0.5, shadow_rect, rad)
+                if d < blur * 1.5 {
+                    let s = if d <= 0.0 { 1.0 } else { (-(d * d) / (0.65 * blur * blur)).exp() }
+                    let a = (s * 255.0 + 0.5).to_u64().to_u8()
+                    if a > 0 { blend_pixel(mut out, x, y, shadow_c, a) }
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    // 3. Composite rounded-corner clipped source image onto frame.
+    for sy in 0..src.height {
+        let dy = pad + sy
+        let py = dy.to_f64() + 0.5
+        for sx in 0..src.width {
+            let dx = pad + sx
+            let d = round_rect_sdf(dx.to_f64() + 0.5, py, frame_rect, rad)
+            let cov = coverage_from_sdf(d)
+            if cov > 0 {
+                let si = (sy * src.width + sx) * 4
+                let sc = anyshot.core.Rgba8.rgba(src.data[si], src.data[si + 1], src.data[si + 2], src.data[si + 3])
+                blend_pixel(mut out, dx.to_i64(), dy.to_i64(), sc, cov)
+            }
+        }
+    }
+    out
+}
+
+/// Shrinks `src` by `k` (`0 < k <= 1`), averaging the source pixels under each output pixel.
+pub fn shrink_frame(src: RgbaFrame, k: f64) -> RgbaFrame {
+    let w = std.num.max((src.width.to_f64() * k).round().to_u64(), 1)
+    let h = std.num.max((src.height.to_f64() * k).round().to_u64(), 1)
+    let out = RgbaFrame.new(w, h)
+    for y in 0..h {
+        let y0 = y * src.height / h
+        let y1 = std.num.max((y + 1) * src.height / h, y0 + 1)
+        for x in 0..w {
+            let x0 = x * src.width / w
+            let x1 = std.num.max((x + 1) * src.width / w, x0 + 1)
+            let n = (x1 - x0) * (y1 - y0)
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            let a: u64 = 0
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let o = (sy * src.width + sx) * 4
+                    r += src.data[o].to_u64()
+                    g += src.data[o + 1].to_u64()
+                    b += src.data[o + 2].to_u64()
+                    a += src.data[o + 3].to_u64()
+                }
+            }
+            let d = (y * w + x) * 4
+            out.data[d] = (r / n).to_u8()
+            out.data[d + 1] = (g / n).to_u8()
+            out.data[d + 2] = (b / n).to_u8()
+            out.data[d + 3] = (a / n).to_u8()
+        }
+    }
+    out
+}
+
+/// Draws `pic` scaled to `side` pixels across, with its top left corner at (`x0`, `y0`).
+pub fn draw_picture(mut out: RgbaFrame, pic: RgbaFrame, x0: f64, y0: f64, side: f64) {
+    if !(side >= 1.0) || pic.width == 0 || pic.height == 0 { return }
+    let k = pic.width.to_f64() / side
+    let taps = k.ceil().clamp(1.0, 16.0).to_u64()
+    let step = k / taps.to_f64()
+    let y = std.num.max(y0.floor().to_i64(), 0)
+    let y_end = std.num.min((y0 + side).ceil().to_i64(), out.height.to_i64())
+    let x_end = std.num.min((x0 + side).ceil().to_i64(), out.width.to_i64())
+    while y < y_end {
+        let x = std.num.max(x0.floor().to_i64(), 0)
+        while x < x_end {
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            let a = 0.0
+            for ty in 0..taps {
+                let sy = (y.to_f64() - y0) * k + (ty.to_f64() + 0.5) * step - 0.5
+                let fy = sy - sy.floor()
+                for tx in 0..taps {
+                    let sx = (x.to_f64() - x0) * k + (tx.to_f64() + 0.5) * step - 0.5
+                    let fx = sx - sx.floor()
+                    for corner in 0..4u64 {
+                        let px = sx.floor().to_i64() + (corner % 2).to_i64()
+                        let py = sy.floor().to_i64() + (corner / 2).to_i64()
+                        if px < 0 || py < 0 || px >= pic.width.to_i64() || py >= pic.height.to_i64() { continue }
+                        let at = (py.to_u64() * pic.width + px.to_u64()) * 4
+                        let part = (if corner % 2 == 1 { fx } else { 1.0 - fx }) * (if corner / 2 == 1 { fy } else { 1.0 - fy }) * pic.data[at + 3].to_f64()
+                        r += pic.data[at].to_f64() * part
+                        g += pic.data[at + 1].to_f64() * part
+                        b += pic.data[at + 2].to_f64() * part
+                        a += part
+                    }
+                }
+            }
+            if a > 0.0 {
+                let c = anyshot.core.Rgba8.rgb((r / a).round().to_u8(), (g / a).round().to_u8(), (b / a).round().to_u8())
+                blend_pixel(mut out, x, y, c, (a / (taps * taps).to_f64()).round().clamp(0.0, 255.0).to_u8())
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Full composition pipeline: crop -> color adjustments -> annotations -> beautify frame.
+pub fn compose_doc(base: RgbaFrame, doc: Doc) -> RgbaFrame needs { anyshot.engine.TextOs } {
+    let cropped = match doc.crop {
+        .Some(r) => crop_frame(base, r)
+        .None => base.clone_frame()
+    }
+    let adjusted = apply_adjustments(cropped, doc.effects.adjust, doc.effects.invert)
+    let annotated = render_annotations(adjusted, doc)
+    apply_beautify(annotated, doc.effects.beautify, doc.unit)
+}
+
+/// Encodes an `RgbaFrame` to PNG, JPEG, or WebP via Blood's `pkg/image`.
+pub fn encode_image_bytes(frame: RgbaFrame, format: anyshot.core.ImageFormat, quality: u64) -> Vec<u8> fails { image.Error } {
+    let img = image.Image { w: frame.width.to_u32(), h: frame.height.to_u32(), pixels: frame.clone_frame().data }
+    match format {
+        .Png => image.png_encode(img)?
+        .Jpeg => {
+            let q = std.num.clamp(quality, 10, 100).to_u32()
+            image.jpeg_encode_420(img, q)?
+        }
+        .Webp => image.webp_encode(img)?
+    }
+}
+
+/// Decodes PNG/JPEG/WebP/GIF/BMP/PPM bytes into an `RgbaFrame`.
+pub fn decode_image_bytes(bytes: [u8]) -> RgbaFrame fails { image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    RgbaFrame { width: w, height: h, data: move img.pixels }
+}
+
+/// Generates a WebP thumbnail bounded by `max_edge` on its longest side.
+pub fn encode_thumbnail_webp(frame: RgbaFrame, max_edge: u64) -> Vec<u8> fails { image.Error } {
+    let img = image.Image { w: frame.width.to_u32(), h: frame.height.to_u32(), pixels: frame.clone_frame().data }
+    let w = frame.width
+    let h = frame.height
+    if w <= max_edge && h <= max_edge {
+        return image.webp_encode(img)?
+    }
+    let (tw, th) = if w >= h {
+        let nh = std.num.max((h * max_edge) / std.num.max(w, 1), 1)
+        (max_edge, nh)
+    } else {
+        let nw = std.num.max((w * max_edge) / std.num.max(h, 1), 1)
+        (nw, max_edge)
+    }
+    let resized = image.resample(img, tw.to_u32(), th.to_u32(), .Lanczos)?
+    image.webp_encode(resized)?
+}
